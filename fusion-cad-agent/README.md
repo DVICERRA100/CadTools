@@ -1,25 +1,79 @@
 # Fusion CAD Agent
 
-Cursor skills, Python modeling SDK, automated auditor, and fail-closed AST guard hook for
-designing and reviewing parametric mechanical parts and assemblies in Autodesk Fusion via MCP.
+A Cursor + Autodesk Fusion MCP toolkit for designing, editing, and auditing parametric mechanical
+parts and assemblies without letting AI agents trash your timeline or silently build unprintable
+geometry.
 
-## Layout
+## Why this exists
 
-| Path | What it is |
-| --- | --- |
-| `skills/fusion-senior-cad/` | Modeling workflow (`SKILL.md`), DFM tables (`standards.md`), API notes (`reference.md`), and executable scripts under `scripts/`. |
-| `skills/fusion-senior-cad/scripts/cad_sdk.py` | Guarded Fusion modeling verbs (extrude, revolve, loft, sweep, holes, fillets/chamfers, patterns, joints, clearances, multi-view captures, parametric stress tests). |
-| `skills/fusion-senior-cad/scripts/audit_design.py` | Read-only design auditor: timeline health, 3-bucket B-Rep interference check, sketch constraint checks, parameter hygiene, materials/mass, and assembly grounding. |
-| `skills/fusion-senior-cad/scripts/shape2d.py` | Pure-Python 2D profile composer (booleans, bitangents, interior point sampler, SVG preview) for complex sketches. |
-| `skills/fusion-senior-cad/scripts/cad_idioms.py` | Reusable higher-level Fusion modeling idioms built on `cad_sdk.py`. |
-| `skills/fusion-cad-review/` | Independent, read-only Principal-Engineer sign-off audit skill (`SKILL.md`). |
-| `hooks/fusion-cad-guard.py` | Fail-closed Cursor `preToolUse` AST hook that blocks raw/unsafe Fusion API calls (`filletFeatures.add`, `deleteFaceFeatures`, `isFixed = True`, unsanctioned saves, missing document assertions) before execution while allowing `readOnly: true` scripts. |
-| `hooks.json` | Cursor hook registration for `fusion_mcp_execute`. |
+Asking an AI agent to drive Autodesk Fusion directly via raw Python API scripts usually breaks in
+predictable ways:
+- It mutates the wrong open Fusion tab after you switch documents.
+- It leaves unconstrained sketches, broken projections, or `isFixed = True` shortcuts that explode
+  the moment you change a parameter.
+- It uses raw `filletFeatures.add` / `DeleteFace` / `Capture Position` snapshots instead of clean
+  parametric features.
+- It reports "0 interferences" while missing zero-clearance welds, un-recessed bolt heads, or
+  accidental cuts through a mating part.
+
+This toolkit moves those rules out of long prompt text and into **executable code**: a guarded
+Python SDK, a pre-execution AST hook that blocks unsafe scripts before Fusion sees them, a
+read-only B-Rep auditor, and a separate review skill for independent sign-off.
+
+## What's inside (the 4 pieces)
+
+1. **Build skill + modeling SDK (`skills/fusion-senior-cad/`)**
+   - `SKILL.md`, `standards.md`, and `reference.md` guide the agent through a staged workflow:
+     inspect existing hardware first → set parameters & datums → build primary geometry → add
+     pockets/holes/clearances → assign materials & organize timeline groups → verify.
+   - `scripts/cad_sdk.py` provides safe wrappers (`extrude_distance`, `apply_fillet`,
+     `apply_chamfer`, `add_simple_holes`, `add_counterbored_holes`, `circular_pattern_features`,
+     `assert_clearance`, `capture_views`, `stress_test_params_batch`, etc.) that verify every step
+     actually worked (for example, checking that a hole removed material instead of drilling into
+     air, and confirming every sketch is 100% constrained).
+   - `scripts/shape2d.py` is a pure-Python 2D profile helper (boolean unions/cuts, circle
+     bitangents, SVG preview) for tricky sketches.
+
+2. **Pre-execution AST guard (`hooks/fusion-cad-guard.py` + `hooks.json`)**
+   - Runs automatically as a Cursor `preToolUse` hook whenever the agent calls `fusion_mcp_execute`.
+   - Parses the Python script with `ast.parse()` (so comments/strings don't cause false positives).
+   - **Always allows `readOnly: true` scripts** immediately for inspection.
+   - **Blocks mutating scripts** that forget `sdk.assert_active_document(...)`, try to save/close a
+     document without asking, or call banned raw APIs (`filletFeatures.add`, `deleteFaceFeatures`,
+     `snapshots.add`, `ValueInput.createByReal`, `isFixed = True`, etc.)—and returns an exact
+     fix message pointing the agent to the right `cad_sdk` function.
+
+3. **Automated read-only auditor (`skills/fusion-senior-cad/scripts/audit_design.py`)**
+   - Runs inside Fusion (read-only) and outputs a structured `PASS` / `FAIL` JSON report covering:
+     - Timeline health across every feature (including inside collapsed timeline groups).
+     - Cross-component B-Rep interference check (pre-filtered by bounding box so dense PCBs don't
+       hang Fusion, and separating real crashes from intended thread/press fits).
+     - Sketch constraint health, unused user parameters, stray root bodies, floating/hidden
+       occurrences, micro-slivers, and assigned materials/mass.
+
+4. **Independent review skill (`skills/fusion-cad-review/`)**
+   - Designed to be run by a **fresh read-only subagent** that did not build the model.
+   - Runs `audit_design.py`, measures actual B-Rep wall thicknesses and clearances (rotor air gaps,
+     cable/connector keep-outs, screw head recesses, insert walls), inspects multi-view and section
+     captures, and returns a severity-ranked sign-off report (`BLOCKER` / `MAJOR` / `MINOR`).
+
+## Prerequisites
+
+- **Autodesk Fusion** with the **Autodesk Fusion MCP** add-in installed and connected.
+- **Cursor** with the Fusion MCP server configured (`user-autodesk-fusion`).
+- **Python 3** (used by the local guard hook and unit tests).
 
 ## Setup
 
-1. Clone this repository and `cd fusion-cad-agent`.
-2. Symlink the skills and hook into `~/.cursor/` (so `git pull` updates them in place):
+1. Clone this repository and `cd fusion-cad-agent`:
+
+   ```bash
+   git clone https://github.com/DVICERRA100/CadTools.git
+   cd CadTools/fusion-cad-agent
+   ```
+
+2. Symlink the two skills and the guard hook into `~/.cursor/` (symlinks mean a `git pull` updates
+   everything automatically):
 
    ```bash
    mkdir -p ~/.cursor/skills ~/.cursor/hooks
@@ -28,20 +82,50 @@ designing and reviewing parametric mechanical parts and assemblies in Autodesk F
    ln -s "$(pwd)/hooks/fusion-cad-guard.py" ~/.cursor/hooks/fusion-cad-guard.py
    ```
 
-3. Merge `hooks.json` into `~/.cursor/hooks.json` (or copy it if you do not have one yet):
+3. Register the hook in `~/.cursor/hooks.json`. If you don't have one yet, copy the included file:
 
    ```bash
    cp hooks.json ~/.cursor/hooks.json
    ```
 
-4. Ensure the Autodesk Fusion MCP server is enabled in Cursor and connected to Fusion.
+   If you already have a `~/.cursor/hooks.json`, merge the `preToolUse` entry for
+   `./hooks/fusion-cad-guard.py` (matcher: `fusion_mcp_execute`) into it.
 
-## Tests
+4. Restart or reload Cursor so it picks up the new skills and hook.
 
-The pure-Python unit test suite covers the AST hook, `DesignBrief` validation, 3-bucket
-interference classification, concise audit report compaction, and the 2D shape composer (no Fusion
-instance required):
+## How to use it
+
+1. Open your target design in Autodesk Fusion and make sure the MCP connection is active.
+2. In Cursor, ask normally—the skills trigger automatically on Fusion CAD tasks, or you can name
+   them explicitly:
+   - **Designing / editing:** *"Design a motor mount for the MJ5208 in the open Fusion document
+     using `fusion-senior-cad`."*
+   - **Auditing an existing model:** *"Run `fusion-cad-review` on the open Fusion assembly and check
+     clearances, wall thicknesses, and printability."*
+3. During a build, the agent will inspect the open document first, build in small visual stages
+   (capturing and inspecting viewport screenshots as it goes), stress-test key parameters, and run
+   `audit_design.py` at the end.
+
+If you ever want to temporarily disable the guard hook without uninstalling, remove or comment out
+the `fusion-cad-guard.py` entry in `~/.cursor/hooks.json`.
+
+## Running the tests
+
+The pure-Python unit tests run without Fusion open and verify the AST guard hook, `DesignBrief`
+validation, 3-bucket interference classification, audit report compaction, and `shape2d.py`:
 
 ```bash
 python3 -m unittest discover -s skills/fusion-senior-cad/tests -v
 ```
+
+## Notes & limits
+
+- **Strict DFM review by default:** `fusion-cad-review` enforces conservative textbook DFM rules
+  (minimum FDM wall thicknesses, bridge spans, blind-hole margins, fastener clearances). If you are
+  recreating or modifying a part you have already physically printed and proven, treat review
+  blockers as engineering trade-offs rather than hard laws—tell the agent which ones to keep or
+  skip.
+- **No automatic saves:** By design, the guard hook requires explicit confirmation before saving or
+  closing your Fusion document, so you can always inspect or undo changes first.
+- **Live Fusion coverage:** The unit tests validate the hook, auditor logic, and 2D math offline,
+  not Fusion's live B-Rep kernel itself.
