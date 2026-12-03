@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      {
+        "command": "./hooks/fusion-cad-guard.py",
+        "matcher": "fusion_mcp_execute",
+        "timeout": 10,
+        "failClosed": true
+      }
+    ]
+  }
+}
