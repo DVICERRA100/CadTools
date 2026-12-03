@@ -1,0 +1,48 @@
+{
+  "schema": 3,
+  "dev": false,
+  "features": {
+    "isolate_prints": true,
+    "placeholders": true,
+    "paint_white": true,
+    "export_3mf": true,
+    "mirror_check": true
+  },
+  "appearance": "Printed - Flat White",
+  "appearance_fallback": "Plastic - Matte (White)",
+  "printed_materials": [
+    "PA6-CF Bambu 50% 6-wall",
+    "Nylon CF PA12 - 50% Infill",
+    "TPU 95A HF Bambu 50% 6-wall"
+  ],
+  "isolate_include_hidden": false,
+  "isolate_linked_bodies": false,
+  "placeholder": {
+    "materials": [
+      "Massless Optical Reference",
+      "Air"
+    ],
+    "max_density": 0.0,
+    "name_patterns": [
+      "FOV",
+      "placeholder",
+      "^Exclusion_",
+      "keepout"
+    ]
+  },
+  "mirror": {
+    "original": "Linkage Mockup V2:1",
+    "mirror": "Linkage Mockup V2(Mirror):1",
+    "strip": [
+      "(Mirror)"
+    ],
+    "mass_tolerance_g": 0.01,
+    "placement_tolerance_mm": 0.5
+  },
+  "export": {
+    "last_folder": "",
+    "mesh_refinement": "High",
+    "send_to_print_utility": true,
+    "print_utility": "Bambu Studio"
+  }
+}

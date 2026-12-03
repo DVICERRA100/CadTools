@@ -1,0 +1,12 @@
+.DS_Store
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Debugger config Fusion writes into script folders
+.vscode/

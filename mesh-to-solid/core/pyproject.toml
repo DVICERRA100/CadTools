@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prismatic"
+version = "0.0.1"
+description = "Fitting core for Mesh to Solid: mesh segments to exact surfaces."
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = [
+    "error::RuntimeWarning",
+    # numpy 2.0 + macOS Accelerate reports false divide/overflow warnings from matmul on
+    # finite input; the results are correct.
+    "ignore:.*encountered in matmul:RuntimeWarning",
+]

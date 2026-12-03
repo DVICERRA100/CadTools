@@ -1,0 +1,47 @@
+"""B-spline basis functions."""
+
+import numpy as np
+
+
+def basis(knots, degree, x, count):
+    """All B-spline basis functions of `degree` at x: only degree + 1 are non-zero, found
+    with the usual triangular recurrence (Piegl & Tiller, algorithm A2.2)."""
+    row = np.zeros(count)
+    span = int(np.clip(np.searchsorted(knots, x, side='right') - 1, degree, count - 1))
+    n = [1.0] + [0.0] * degree
+    left, right = [0.0] * (degree + 1), [0.0] * (degree + 1)
+    for j in range(1, degree + 1):
+        left[j] = x - knots[span + 1 - j]
+        right[j] = knots[span + j] - x
+        saved = 0.0
+        for r in range(j):
+            temp = n[r] / (right[r + 1] + left[j - r])
+            n[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        n[j] = saved
+    row[span - degree:span + 1] = n
+    return row
+
+
+def basis_many(knots, degree, xs, count):
+    """basis() for an array of parameters at once: (len(xs), count)."""
+    xs = np.asarray(xs, dtype=float)
+    span = np.clip(np.searchsorted(knots, xs, side='right') - 1, degree, count - 1)
+    n = np.zeros((len(xs), degree + 1))
+    n[:, 0] = 1.0
+    left = np.zeros((len(xs), degree + 1))
+    right = np.zeros((len(xs), degree + 1))
+    knots = np.asarray(knots)
+    for j in range(1, degree + 1):
+        left[:, j] = xs - knots[span + 1 - j]
+        right[:, j] = knots[span + j] - xs
+        saved = np.zeros(len(xs))
+        for r in range(j):
+            temp = n[:, r] / (right[:, r + 1] + left[:, j - r])
+            n[:, r] = saved + right[:, r + 1] * temp
+            saved = left[:, j - r] * temp
+        n[:, j] = saved
+    out = np.zeros((len(xs), count))
+    cols = span[:, None] - degree + np.arange(degree + 1)[None, :]
+    np.put_along_axis(out, cols, n, axis=1)
+    return out

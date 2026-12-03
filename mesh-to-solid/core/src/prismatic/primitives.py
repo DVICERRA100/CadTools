@@ -1,0 +1,318 @@
+"""Exact surfaces and fitting them to points. Lengths in mm, directions are unit vectors."""
+
+import itertools
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Plane:
+    point: np.ndarray
+    normal: np.ndarray
+    kind = 'plane'
+
+    def signed_distance(self, p):
+        return (p - self.point) @ self.normal
+
+    def distance(self, p):
+        return np.abs(self.signed_distance(p))
+
+    def normal_at(self, p):
+        return np.tile(self.normal, (len(p), 1))
+
+
+@dataclass(frozen=True)
+class Cylinder:
+    point: np.ndarray  # any point on the axis
+    axis: np.ndarray
+    radius: float
+    kind = 'cylinder'
+
+    def signed_distance(self, p):
+        return _radial(p, self.point, self.axis)[1] - self.radius
+
+    def distance(self, p):
+        return np.abs(self.signed_distance(p))
+
+    def normal_at(self, p):
+        return _outward(p, self.point, self.axis)
+
+
+@dataclass(frozen=True)
+class Cone:
+    apex: np.ndarray
+    axis: np.ndarray  # points from the apex into the cone
+    half_angle: float
+    kind = 'cone'
+
+    def signed_distance(self, p):
+        h, rho = _radial(p, self.apex, self.axis)
+        return rho * np.cos(self.half_angle) - h * np.sin(self.half_angle)
+
+    def distance(self, p):
+        return np.abs(self.signed_distance(p))
+
+    def normal_at(self, p):
+        return _outward(p, self.apex, self.axis) * np.cos(self.half_angle) - self.axis * np.sin(self.half_angle)
+
+
+@dataclass(frozen=True)
+class Sphere:
+    center: np.ndarray
+    radius: float
+    kind = 'sphere'
+
+    def signed_distance(self, p):
+        return np.linalg.norm(p - self.center, axis=1) - self.radius
+
+    def distance(self, p):
+        return np.abs(self.signed_distance(p))
+
+    def normal_at(self, p):
+        d = p - self.center
+        return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+@dataclass(frozen=True)
+class Torus:
+    center: np.ndarray
+    axis: np.ndarray
+    major_radius: float
+    minor_radius: float
+    kind = 'torus'
+
+    def signed_distance(self, p):
+        h, rho = _radial(p, self.center, self.axis)
+        return np.hypot(rho - self.major_radius, h) - self.minor_radius
+
+    def distance(self, p):
+        return np.abs(self.signed_distance(p))
+
+    def normal_at(self, p):
+        d = p - (self.center + self.major_radius * _outward(p, self.center, self.axis))
+        return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+def _radial(p, origin, axis):
+    """Height along the axis and distance from it, for each point."""
+    d = p - origin
+    h = d @ axis
+    return h, np.linalg.norm(d - np.outer(h, axis), axis=1)
+
+
+def _outward(p, origin, axis):
+    """Unit vectors pointing straight away from the axis, for each point."""
+    d = p - origin
+    r = d - np.outer(d @ axis, axis)
+    return r / np.linalg.norm(r, axis=1, keepdims=True)
+
+
+def _unit(v):
+    return v / np.linalg.norm(v)
+
+
+# --- fitting ------------------------------------------------------------------------------
+# Inputs: `points` are the vertices to fit (CAD exports put these exactly on the surface);
+# `normals`, `centres`, `weights` describe the flat facets the region is made of.
+
+def fit_plane(points, weights=None):
+    w = np.ones(len(points)) if weights is None else weights
+    centre = np.average(points, axis=0, weights=w)
+    d = points - centre
+    return Plane(centre, _smallest_eigvec((d * w[:, None]).T @ d))  # 3x3, so fast for any point count
+
+
+def fit_sphere(points, weights=None):
+    # |p|^2 = 2 c.p + k is linear in the centre c and k = r^2 - |c|^2.
+    w = np.sqrt(np.ones(len(points)) if weights is None else weights)[:, None]
+    a = np.hstack([2 * points, np.ones((len(points), 1))])
+    sol = np.linalg.lstsq(a * w, (points ** 2).sum(axis=1) * w[:, 0], rcond=None)[0]
+    c = sol[:3]
+    return Sphere(c, float(np.sqrt(sol[3] + c @ c)))
+
+
+def fit_axial(points, normals, centres, weights):
+    """Candidate cylinders and cones; empty when the facets don't pin down an axis.
+
+    Cylinder normals are all perpendicular to the axis; cone normals all make the same
+    angle with it. Every facet normal also passes through the axis, which locates it.
+    """
+    w = weights[:, None]
+    axes = [_smallest_eigvec((normals * w).T @ normals)]  # cylinder: n . axis = 0
+    if len(normals) >= 3:
+        d = normals - (normals * w).sum(axis=0) / w.sum()
+        axes.append(_smallest_eigvec((d * w).T @ d))  # cone: n . axis = constant
+    return [f for a in axes for f in _axial_given_axis(points, normals, centres, weights, a)]
+
+
+def _axis_point(normals, centres, weights, a):
+    """The point on an axis of direction a closest to every facet's normal line, within
+    the plane normal to a (every normal of a surface of revolution meets its axis); None
+    if the normals don't pin it down."""
+    proj = np.eye(3) - np.outer(a, a)
+    m = normals @ proj
+    keep = np.linalg.norm(m, axis=1) > 1e-6
+    if keep.sum() < 2:
+        return None
+    m = m[keep] / np.linalg.norm(m[keep], axis=1, keepdims=True)
+    q = proj[None] - m[:, :, None] * m[:, None, :]  # removes the normal's own direction
+    wq = q * weights[keep][:, None, None]
+    return np.linalg.lstsq(wq.sum(axis=0), np.einsum('kij,kj->i', wq, centres[keep]), rcond=None)[0]
+
+
+def _axial_given_axis(points, normals, centres, weights, a):
+    c = _axis_point(normals, centres, weights, a)
+    if c is None:
+        return []
+    h, rho = _radial(points, c, a)
+    fits = [Cylinder(c, a, float(rho.mean()))]
+    slope, r0 = np.polyfit(h, rho, 1)
+    if abs(slope) > 1e-9:
+        direction = a if slope > 0 else -a
+        apex = c - a * (r0 / slope)
+        fits.append(Cone(apex, direction, float(np.arctan(abs(slope)))))
+    return fits
+
+
+def fit_torus(points, normals, centres, weights):
+    """Candidate tori, best first: a fillet along a curved edge. Their axes run along the
+    part's axes and diagonals, as on machined parts. For each, the axis line is located
+    from the facet normals; in the plane through the axis the points then lie on a
+    circle, the fillet's cross-section."""
+    found = []
+    for a in NICE[:len(NICE) // 2]:  # each direction once
+        c = _axis_point(normals, centres, weights, a)
+        if c is None:
+            continue
+        h, rho = _radial(points, c, a)
+        sol = np.linalg.lstsq(np.c_[2 * rho, 2 * h, np.ones(len(h))], rho ** 2 + h ** 2, rcond=None)[0]
+        minor = np.sqrt(max(sol[2] + sol[0] ** 2 + sol[1] ** 2, 0.0))
+        if not 0 < minor < sol[0]:
+            continue  # only ring tori: the tube doesn't cross the axis
+        found.append(Torus(c + sol[1] * a, a, float(sol[0]), float(minor)))
+    return sorted(found, key=lambda t: t.distance(points).max())
+
+
+def _smallest_eigvec(m):
+    return np.linalg.eigh(m)[1][:, 0]
+
+
+NEAR_MISS = 50  # fits within this many tolerances get polished
+ALIGNED = np.radians(1.0)  # an axis this close to an axis or diagonal of the part is aligned
+NICE = np.array([v for v in itertools.product((-1, 0, 1), repeat=3) if any(v)], float)
+NICE /= np.linalg.norm(NICE, axis=1, keepdims=True)  # axes, face and body diagonals
+
+
+def fit_curved(points, normals, centres, weights, tol, max_radius=np.inf):
+    """The curved surface that fits every point within tol, or None. A cylinder or cone
+    whose axis lies along the part's axes or diagonals wins over any other; then the
+    simplest shape.
+    Radii beyond max_radius are rejected: a slightly wavy flat area fits a sphere the
+    size of a building, and a plane is what it is."""
+    found = fit_axial(points, normals, centres, weights) + [fit_sphere(points)]
+    found = [s for s in found if getattr(s, 'radius', 0.0) <= max_radius]
+    # Facet normals only approximate the surface normal on irregular triangulations;
+    # polish near-misses on the vertices themselves. A fit far off isn't a near miss:
+    # the points aren't on one such surface, and polishing it would only cost time.
+    found = [refine(s, points) if s.kind in _PARAMS and tol < s.distance(points).max() <= NEAR_MISS * tol else s
+             for s in found]
+    # Vertices on just a few rings (long strip facets along a cylinder) fit a sphere
+    # through those rings as well as the cylinder; the facets between tell them apart:
+    # a fit near the vertices whose facets lie far closer rules the other out.
+    off = [np.median(s.distance(centres)) for s in found]
+    best = min([o for s, o in zip(found, off) if s.distance(points).max() <= 2 * tol], default=np.inf)
+    found = [s for s, o in zip(found, off) if o <= max(tol, 3 * best)]
+    good = [s for s in found if s.distance(points).max() <= tol]
+    # Machined and printed parts run their axes along the part's own directions: where
+    # an aligned fit exists, a skewed one that happens to fit too is a coincidence.
+    aligned = [s for s in good if s.kind in ('cylinder', 'cone') and np.abs(NICE @ s.axis).max() > np.cos(ALIGNED)]
+    order = {'cylinder': 0, 'cone': 1, 'sphere': 2, 'torus': 3}
+    return min(aligned or good, key=lambda s: (order[s.kind], s.distance(points).max()), default=None)
+
+
+# How to turn a surface into a parameter vector and back, for refine().
+_PARAMS = {
+    'cylinder': (lambda s: np.r_[s.point, s.axis, s.radius],
+                 lambda x: Cylinder(x[:3], _unit(x[3:6]), float(x[6]))),
+    'cone': (lambda s: np.r_[s.apex, s.axis, s.half_angle], lambda x: _cone(x)),
+    'torus': (lambda s: np.r_[s.center, s.axis, s.major_radius, s.minor_radius],
+              lambda x: Torus(x[:3], _unit(x[3:6]), float(x[6]), float(abs(x[7])))),
+}
+
+
+def _cone(x):
+    # A negative angle is the same cone with the axis flipped.
+    sign = 1.0 if x[6] >= 0 else -1.0
+    return Cone(x[:3], sign * _unit(x[3:6]), float(abs(x[6])))
+
+
+def refine(surface, points, iterations=10, weights=None):
+    """Gauss-Newton on the points' (weighted) signed distances, from a close starting fit.
+    Stops once a step barely helps: Gauss-Newton converges in a few steps when it's going to."""
+    pack, unpack = _PARAMS[surface.kind]
+    w = np.sqrt(np.ones(len(points)) if weights is None else weights)
+    x = pack(surface)
+    cost = np.sum((w * unpack(x).signed_distance(points)) ** 2)
+    for _ in range(iterations):
+        r = w * unpack(x).signed_distance(points)
+        jac = np.empty((len(points), len(x)))
+        for i in range(len(x)):
+            dx = np.zeros_like(x)
+            dx[i] = 1e-7 * max(1.0, abs(x[i]))
+            jac[:, i] = (w * unpack(x + dx).signed_distance(points) - r) / dx[i]
+        # The parameters have directions the points can't fix (sliding along the axis,
+        # axis length); rcond drops them instead of stepping wildly along them.
+        step = np.linalg.lstsq(jac, -r, rcond=1e-6)[0]
+        # Halve the step until it actually helps.
+        for _ in range(8):
+            trial = np.sum((w * unpack(x + step).signed_distance(points)) ** 2)
+            if trial < cost:
+                break
+            step = step / 2
+        else:
+            break
+        improved = cost - trial
+        x, cost = x + step, trial
+        if improved <= 1e-6 * cost or np.abs(step).max() < 1e-12:
+            break
+    return unpack(x)
+
+
+def project(surfaces, points, rcond=0.0, iterations=30):
+    """The points nearest `points` that lie on every surface (Gauss-Newton; each surface's
+    normal is the gradient of its signed distance). Used to snap corners and edge samples
+    onto the surfaces that meet there. Where the surfaces' normals span less than rcond
+    of a full turn (faces meeting almost tangentially, which barely pin a point down
+    sideways), the point stays at the compromise nearest it instead of running off."""
+    p = np.array(points, dtype=float, ndmin=2)
+    for _ in range(iterations):
+        r = np.stack([s.signed_distance(p) for s in surfaces], axis=1)
+        jac = np.stack([s.normal_at(p) for s in surfaces], axis=1)
+        u, sv, vt = np.linalg.svd(jac, full_matrices=False)
+        inv = np.where(sv > max(rcond, 1e-12) * sv[:, :1], 1 / np.maximum(sv, 1e-300), 0.0)
+        step = np.einsum('nmi,nm,nkm,nk->ni', vt, inv, u, r)
+        p -= step
+        if np.abs(step).max() < 1e-10:
+            break
+    return p
+
+
+def from_brep(face):
+    """A surface from a part.json face, or None for freeform (NURBS) faces."""
+    p, kind = face['params'], face['type']
+    if kind == 'plane':
+        return Plane(np.array(p['origin_mm']), _unit(np.array(p['normal'])))
+    if kind == 'sphere':
+        return Sphere(np.array(p['origin_mm']), p['radius_mm'])
+    if kind not in ('cylinder', 'cone', 'torus'):
+        return None
+    origin, axis = np.array(p['origin_mm']), _unit(np.array(p['axis']))
+    if kind == 'cylinder':
+        return Cylinder(origin, axis, p['radius_mm'])
+    if kind == 'torus':
+        return Torus(origin, axis, p['majorRadius_mm'], p['minorRadius_mm'])
+    # Fusion's cone: radius at origin, growing by tan(halfAngle) per unit along axis.
+    k = np.tan(p['halfAngle_rad'])
+    direction = axis if k > 0 else -axis
+    return Cone(origin - axis * (p['radius_mm'] / k), direction, float(np.arctan(abs(k))))

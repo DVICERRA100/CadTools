@@ -1,0 +1,5 @@
+# numpy for Fusion, unpacked by tools/vendor_numpy.py
+addin/PrismaticMeshToSolid/lib/
+
+# Local Frame mesh export. Never commit, merge, or push.
+fixtures/Frame.STL.stl

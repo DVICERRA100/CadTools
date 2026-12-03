@@ -1,0 +1,13 @@
+{
+    "autodeskProduct": "Fusion",
+    "type": "addin",
+    "id": "54434448-14e2-4eeb-99ce-d95d15ebaf62",
+    "author": "Dean Vicerra",
+    "description": {
+        "": "Print prep helpers: isolate printed bodies, placeholders, paint prints white, 3MF export, mirror check"
+    },
+    "version": "2.0.0",
+    "runOnStartup": true,
+    "supportedOS": "windows|mac",
+    "editEnabled": true
+}
