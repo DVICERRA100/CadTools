@@ -4,7 +4,7 @@ Read-only Principal-Engineer Autodesk Fusion CAD auditor (v2 — harmonized with
 Execute inside Fusion via MCP (`readOnly: true`) or Fusion Scripts & Add-ins.
 Outputs bounded, actionable JSON covering:
   1. Persisted DesignBrief (`design.attributes`) & per-component material/mass table
-  2. Timeline health across every leaf (including inside GRP_ groups) + banned Snapshots/DeleteFace/unparameterized OffsetFaces
+  2. Timeline health across every leaf (including inside collapsed timeline groups) + banned Snapshots/DeleteFace/unparameterized OffsetFaces
   3. 3-Bucket BBox-prefiltered B-Rep interference check (zero [:3] dense-PCB truncation! Fixed FIT_RE excluding structural nouns + volume gate catching buried screws!)
   4. Sketch hygiene: `isFixed = True` cheat ban, unconstrained custom sketches, offset-plane stack check (replaces harmful >=75% BRepFace quota)
   5. Assembly hygiene: Rule #1 stray root bodies on multi-part, floating occurrences, hidden occurrences & hidden custom solid bodies, micro-slivers & open surfaces, unused fx params, kinematic joint summary
@@ -62,20 +62,81 @@ def _iter_timeline(tl):
             yield str(i), item, (pg.name if pg is not None else None)
 
 
-def _imported_group_names(tl):
+def _is_local_import_group(grp, authored_groups: set, brief_part_names: set) -> bool:
+    """Return True only when `grp` is a local-import COTS history group (not a custom/human-named group)."""
+    if not grp or grp.count == 0:
+        return False
+    gname = getattr(grp, "name", "") or ""
+    if gname.startswith("GRP_") or gname in authored_groups:
+        return False
+    try:
+        first_item = grp.item(0)
+        first = first_item.entity
+    except Exception:
+        return False
+    if first is None or not getattr(first, "objectType", "").endswith("Occurrence"):
+        return False
+    # Linked external COTS occurrences (e.g. inside "Hardware & COTS") are NOT unlinked local-import history bloat
+    if getattr(first, "isReferencedComponent", False):
+        return False
+    first_item_name = (getattr(first_item, "name", "") or "").strip()
+    if first_item_name.startswith("Component Insert"):
+        return True
+    comp = getattr(first, "component", None)
+    comp_name = (getattr(comp, "name", "") or "").strip() if comp is not None else ""
+    try:
+        if comp is not None:
+            role_attr = comp.attributes.itemByName("senior_cad", "component_role")
+            if role_attr and role_attr.value == "local_cots_fallback":
+                return True
+    except Exception:
+        pass
+    if comp_name and comp_name in brief_part_names:
+        return False
+    # Imported local STEP/f3d assemblies carry BaseFeature nodes or version-tagged group names matching the component
+    has_base_feature = False
+    for k in range(1, min(grp.count, 12)):
+        try:
+            ent = grp.item(k).entity
+            if ent is not None and getattr(ent, "objectType", "").endswith("BaseFeature"):
+                has_base_feature = True
+                break
+        except Exception:
+            pass
+    if has_base_feature or re.search(r"\bv\d+\b", gname):
+        return True
+    return False
+
+
+def _imported_group_names(tl, design=None):
     """Identify local-import COTS TimelineGroups whether collapsed or expanded."""
+    authored_groups = set()
+    brief_part_names = set()
+    if design is not None:
+        try:
+            attr = design.attributes.itemByName("senior_cad", "authored_timeline_groups")
+            if attr and attr.value:
+                authored_groups = set(json.loads(attr.value))
+        except Exception:
+            pass
+        try:
+            b_attr = design.attributes.itemByName("senior_cad", "design_brief")
+            if b_attr and b_attr.value:
+                brief = json.loads(b_attr.value)
+                parts = brief.get("parts") or {}
+                if isinstance(parts, dict):
+                    brief_part_names = set(parts.keys())
+                elif isinstance(parts, list):
+                    brief_part_names = {p.get("name", "") for p in parts if isinstance(p, dict)}
+        except Exception:
+            pass
+
     names = {}
     tgs = getattr(tl, "timelineGroups", None)
     if tgs is not None:
         for gi in range(tgs.count):
             grp = tgs.item(gi)
-            if not grp or grp.name.startswith("GRP_") or grp.count == 0:
-                continue
-            try:
-                first = grp.item(0).entity
-            except Exception:
-                first = None
-            if first is not None and first.objectType.endswith("Occurrence"):
+            if _is_local_import_group(grp, authored_groups, brief_part_names):
                 names[grp.name] = grp.count
         return names
     # Fallback for mocks without timelineGroups
@@ -84,13 +145,7 @@ def _imported_group_names(tl):
         if not item.isGroup:
             continue
         grp = adsk.fusion.TimelineGroup.cast(item)
-        if grp.name.startswith("GRP_") or grp.count == 0:
-            continue
-        try:
-            first = grp.item(0).entity
-        except Exception:
-            first = None
-        if first is not None and first.objectType.endswith("Occurrence"):
+        if _is_local_import_group(grp, authored_groups, brief_part_names):
             names[grp.name] = grp.count
     return names
 
@@ -1010,7 +1065,7 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         report["timeline_count"] = tl.count
         report["timeline_groups"] = tl.timelineGroups.count
         report["duplicate_timeline_groups"] = _detect_duplicate_timeline_groups(tl)
-        imported = _imported_group_names(tl)
+        imported = _imported_group_names(tl, design=design)
         report["imported_history_groups"] = imported
         feat_counts = Counter()
         offset_planes = Counter()
@@ -1201,13 +1256,13 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         n = len(report["ungrouped_timeline_items"])
         sample = [u["name"] for u in report["ungrouped_timeline_items"][:6]]
         _fail("ungrouped_timeline", n, 0,
-              f"{n} ungrouped custom timeline item(s) left dangling outside GRP_* groups: {sample}.",
-              "Group contiguous custom features into collapsed GRP_* groups with sdk.safe_group_timeline(..., collapse=True). (Fusion forbids 1-item groups, so fold any single trailing node into its adjacent GRP_* group.)")
+              f"{n} ungrouped custom timeline item(s) left dangling outside timeline groups: {sample}.",
+              "Group contiguous custom features into collapsed, human-legible timeline groups (e.g. 'Master Datums', 'Purchased Hardware', '<Part Name>', 'Assembly Joints') with sdk.safe_group_timeline(..., collapse=True). (Fusion forbids 1-item groups, so fold any single trailing node into its adjacent group.)")
     if report["duplicate_timeline_groups"]:
         n = len(report["duplicate_timeline_groups"])
         _fail("duplicate_timeline_groups", n, 0,
               f"{n} duplicate or overlapping TimelineGroup definition(s): {report['duplicate_timeline_groups'][:4]}.",
-              "Remove duplicate/overlapping timeline groups so every custom feature belongs to exactly one clean GRP_* group.")
+              "Remove duplicate/overlapping timeline groups so every custom feature belongs to exactly one clean, human-legible timeline group.")
     if report["non_parametric_base_features"]:
         n = len(report["non_parametric_base_features"])
         sample = [b["name"] for b in report["non_parametric_base_features"][:6]]
@@ -1223,7 +1278,7 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         n = len(report["snapshots"])
         _fail("position_snapshots", n, 0,
               f"{n} Position Snapshot(s) found — model in-place at Identity and use Joints/AsBuiltJoints.",
-              "Delete Snapshots; keep custom components at Identity in Stages 1-3 and wire sdk.add_as_built_joint() in GRP_N-1.")
+              "Delete Snapshots; keep custom components at Identity in Stages 1-3 and wire sdk.add_as_built_joint() in the Assembly Joints group.")
     if report["interferences"]:
         n = len(report["interferences"])
         _fail("solid_interferences", n, 0,
@@ -1262,7 +1317,7 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
     if report["rule1_root_bodies"] > 0 and root.occurrences.count >= 1:
         _fail("rule1_root_bodies", report["rule1_root_bodies"], 0,
               f"Rule #1: {report['rule1_root_bodies']} stray unpromoted body(ies) left in Root of a multi-part assembly.",
-              "Promote finished Root bodies via sdk.promote_body_to_component() in GRP_03 BEFORE adding fasteners or joints.")
+              "Promote finished Root bodies via sdk.promote_body_to_component() in Master Shell BEFORE adding fasteners or joints.")
     if report["sliver_or_surface_bodies"]:
         n = len(report["sliver_or_surface_bodies"])
         _fail("sliver_or_surface_bodies", n, 0,

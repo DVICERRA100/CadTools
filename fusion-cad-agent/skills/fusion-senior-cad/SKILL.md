@@ -22,22 +22,22 @@ Before sketching a single curve, resolve these five engineering decisions and pe
 4. **3-2-1 Datums, Exact Constraint & 1D Stack-Up Budget:** One driver per interface (no circular COTS references); **Fixed–Floating** bearing retention (never double-capture both bearings axially); explicit stack-up equations (`clevis_gap = t_center + 2*t_flange + clr_axial`); shear via spigots/dowels/shoulder screws vs. bolt preload; stocked screw lengths + blind-hole tip clearance; heat-set insert pull-out *into* boss + iron cone; kinematic toggle guard (`μ_min >= 25°` or elastomeric `BumpStop`); cable `5× OD` bend + connector pull `KEEP_OUT` volumes.
 5. **Minimal High-Leverage `fx` Parameters (5–15 max):** Create parameters ONLY for calibration knobs (`wall_t`, `clr_slip`, `clr_seam`), multi-site stack-up couplers, or top-level envelopes (`pose_*` build poses)—never COTS-owned dimensions or coordinate tables.
 
-## 2. Gold-Standard Timeline Anatomy (`GRP_01 → GRP_N`)
+## 2. Gold-Standard Timeline Anatomy (Human-Legible Groups)
 
-Information flows strictly forward, wide and shallow—zero zig-zagging, zero `Position Snapshot`s:
+Information flows strictly forward, wide and shallow—zero zig-zagging, zero `Position Snapshot`s. Name every timeline group in plain, human-legible **Title Case** (e.g. `Master Datums`, `Purchased Hardware`, `Motor Mount`, `Assembly Joints`—never cryptic `GRP_01B_Comp_*` or `_V5_2p4mm` suffixes):
 
 ```text
-[GRP_01_Datums_Skeleton]     ──► fx knobs, origin-anchored datum planes/axes, SK_MASTER_* (locked at pose_*)
-[GRP_02_Core_COTS]           ──► Linked envelope-driving COTS grounded/jointed to GRP_01 datums
-[GRP_03_Master_Shell] (opt)  ──► Pattern A ONLY: envelope → blends → Split/Shell/Lip → stacked holes → PROMOTE
-[GRP_04..K_Comp_<Part>]      ──► Self-contained component geometry + embedded hardware + calibrated material
-[GRP_N-1_Kinematics_Joints]  ──► Grounding, AsBuiltJoints (3× Revolute + 1× Cylindrical for closed loops), limits
-[GRP_N_Assembly_Fasteners]   ──► Cross-part bolts, shoulder screws, nuts, washers (pure leaf consumers)
+[Master Datums]         ──► fx knobs, origin-anchored datum planes/axes, SK_MASTER_* (locked at pose_*)
+[Purchased Hardware]    ──► Linked off-the-shelf (COTS) hardware grounded/jointed to datums
+[Master Shell] (opt)    ──► Pattern A ONLY: envelope → blends → Split/Shell/Lip → stacked holes → PROMOTE
+[<Part Name>]           ──► One group per custom component (e.g. Motor Mount, Heat Spreader) + embedded hardware + material
+[Assembly Joints]       ──► Grounding, AsBuiltJoints (3× Revolute + 1× Cylindrical for closed loops), limits
+[Assembly Fasteners]    ──► Cross-part bolts, shoulder screws, nuts, washers (pure leaf consumers)
 ```
 
 - **Parent Stability Hierarchy:** Anchor ALL functional datums, bores, and bolt patterns to **Level 0/1 parents** (Origin, `SK_MASTER_*`, grounded COTS faces, un-blended primary faces—wide & shallow). Projecting a **Tier-1 macro-blended outer silhouette** (`R10–20` dogleg / `45°` ramp) and offsetting `-wall_t` is allowed strictly for **leaf constant-wall weight-relief pockets** (zero downstream functional datums). Never host functional sketches on blended/shelled faces.
-- **Hardware Ownership:** Permanently installed hardware (heat-set inserts, PEMs, pressed bushings/bearings, dowels) belongs **INSIDE its host component** (in `GRP_04..K`). Removable cross-part fasteners belong at the **parent assembly root** (`GRP_N`).
-- **Mandatory Timeline Grouping (Builds & Post-Edit Modifications):** Every completed build **and** every targeted edit/modification must group all newly created or modified features/joints into collapsed `GRP_*` timeline groups (`sdk.safe_group_timeline(..., collapse=True)`) before Stage 5 sign-off—never leave loose ungrouped features or joints dangling at the end of the timeline (`audit_design.py` fails `ungrouped_timeline` on designs with `>= 6` timeline leaves). Keep assembly joints grouped at the end after part features.
+- **Hardware Ownership:** Permanently installed hardware (heat-set inserts, PEMs, pressed bushings/bearings, dowels) belongs **INSIDE its host component** (in `<Part Name>`). Removable cross-part fasteners belong at the **parent assembly root** (`Assembly Fasteners`).
+- **Mandatory Timeline Grouping (Builds & Post-Edit Modifications):** Every completed build **and** every targeted edit/modification must group all newly created or modified features/joints into collapsed, human-legible timeline groups (`sdk.safe_group_timeline(..., collapse=True)`) before Stage 5 sign-off—never leave loose ungrouped features or joints dangling at the end of the timeline (`audit_design.py` fails `ungrouped_timeline` on designs with `>= 6` timeline leaves). Keep `Assembly Joints` / `Assembly Fasteners` grouped at the end after part features.
 
 ## 3. Process-Indexed Feature & Blend Order (Inside Every Part)
 
@@ -56,15 +56,15 @@ Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-senior-cad/scripts`,
 
 - **Turn-1 Parallel Bootstrap:** On Turn 1, run Stage 0 read-only inspect **in parallel** with `Read(reference.md)` and only the relevant process section of `standards.md` (don't waterfall docs across 3 turns).
 - **First-Shot Sketch Discipline:** Default to declarative `shape2d` (`sdk.compose_sketch_profiles`) for standard 2D outlines/pockets/links, `sdk.add_hole_points()` for bolt patterns, `with sdk.edit_sketch(sk)` for manual sketches (defers Fusion's 2D solver until exit), and `sdk.ensure_user_params()` for atomic batch parameter updates.
-- **Complexity-Tiered Transactional Batching (Same `GRP_01 → GRP_N` Timeline, 3× Fewer Turns):**
-  - **Single custom part (no COTS / no kinematics):** After Stage 0 inspect (or `# STAGE_0_SETUP` on a blank doc), merge Stages 0–4 (`declare_brief` → `GRP_01..GRP_04` + `assert_bbox` + `assert_clearance` + calibrated material + `safe_group_timeline`) into **1 transactional `with sdk.stage(CID)` script**. Run `sdk.verify_and_capture()` at Stage 5 + **1 `Read(sheet)`**. Skip `TodoWrite` ceremony and cold `fusion-cad-review` subagent once `verify_and_capture()` passes cleanly and you visually verify the 2×2+section sheet.
-  - **Multi-part assembly / mechanism:** Track the compact checklist below; merge **Stages 1–3** (`declare_brief`, `GRP_01..GRP_03/K`, `promote_body_to_component`, `assert_bbox`, `assert_clearance`) into **1 transactional script** and **Stage 4** (`GRP_N-1` joints + `GRP_N` fasteners + materials) into **1 script**. Only pause for a mid-build `sdk.capture_contact_sheet(..., views=("iso", "top"))` when modeling complex curved lofts/sweeps or multi-shell splits where bounding boxes can't catch surface artifacts.
+- **Complexity-Tiered Transactional Batching (Same Clean Timeline Anatomy, 3× Fewer Turns):**
+  - **Single custom part (no COTS / no kinematics):** After Stage 0 inspect (or `# STAGE_0_SETUP` on a blank doc), merge Stages 0–4 (`declare_brief` → `Master Datums`, `<Part Name>` + `assert_bbox` + `assert_clearance` + calibrated material + `safe_group_timeline`) into **1 transactional `with sdk.stage(CID)` script**. Run `sdk.verify_and_capture()` at Stage 5 + **1 `Read(sheet)`**. Skip `TodoWrite` ceremony and cold `fusion-cad-review` subagent once `verify_and_capture()` passes cleanly and you visually verify the 2×2+section sheet.
+  - **Multi-part assembly / mechanism:** Track the compact checklist below; merge **Stages 1–3** (`declare_brief`, `Master Datums`, `Purchased Hardware`, `Master Shell` / `<Part Name>`, `promote_body_to_component`, `assert_bbox`, `assert_clearance`) into **1 transactional script** and **Stage 4** (`Assembly Joints` + `Assembly Fasteners` + materials) into **1 script**. Only pause for a mid-build `sdk.capture_contact_sheet(..., views=("iso", "top"))` when modeling complex curved lofts/sweeps or multi-shell splits where bounding boxes can't catch surface artifacts.
 
 ```text
 Assembly Stage Checklist (multi-part / mechanism builds):
 - [ ] Stage 0 — Hardware Truth: read-only inspect (in parallel with docs), record creationId & up_axis, ask ONCE to save for linked inserts, measure COTS ODs (`measure_cylinder_diameters`).
-- [ ] Stages 1–3 — Skeleton, Massing, Interfaces & Promotion: `with sdk.stage(CID)` -> `declare_brief` (incl. `clearances`), `GRP_01..03/K`, `SK_MASTER_*` (sweep `pose_*` in 2D, lock build pose), COTS, solids/blends/split/lip/holes, `promote_body_to_component` BEFORE joints/fasteners; deterministic `assert_bbox` + `assert_clearance`.
-- [ ] Stage 4 — Kinematics, Fasteners & Materials (`GRP_N-1` & `GRP_N`): embedded hardware + calibrated materials; `sdk.rig_planar_loop` / `add_as_built_joint`; `mate_coaxial_rigid`; `safe_group_timeline`.
+- [ ] Stages 1–3 — Skeleton, Massing, Interfaces & Promotion: `with sdk.stage(CID)` -> `declare_brief` (incl. `clearances`), `Master Datums`, `Purchased Hardware`, `<Part Name>`, `SK_MASTER_*` (sweep `pose_*` in 2D, lock build pose), COTS, solids/blends/split/lip/holes, `promote_body_to_component` BEFORE joints/fasteners; deterministic `assert_bbox` + `assert_clearance`.
+- [ ] Stage 4 — Kinematics, Fasteners & Materials (`Assembly Joints` & `Assembly Fasteners`): embedded hardware + calibrated materials; `sdk.rig_planar_loop` / `add_as_built_joint`; `mate_coaxial_rigid`; `safe_group_timeline`.
 - [ ] Stage 5 — Atomic Verification & Sign-Off: run **1** `sdk.verify_and_capture(...)` call (atomic `stress_test_params_batch` + 5-pose `sweep_joint_and_check` + in-process `audit_design.audit()` incl. `brief["clearances"]` + 2×2 composite JPEG with `iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`) -> `Read(sheet)` -> hand the JSON bundle + JPEG directly to `fusion-cad-review` in a fresh subagent (Evidence-First mode) for assemblies, mechanisms, or manufacturing sign-off.
 ```
 

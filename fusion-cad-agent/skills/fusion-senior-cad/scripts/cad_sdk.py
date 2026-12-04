@@ -617,7 +617,7 @@ def promote_body_to_component(
                 if j.occurrenceOne is None or j.occurrenceTwo is None:
                     raise SequenceViolationError(
                         f"Cannot promote body '{body.name}' after root joint '{j.name}' already references Root geometry. "
-                        "Gold-Standard rule: promote Pattern-A bodies at the end of GRP_03 BEFORE adding joints or fasteners."
+                        "Gold-Standard rule: promote Pattern-A bodies at the end of Master Shell BEFORE adding joints or fasteners."
                     )
     occ = body.createComponent()
     if name:
@@ -2254,7 +2254,12 @@ def add_counterbored_holes(
 # ---------------------------------------------------------------------------
 
 def safe_group_timeline(design_or_tl, start_idx: int, end_idx: int, name: str, collapse: bool = True):
-    """Create a named GRP_ TimelineGroup over [start_idx, end_idx]; accepts Design or Timeline."""
+    """
+    Create a human-legible TimelineGroup over [start_idx, end_idx]; accepts Design or Timeline.
+    Prefer clear Title Case names (e.g. 'Master Datums', 'Purchased Hardware', 'Motor Mount',
+    'Assembly Joints', 'Assembly Fasteners') over cryptic GRP_01B_... prefixes.
+    """
+    design = design_or_tl if hasattr(design_or_tl, "timeline") else getattr(design_or_tl, "parentDesign", None)
     tl = design_or_tl.timeline if hasattr(design_or_tl, "timeline") else design_or_tl
     end_idx = min(end_idx, tl.markerPosition - 1)
     if end_idx < start_idx:
@@ -2276,6 +2281,17 @@ def safe_group_timeline(design_or_tl, start_idx: int, end_idx: int, name: str, c
         return None
     g = tl.timelineGroups.add(start_idx, end_idx)
     g.name = name
+    if design is not None:
+        try:
+            existing = []
+            attr = design.attributes.itemByName("senior_cad", "authored_timeline_groups")
+            if attr and attr.value:
+                existing = json.loads(attr.value)
+            if name not in existing:
+                existing.append(name)
+                design.attributes.add("senior_cad", "authored_timeline_groups", json.dumps(existing))
+        except Exception:
+            pass
     if collapse:
         try:
             g.isCollapsed = True

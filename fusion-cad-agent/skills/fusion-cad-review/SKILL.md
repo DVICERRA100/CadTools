@@ -22,7 +22,7 @@ Conduct an independent, adversarial review of the active Autodesk Fusion model. 
 Severities are strictly harmonized with `fusion-senior-cad`—**any `fail_reasons` entry blocks `PASS`**:
 
 - **CRITICAL (Auto-FAIL):**
-  - Unhealthy custom timeline items (`unhealthy_features`, including inside `GRP_` groups)
+  - Unhealthy custom timeline items (`unhealthy_features`, including inside collapsed timeline groups)
   - Cross-component solid `interferences` (`> 0.01 mm³`, exact zero-intra-COTS B-Rep check)
   - `fastener_crash_interferences` (buried screws `> 25%` fastener volume or `> 25 mm³` on small fasteners—never wave off as "thread overlap")
   - `brief_clearances` violations (`clearance_checks` measured `< min_mm` or `> max_mm`, or `UNRESOLVED`/`ERROR` pairs) or zero-clearance welds on moving/slip/CB/hex-pocket interfaces
@@ -62,5 +62,5 @@ If no sheet was attached (standalone mode), use read-only `fusion_mcp_read(query
 - **Verdict:** `PASS (CLEAN)` or `FAIL (<N> Critical, <M> Major)`
 - **Audit Summary:** Timeline health, `DesignBrief` & material/mass table, 3-Bucket interference & clearance results, kinematic sweep result, process compliance per part
 - **Critical Defects (must fix before sign-off):** Component, feature/dimension, physical failure mode, concrete fix
-- **Major / Minor Improvements:** CAD craft, Gold-Standard timeline order (`GRP_01 → GRP_N`), parametric resilience, DFM polish
+- **Major / Minor Improvements:** CAD craft, Gold-Standard human-legible timeline groups (`Master Datums` → `Purchased Hardware` → `<Part Name>` → `Assembly Joints`), parametric resilience, DFM polish
 - **Sign-off rule:** Never issue `PASS` while any Critical or Major defect, or any `audit_design.py` `fail_reasons` entry, remains unresolved.

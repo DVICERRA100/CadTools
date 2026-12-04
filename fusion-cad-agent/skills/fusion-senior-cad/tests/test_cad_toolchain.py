@@ -1082,6 +1082,83 @@ def run(_):
             self.assertGreater(r_diff["total_cluster_diff_px"], 200)
             self.assertTrue(os.path.exists(out_diff))
 
+    def test_human_legible_timeline_groups_not_misclassified_as_imported_cots(self):
+        class _FakeAttr:
+            def __init__(self, value):
+                self.value = value
+
+        class _FakeAttrs:
+            def __init__(self, store=None):
+                self._store = dict(store or {})
+            def itemByName(self, grp, name):
+                v = self._store.get((grp, name))
+                return _FakeAttr(v) if v is not None else None
+
+        class _FakeComp:
+            def __init__(self, name, role=None):
+                self.name = name
+                self.attributes = _FakeAttrs({("senior_cad", "component_role"): role} if role else {})
+
+        class _FakeEnt:
+            def __init__(self, obj_type, is_ref=False, comp=None):
+                self.objectType = obj_type
+                self.isReferencedComponent = is_ref
+                self.component = comp
+
+        class _FakeItem:
+            def __init__(self, name, entity):
+                self.name = name
+                self.entity = entity
+
+        class _FakeGrp:
+            def __init__(self, name, items):
+                self.name = name
+                self._items = items
+                self.count = len(items)
+            def item(self, i):
+                return self._items[i]
+
+        class _FakeGroups:
+            def __init__(self, grps):
+                self._grps = grps
+                self.count = len(grps)
+            def item(self, i):
+                return self._grps[i]
+
+        class _FakeTL:
+            def __init__(self, grps):
+                self.timelineGroups = _FakeGroups(grps)
+                self.count = len(grps)
+
+        grps = [
+            # 1. Human-legible linked COTS group -> MUST be custom (NOT imported bloat)
+            _FakeGrp("Purchased Hardware", [
+                _FakeItem("Component Insert MJ5208:1", _FakeEnt("adsk::fusion::Occurrence", is_ref=True, comp=_FakeComp("MJ5208"))),
+                _FakeItem("RG_Gearbox", _FakeEnt("adsk::fusion::RigidGroup")),
+            ]),
+            # 2. Human-legible custom component group -> MUST be custom (even without GRP_ prefix or brief)
+            _FakeGrp("Motor Mount", [
+                _FakeItem(" Motor Mount:1", _FakeEnt("adsk::fusion::Occurrence", is_ref=False, comp=_FakeComp("Motor Mount"))),
+                _FakeItem("SK_MM_Base", _FakeEnt("adsk::fusion::Sketch")),
+            ]),
+            # 3. Real unlinked local-import COTS group ("Component Insert ..." + isReferencedComponent=False) -> MUST be caught
+            _FakeGrp("Vendor_Servo_STEP", [
+                _FakeItem("Component Insert Vendor_Servo_STEP:1", _FakeEnt("adsk::fusion::Occurrence", is_ref=False, comp=_FakeComp("Vendor_Servo_STEP"))),
+                _FakeItem("BaseFeature1", _FakeEnt("adsk::fusion::BaseFeature")),
+            ]),
+            # 4. Real version-tagged local import group -> MUST be caught
+            _FakeGrp("Bearings_Pack v4", [
+                _FakeItem(" Bearings_Pack v4:1", _FakeEnt("adsk::fusion::Occurrence", is_ref=False, comp=_FakeComp("Bearings_Pack v4"))),
+                _FakeItem("Ex1", _FakeEnt("adsk::fusion::ExtrudeFeature")),
+            ]),
+        ]
+        tl = _FakeTL(grps)
+        imported = audit_design._imported_group_names(tl)
+        self.assertNotIn("Purchased Hardware", imported)
+        self.assertNotIn("Motor Mount", imported)
+        self.assertIn("Vendor_Servo_STEP", imported)
+        self.assertIn("Bearings_Pack v4", imported)
+
 
 if __name__ == "__main__":
     unittest.main()

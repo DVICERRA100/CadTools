@@ -259,7 +259,7 @@ def lint_fusion_script(script: str) -> list:
             if tail2 == "snapshots.add":
                 violations.append({
                     "line": node.lineno,
-                    "msg": "`snapshots.add` (Capture Position) is banned. Model components in-place at Identity from `SK_MASTER_*` and wire `sdk.add_as_built_joint(...)` in GRP_N-1.",
+                    "msg": "`snapshots.add` (Capture Position) is banned. Model components in-place at Identity from `SK_MASTER_*` and wire `sdk.add_as_built_joint(...)` in the Assembly Joints group.",
                 })
 
             if tail2 in ("filletFeatures.add", "filletFeatures.addRuleFillet", "filletFeatures.addFullRoundFillet"):
