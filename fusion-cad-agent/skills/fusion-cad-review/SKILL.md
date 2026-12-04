@@ -49,12 +49,14 @@ Measure directly with short read-only scripts (verify `up_axis` first):
 
 ## 3. Visual Verification Gate
 
-Capture and **read back** (restoring camera & visibility):
+Prefer **1 compact 2×2 JPEG contact sheet** (`sdk.capture_contact_sheet()`, `480×480` tiles → `960×960` JPEG in ~110 ms = 1 `Read` call) instead of 4–5 separate `1600×1000` PNGs. If fresh contact sheets and `audit_design.py` output were already attached by the caller, inspect them directly and only capture additional angles (e.g., hidden-shell internal view or section cut) if a specific detail is unclear:
 1. Front/top isometric and rear/bottom isometric
 2. Internal view with occluding shells hidden
 3. At least one **section cut** through bearing stacks, fastener bores, alignment lips, or clevis stacks
 
 Inspect for floating bodies, chamfer/fillet artifacts, accidental cut-throughs, misaligned bolt patterns, and knife edges.
+
+*(Calibration note: If the user is recreating a physically print-proven part, distinguish genuine assembly/crash defects from textbook FDM conservatism so the user can choose which DFM tweaks to take.)*
 
 ## 4. Verdict Format
 

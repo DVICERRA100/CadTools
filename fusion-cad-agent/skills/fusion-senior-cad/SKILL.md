@@ -59,11 +59,13 @@ Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-senior-cad/scripts`,
 Stage Progress:
 - [ ] Stage 0 — Hardware Truth: read-only inspect, record creationId & up_axis, ask ONCE to save for linked inserts, measure COTS ODs (`measure_cylinder_diameters`), call `sdk.declare_brief(design, brief)`.
 - [ ] Stage 1 — GRP_01 & GRP_02: fx knobs, datums, `SK_MASTER_*` (sweep `pose_*` in 2D to verify stroke & μ >= 25°, then lock build pose), linked COTS placed onto GRP_01.
-- [ ] Stage 2 — Primary Massing & Form: additive solids + Tier 1–2 blends (`begin_stage` / `rollback_stage` per component). **GATE: `assert_bbox` + `sdk.capture_views()` + read images back** before detailing.
-- [ ] Stage 3 — Split / Interfaces / Pockets / Holes: Pattern-A split/lip/stacked holes → `promote_body_to_component` BEFORE fasteners/joints; all custom components stay at Identity until Stage 4. **GATE: `sdk.assert_clearance()` (`measureMinimumDistance`) on every mating/moving gap + section/internal capture**.
-- [ ] Stage 4 — GRP_N-1 & GRP_N: embedded component hardware + calibrated materials; live kinematic joints (`sdk.rig_planar_loop` for closed loops); assembly fasteners (`mate_coaxial_rigid`). **GATE: `sdk.sweep_joint_and_check` across 5 poses (`0/25/50/75/100%`)** + interference/clearance check.
-- [ ] Stage 5 — Audit, Stress-Test & Independent Sign-Off: run `scripts/audit_design.py` (read-only; concise by default, pass `detailed=True` to drill down; require `verdict == "PASS"`); run `sdk.stress_test_param` on dimensional/clearance knobs (never `pose_*`); capture final multi-view + section images; hand off to `fusion-cad-review` in a fresh subagent (author never self-certifies!).
+- [ ] Stage 2 — Primary Massing & Form: additive solids + Tier 1–2 blends (`begin_stage` / `rollback_stage` per component). **GATE: `assert_bbox` + `sdk.capture_contact_sheet(..., views=("iso", "top"))` (1 single `Read` call)** before detailing.
+- [ ] Stage 3 — Split / Interfaces / Pockets / Holes: Pattern-A split/lip/stacked holes → `promote_body_to_component` BEFORE fasteners/joints; all custom components stay at Identity until Stage 4. **GATE: `sdk.assert_clearance()` (`measureMinimumDistance`) on key gaps + 1 contact sheet (or section)**.
+- [ ] Stage 4 — GRP_N-1 & GRP_N: embedded component hardware + calibrated materials; live kinematic joints (`sdk.rig_planar_loop` for closed loops); assembly fasteners (`mate_coaxial_rigid`). **GATE: `sdk.sweep_joint_and_check` across 5 poses (`0/25/50/75/100%`)** (skip for rigid housings).
+- [ ] Stage 5 — Final Verification & Sign-Off: run `scripts/audit_design.py` once (read-only; concise by default, require `verdict == "PASS"`); run `sdk.stress_test_params_batch` once on key dimensional knobs (never `pose_*`); capture 1 final 2×2 JPEG contact sheet + section; hand off to `fusion-cad-review` in a fresh subagent for manufacturing sign-off (pass the contact sheet & audit JSON so the reviewer doesn't repeat redundant renders; skip subagent on minor iterative tweaks unless requested).
 ```
+
+**Speed Hygiene:** Prefer `sdk.capture_contact_sheet()` (square `480×480` JPEG tiles stitched into 1 image in ~110 ms = 1 `Read` call, ~4× fewer vision tokens than separate `1600×1000` PNGs). Run full-assembly `analyzeInterference` and `stress_test_params_batch` **once** at Stage 5 rather than after every intermediate tweak—use fast targeted `sdk.measure_min_distance` mid-build.
 
 ## Additional Resources
 

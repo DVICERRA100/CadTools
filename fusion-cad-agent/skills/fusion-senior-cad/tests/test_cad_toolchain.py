@@ -332,5 +332,49 @@ class TestShape2DComposer(unittest.TestCase):
         self.assertIn("BBox:", svg)
 
 
+class TestFastCaptureHelpers(unittest.TestCase):
+    def _write_solid_bmp(self, path: str, w: int, h: int, bgr: tuple):
+        import struct
+        row = bytes(bgr) * w
+        pad = b"\x00" * ((4 - (w * 3) % 4) % 4)
+        px = (row + pad) * h
+        hdr = struct.pack("<2sIHHI", b"BM", 54 + len(px), 0, 0, 54)
+        dib = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(px), 2835, 2835, 0, 0)
+        with open(path, "wb") as f:
+            f.write(hdr + dib + px)
+
+    def test_stitch_bmp_grid_2x2_and_1x2(self):
+        import struct, tempfile
+        with tempfile.TemporaryDirectory() as td:
+            tiles = [os.path.join(td, f"t{i}.bmp") for i in range(4)]
+            colors = [(10, 20, 30), (40, 50, 60), (70, 80, 90), (100, 110, 120)]
+            for p, c in zip(tiles, colors):
+                self._write_solid_bmp(p, 16, 12, c)
+
+            out2x2 = os.path.join(td, "sheet2x2.bmp")
+            w, h = cad_sdk._stitch_bmp_grid(tiles, out2x2, cols=2)
+            self.assertEqual((w, h), (32, 24))
+            with open(out2x2, "rb") as f:
+                raw = f.read()
+            self.assertEqual(raw[:2], b"BM")
+            self.assertEqual(struct.unpack_from("<ii", raw, 18), (32, 24))
+
+            out1x2 = os.path.join(td, "sheet1x2.bmp")
+            w2, h2 = cad_sdk._stitch_bmp_grid(tiles[:2], out1x2, cols=2)
+            self.assertEqual((w2, h2), (32, 12))
+
+    def test_capture_defaults_are_fast_square_jpeg(self):
+        import inspect
+        sig = inspect.signature(cad_sdk.capture_views)
+        self.assertEqual(sig.parameters["fmt"].default, "jpg")
+        self.assertEqual(sig.parameters["width"].default, 640)
+        self.assertEqual(sig.parameters["height"].default, 640)
+        self.assertIn("views", sig.parameters)
+
+        sig_cs = inspect.signature(cad_sdk.capture_contact_sheet)
+        self.assertEqual(sig_cs.parameters["tile_size"].default, 480)
+        self.assertEqual(len(sig_cs.parameters["views"].default), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
