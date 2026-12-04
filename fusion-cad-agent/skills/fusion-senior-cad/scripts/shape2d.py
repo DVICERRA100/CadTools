@@ -580,6 +580,231 @@ class Polygon(Shape2D):
         return [f'<polygon points="{s}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>']
 
 
+def _stroke_arc_2d(
+    sx: float, sy: float, mx: float, my: float, ex: float, ey: float,
+    cx: float, cy: float, r: float, steps: int = 16,
+) -> List[Tuple[float, float]]:
+    """Sample a 2D circular arc from `(sx, sy)` through `(mx, my)` to `(ex, ey)` centered at `(cx, cy)`."""
+    a0 = math.atan2(sy - cy, sx - cx)
+    am = math.atan2(my - cy, mx - cx)
+    a1 = math.atan2(ey - cy, ex - cx)
+    # Normalize sweep direction so am lies between a0 and a1
+    ccw_m = (am - a0) % (2.0 * math.pi)
+    ccw_1 = (a1 - a0) % (2.0 * math.pi)
+    if ccw_1 < 1e-9:
+        sweep = 2.0 * math.pi
+    elif ccw_m <= ccw_1 + 1e-6:
+        sweep = ccw_1
+    else:
+        sweep = ccw_1 - 2.0 * math.pi
+    pts: List[Tuple[float, float]] = []
+    for k in range(steps + 1):
+        ang = a0 + sweep * (k / steps)
+        pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+    return pts
+
+
+def _rounded_poly_segments(verts: Sequence[Tuple[float, float, float]]) -> List[list]:
+    """Convert `[(x, y, r), ...]` vertices into compact `['L', ...]` / `['A', ...]` segments."""
+    n = len(verts)
+    if n < 3:
+        raise ValueError("RoundedPoly requires at least 3 vertices.")
+    # Compute trim points and corner arc metadata for each vertex
+    trims: List[Tuple[Tuple[float, float], Tuple[float, float], Optional[Tuple[float, float, float, float, float]]]] = []
+    for i in range(n):
+        px, py, _ = verts[(i - 1) % n]
+        vx, vy, r = verts[i]
+        nx, ny, _ = verts[(i + 1) % n]
+        if r <= 1e-6:
+            trims.append(((vx, vy), (vx, vy), None))
+            continue
+        d1x, d1y = px - vx, py - vy
+        d2x, d2y = nx - vx, ny - vy
+        l1 = math.hypot(d1x, d1y)
+        l2 = math.hypot(d2x, d2y)
+        if l1 < 1e-9 or l2 < 1e-9:
+            trims.append(((vx, vy), (vx, vy), None))
+            continue
+        u1x, u1y = d1x / l1, d1y / l1
+        u2x, u2y = d2x / l2, d2y / l2
+        dot = max(-0.999999, min(0.999999, u1x * u2x + u1y * u2y))
+        ang = math.acos(dot)
+        half = 0.5 * ang
+        tan_half = math.tan(half)
+        if abs(tan_half) < 1e-9:
+            trims.append(((vx, vy), (vx, vy), None))
+            continue
+        t_dist = min(r / tan_half, 0.48 * l1, 0.48 * l2)
+        eff_r = t_dist * tan_half
+        p_in = (vx + u1x * t_dist, vy + u1y * t_dist)
+        p_out = (vx + u2x * t_dist, vy + u2y * t_dist)
+        bx, by = u1x + u2x, u1y + u2y
+        bl = math.hypot(bx, by)
+        if bl < 1e-9:
+            trims.append(((vx, vy), (vx, vy), None))
+            continue
+        bx, by = bx / bl, by / bl
+        c_dist = eff_r / max(1e-9, math.sin(half))
+        cx, cy = vx + bx * c_dist, vy + by * c_dist
+        mx, my = cx - bx * eff_r, cy - by * eff_r
+        trims.append((p_in, p_out, (mx, my, cx, cy, eff_r)))
+
+    segs: List[list] = []
+    for i in range(n):
+        p_in, p_out, arc_info = trims[i]
+        next_in = trims[(i + 1) % n][0]
+        if arc_info is not None:
+            mx, my, cx, cy, eff_r = arc_info
+            segs.append(["A", p_in[0], p_in[1], mx, my, p_out[0], p_out[1], cx, cy, eff_r])
+        if math.hypot(next_in[0] - p_out[0], next_in[1] - p_out[1]) > 1e-5:
+            segs.append(["L", p_out[0], p_out[1], next_in[0], next_in[1]])
+    return segs
+
+
+class RoundedRect(Shape2D):
+    """Axis-aligned rounded rectangle centered at `(cx, cy)` with width `w`, height `h`, corner radius `r`."""
+
+    def __init__(self, cx: Val, cy: Val, w: Val, h: Val, r: Val):
+        self.cx, self.cy, self.w, self.h, self.r = cx, cy, w, h, r
+
+    def _eval(self, params=None, design=None) -> Tuple[float, float, float, float, float]:
+        cx = eval_mm(self.cx, params, design)
+        cy = eval_mm(self.cy, params, design)
+        w = eval_mm(self.w, params, design)
+        h = eval_mm(self.h, params, design)
+        r = min(eval_mm(self.r, params, design), 0.5 * min(w, h) - 1e-6)
+        return cx, cy, w, h, max(0.0, r)
+
+    def bake(self, params=None, design=None) -> "RoundedRect":
+        cx, cy, w, h, r = self._eval(params, design)
+        return RoundedRect(cx, cy, w, h, r)
+
+    def contains(self, x: float, y: float, params=None, design=None) -> bool:
+        cx, cy, w, h, r = self._eval(params, design)
+        dx = abs(x - cx) - (0.5 * w - r)
+        dy = abs(y - cy) - (0.5 * h - r)
+        if dx <= 0.0 and dy <= 0.0:
+            return True
+        qx = max(dx, 0.0)
+        qy = max(dy, 0.0)
+        return (qx * qx + qy * qy) <= (r + 1e-6) ** 2
+
+    def bounds(self, params=None, design=None) -> Tuple[float, float, float, float]:
+        cx, cy, w, h, _ = self._eval(params, design)
+        return (cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h)
+
+    def to_segments(self, params=None, design=None) -> List[list]:
+        cx, cy, w, h, r = self._eval(params, design)
+        x0, y0 = cx - 0.5 * w, cy - 0.5 * h
+        x1, y1 = cx + 0.5 * w, cy + 0.5 * h
+        return _rounded_poly_segments([(x0, y0, r), (x1, y0, r), (x1, y1, r), (x0, y1, r)])
+
+    def svg_outline(self, params=None, design=None) -> List[str]:
+        cx, cy, w, h, r = self._eval(params, design)
+        return [
+            f'<rect x="{cx - 0.5*w:.3f}" y="{-(cy + 0.5*h):.3f}" width="{w:.3f}" height="{h:.3f}" '
+            f'rx="{r:.3f}" ry="{r:.3f}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>'
+        ]
+
+
+class RoundedPoly(Shape2D):
+    """Closed polygon with per-vertex corner radii: `[(x, y, r), ...]` (2-tuples default `r=0`)."""
+
+    def __init__(self, vertices: Sequence[Sequence[Val]]):
+        if len(vertices) < 3:
+            raise ValueError("RoundedPoly requires at least 3 vertices.")
+        self.vertices = [
+            (v[0], v[1], v[2] if len(v) >= 3 else 0.0)
+            for v in vertices
+        ]
+
+    def _eval_verts(self, params=None, design=None) -> List[Tuple[float, float, float]]:
+        return [
+            (eval_mm(x, params, design), eval_mm(y, params, design), max(0.0, eval_mm(r, params, design)))
+            for x, y, r in self.vertices
+        ]
+
+    def to_loop2d(self, params=None, design=None) -> "Loop2D":
+        segs = _rounded_poly_segments(self._eval_verts(params, design))
+        return Loop2D(segs)
+
+    def bake(self, params=None, design=None) -> "Loop2D":
+        return self.to_loop2d(params, design)
+
+    def contains(self, x: float, y: float, params=None, design=None) -> bool:
+        return self.to_loop2d(params, design).contains(x, y)
+
+    def bounds(self, params=None, design=None) -> Tuple[float, float, float, float]:
+        return self.to_loop2d(params, design).bounds()
+
+    def svg_outline(self, params=None, design=None) -> List[str]:
+        return self.to_loop2d(params, design).svg_outline()
+
+
+class Loop2D(Shape2D):
+    """
+    Declarative 2D closed profile built directly from compact chained blueprint segments:
+      - `["L", u0, v0, u1, v1]`
+      - `["A", su, sv, mu, mv, eu, ev, cu, cv, r]`
+    Compiles directly into native Fusion lines + arcs with coincident endpoints and origin anchoring.
+    """
+
+    def __init__(self, segments: Sequence[Sequence], anchor_params: Optional[Dict[str, Val]] = None):
+        if not segments:
+            raise ValueError("Loop2D requires at least one segment.")
+        self.segments = [list(s) for s in segments]
+        self.anchor_params = dict(anchor_params or {})
+        self._cached_ring: Optional[List[Tuple[float, float]]] = None
+
+    def _eval_segments(self, params=None, design=None) -> List[list]:
+        out = []
+        for s in self.segments:
+            kind = str(s[0]).upper()
+            vals = [eval_mm(v, params, design) for v in s[1:]]
+            out.append([kind] + vals)
+        return out
+
+    def _ring(self, params=None, design=None) -> List[Tuple[float, float]]:
+        if params is None and design is None and self._cached_ring is not None:
+            return self._cached_ring
+        segs = self._eval_segments(params, design)
+        ring: List[Tuple[float, float]] = []
+        for s in segs:
+            if s[0] == "L":
+                p0, p1 = (s[1], s[2]), (s[3], s[4])
+                if not ring or math.hypot(p0[0] - ring[-1][0], p0[1] - ring[-1][1]) > 1e-4:
+                    ring.append(p0)
+                ring.append(p1)
+            elif s[0] == "A":
+                pts = _stroke_arc_2d(s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], steps=16)
+                for p in pts:
+                    if not ring or math.hypot(p[0] - ring[-1][0], p[1] - ring[-1][1]) > 1e-4:
+                        ring.append(p)
+        if len(ring) > 1 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) < 1e-4:
+            ring.pop()
+        if params is None and design is None:
+            self._cached_ring = ring
+        return ring
+
+    def bake(self, params=None, design=None) -> "Loop2D":
+        return Loop2D(self._eval_segments(params, design), self.anchor_params)
+
+    def contains(self, x: float, y: float, params=None, design=None) -> bool:
+        ring = self._ring(params, design)
+        return len(ring) >= 3 and point_in_polygon(x, y, ring)
+
+    def bounds(self, params=None, design=None) -> Tuple[float, float, float, float]:
+        ring = self._ring(params, design)
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def svg_outline(self, params=None, design=None) -> List[str]:
+        ring = self._ring(params, design)
+        s = " ".join(f"{x:.3f},{-y:.3f}" for x, y in ring)
+        return [f'<polygon points="{s}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>']
+
+
 # ---------------------------------------------------------------------------
 # Instant Pure-Python SVG Preview (inspect shapes before mutating Fusion!)
 # ---------------------------------------------------------------------------
@@ -795,6 +1020,55 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
             prev_pt = ln.endSketchPoint
         for (xv, yv), (xm, ym), sp in zip(leaf.points, pts_mm, sk_pts):
             _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
+
+    elif isinstance(leaf, (RoundedRect, RoundedPoly, Loop2D)):
+        arcs = sk.sketchCurves.sketchArcs
+        if isinstance(leaf, RoundedRect):
+            segs = leaf.to_segments(design=design)
+        elif isinstance(leaf, RoundedPoly):
+            segs = leaf.to_loop2d(design=design)._eval_segments()
+        else:
+            segs = leaf._eval_segments(design=design)
+        if not segs:
+            return
+        first_sk_pt = None
+        prev_sk_pt = None
+        created_curves = []
+        for idx, seg in enumerate(segs):
+            is_last = (idx == len(segs) - 1)
+            kind = seg[0]
+            if kind == "L":
+                sx, sy, ex, ey = seg[1], seg[2], seg[3], seg[4]
+                p_start = prev_sk_pt if prev_sk_pt is not None else adsk.core.Point3D.create(sx * MM, sy * MM, 0)
+                p_end = first_sk_pt if is_last else adsk.core.Point3D.create(ex * MM, ey * MM, 0)
+                ln = lines.addByTwoPoints(p_start, p_end)
+                if first_sk_pt is None:
+                    first_sk_pt = ln.startSketchPoint
+                    _dim_point_to_origin(sk, ln.startSketchPoint, sx, sy, sx, sy)
+                if not is_last:
+                    _dim_point_to_origin(sk, ln.endSketchPoint, ex, ey, ex, ey)
+                prev_sk_pt = ln.endSketchPoint
+                created_curves.append(("L", ln, seg))
+            elif kind == "A":
+                sx, sy, mx, my, ex, ey, cx, cy, r = seg[1:10]
+                p_start = prev_sk_pt if prev_sk_pt is not None else adsk.core.Point3D.create(sx * MM, sy * MM, 0)
+                p_mid = adsk.core.Point3D.create(mx * MM, my * MM, 0)
+                p_end = first_sk_pt if is_last else adsk.core.Point3D.create(ex * MM, ey * MM, 0)
+                arc = arcs.addByThreePoints(p_start, p_mid, p_end)
+                if first_sk_pt is None:
+                    first_sk_pt = arc.startSketchPoint
+                    _dim_point_to_origin(sk, arc.startSketchPoint, sx, sy, sx, sy)
+                if not is_last:
+                    _dim_point_to_origin(sk, arc.endSketchPoint, ex, ey, ex, ey)
+                try:
+                    dr = dims.addRadialDimension(
+                        arc, adsk.core.Point3D.create((cx + r * 0.7) * MM, (cy + r * 0.7) * MM, 0)
+                    )
+                    dr.parameter.expression = f"{r:.6g} mm"
+                except RuntimeError:
+                    pass
+                prev_sk_pt = arc.endSketchPoint
+                created_curves.append(("A", arc, seg))
 
 
 def _profile_rings_mm(prof) -> Tuple[List[Tuple[float, float]], List[List[Tuple[float, float]]]]:

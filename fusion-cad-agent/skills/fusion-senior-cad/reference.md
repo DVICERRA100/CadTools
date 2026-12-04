@@ -34,14 +34,15 @@ def run(_context: str):
 - **Check up-axis first** (`Y-up` vs `Z-up`) and persist it in `sdk.declare_brief(design, brief)`.
 - **Operation strings:** `extrude_*`, `revolve_profile`, `loft_profiles`, and `sweep_profile` accept clean strings (`"new"`, `"join"`, `"cut"`, `"intersect"`) alongside `adsk.fusion.FeatureOperations.*` enums.
 
-## 2. Exact `cad_sdk` & `shape2d` Typed Signature Card
+## 2. Exact `cad_sdk` & `shape2d` Typed Signature & Return-Contract Card
 
-*(Auto-verified against `cad_sdk.py` in `tests/test_cad_toolchain.py` — no need to grep 3,000 lines of Python.)*
+*(Auto-verified against `cad_sdk.py` in `tests/test_cad_toolchain.py` — **do NOT `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds**; this card is the authoritative API contract.)*
 
 ```python
-# Session, Brief, Parameters, Components & Materials
+# Session, Checkpoints, Brief, Parameters, Lookups, Components & Materials
 sdk.stage(expected_creation_id)                             # contextmanager -> (doc, design, root); auto-rollback
 sdk.cleanup_stage(clean_creation_id, dirty_creation_id)     # contextmanager -> proves Dirty untouched; auto-rollback Clean
+sdk.checkpoint(design, label, rollback_on_error=True, reraise=False)  # nested partial-commit checkpoint -> CheckpointResult
 sdk.save_new_clean_document(clean_doc, name, folder, dirty_creation_id)  # initial saveAs for brand-new Clean doc only
 sdk.tag_component(comp, tag_name, value="1")                # tag local_cots_fallback / organic_seed_fallback
 sdk.edit_sketch(sketch, require_constrained=False, allow_spline_or_text=True)  # pauses 2D solver until exit
@@ -50,8 +51,14 @@ sdk.ensure_user_param(design, name, expr, units=None, comment="")
 sdk.ensure_user_params(design, specs) -> dict               # specs={name: expr | (expr, comment)}; 1 modifyParameters call
 sdk.create_component(parent_comp, name) -> Occurrence
 sdk.instance_component(parent_comp, existing_comp, transform=None) -> Occurrence
-sdk.assign_material(comp, material_names) -> Optional[str]  # accepts str OR list[str]
+sdk.find_occ(root, name) -> Optional[Occurrence]            # O(1) lookup by occurrence/component name
+sdk.find_body(root, name) -> Optional[BRepBody]             # O(1) visible solid lookup by body/component name
+sdk.assign_material(comp, material_names, fallback_base=None, density_g_cm3=None, strict=False) -> Optional[str]  # aliases + custom density addByCopy
 sdk.insert_cots(parent_comp, data_file, transform=None, linked=True) -> Occurrence
+sdk.rehydrate_cots_manifest(parent_comp, cots_manifest, filter_fn=None, pose_overrides=None, skip_occurrences=None, resolve_data_file=None, pose_tol_mm=0.01, pose_tol_deg=0.01) -> dict  # keys: inserted, occurrences, unlinked_local_cots, skipped
+sdk.anchor_rehydrated_cots(root, cots_occs, host_map=None, packet=None, mode="as_built_rigid", group_name="Assembly Fasteners") -> dict  # 1-call rigid AsBuiltJoint anchoring
+sdk.rig_joints_from_packet(root, packet_or_path, occ_name_map=None, group_name="Assembly Joints") -> dict  # 1-call packet-driven joint rigging
+sdk.compile_part(root, spec, packet_path=None, verify=True, waived_regions=None) -> dict  # 1-call batch part builder + checkpoints + inline verify_part_gate
 sdk.promote_body_to_component(body, name) -> Occurrence
 sdk.safe_group_timeline(design_or_tl, start_idx, end_idx, name, collapse=True)
 
@@ -73,6 +80,7 @@ sdk.find_brep_by_ray(comp, origin_mm, dir_xyz, entity_type="face", tol_mm=-1.0)
 
 # Sketches & Declarative 2D Boolean Composer (shape2d: +, |, -, &, ^)
 sdk.Circle(cx, cy, r) | sdk.Rect(cx, cy, w, h) | sdk.Slot(x1, y1, x2, y2, r)
+sdk.RoundedRect(cx, cy, w, h, r) | sdk.RoundedPoly(vertices) | sdk.Loop2D(segments, anchor_params=None)
 sdk.TangentHull([(cx, cy, r), ...], closed=False) | sdk.Polygon([(x, y), ...])
 sdk.compose_sketch_profiles(sk, shape, design=None, constrain_check=True) -> ObjectCollection
 sdk.sketch_on_face(comp, face, name, project_edges=False, occurrence=None) -> Sketch
@@ -81,12 +89,12 @@ sdk.add_hole_points(sketch, points_xy, design=None) -> list[SketchPoint]  # [(x,
 sdk.finish_sketch(sketch, require_constrained=True, allow_spline_or_text=True)  # pinpoints free entities on fail
 sdk.select_profile_by_centroid(sketch, target_model_mm, max_dist_mm=None) | sdk.find_largest_profile(sk)
 
-# Solids, Blends, Lips & Holes (operation accepts "new"|"join"|"cut"|"intersect" or enum)
-sdk.extrude_distance(comp, profile, expr, operation=None, name=None, participant_bodies=None, direction=None, start_offset_expr=None, sketch_occ=None)
+# Solids, Blends, Lips, Holes & Threads (operation accepts "new"|"join"|"cut"|"intersect" or enum)
+sdk.extrude_distance(comp, profile, expr, operation=None, name=None, participant_bodies=None, direction=None, start_offset_expr=None, sketch_occ=None, taper_angle_expr=None)
 sdk.extrude_to_face(comp, profile, target_face, operation=None, name=None, participant_bodies=None, direction=None, sketch_occ=None, is_chained=False)
 sdk.extrude_through_all(comp, profile, operation=None, direction=None, name=None, participant_bodies=None, sketch_occ=None)
 sdk.revolve_profile(comp, profile, axis, angle_expr="360 deg", operation=None, name=None, participant_bodies=None)
-sdk.cut_constant_wall_pocket(comp, body, host_face, wall_t_expr, depth_expr, name="POCKET_WeightRelief", floor_fillet_expr=None)
+sdk.cut_constant_wall_pocket(comp, body, host_face, wall_t_expr, depth_expr, name="POCKET_WeightRelief", floor_fillet_expr=None, taper_angle_expr=None)
 sdk.loft_profiles(comp, profiles, operation=None, is_solid=True, guide_rails=None, centerline=None, name=None)
 sdk.sweep_profile(comp, profile, path_curves, is_chained=True, operation=None, name=None)
 sdk.shell_body(comp, open_faces, thickness_expr, direction="inside", name=None)
@@ -102,28 +110,43 @@ sdk.apply_chamfer(comp, edges, dist_expr, name=None, tangent_chain=False, dist2_
 sdk.add_interlocking_lip(comp, male_body, female_body, clr_param_name, name_prefix="Lip") -> (cb, of)
 sdk.add_simple_holes(comp, sketch_points, hole_dia_expr, depth_expr=None, name=None, participant_bodies=None, drill_dir_xyz=None)
 sdk.add_counterbored_holes(comp, sketch_points, hole_dia_expr, cb_dia_expr, cb_depth_expr, depth_expr=None, name=None, participant_bodies=None, drill_dir_xyz=None, screw_head_od_mm=None)
+sdk.add_thread(comp, cyl_faces, designation, thread_class="6H", is_internal=True, is_modeled=False, name=None)
+sdk.add_tapped_holes(comp, sketch_points, designation, depth_expr=None, thread_class="6H", is_modeled=False, participant_bodies=None, drill_dir_xyz=None, name=None)
 
-# Kinematics, Stress Tests & One-Call Stage-5 Verification
+# Kinematics, Stress Tests, Shift-Left Micro-Gate & 1-Call Unified Sign-Off
 sdk.mate_coaxial_rigid(parent_comp, moving_occ, moving_circle_edge, target_circle_edge, name, axis_vec, expect_centroid_sign=None, anchor_pt_mm=None)
 sdk.add_as_built_joint(root, occ1, occ2, motion, name, pivot_edge=None, min_deg=None, max_deg=None)  # motion: rigid|revolute|cylindrical|slider
 sdk.rig_planar_loop(root, frame_occ, pivot_specs)           # [(occ1, occ2, bore_edge, name, min_deg, max_deg), ...]
 sdk.sweep_joint_and_check(design, joint, deltas_deg, check_fn, refresh_ui=False)
+sdk.run_kinematic_sweep(design, joint=None, deltas_deg=None, check_fn=None, refresh_ui=False) -> dict  # moving-only 5-pose matrix
 sdk.stress_test_params_batch(design, deltas_by_name, checks=None, refresh_ui=False, require_sensitivity=True)
+sdk.set_clean_viewport_state(design) -> dict
+sdk.auto_section_plane(design, up_axis=None)
 sdk.capture_contact_sheet(out_path, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480, hide_occs=None)
-sdk.capture_composite_sheet(design, out_path, up_axis=(0,1,0), tile_size=480, hide_occs=None, section_plane=None, section_offset_mm=0.0, section_flip=False)
+sdk.capture_composite_sheet(design, out_path, up_axis=(0,1,0), tile_size=480, hide_occs=None, section_plane=None, section_offset_mm=0.0, section_flip=False, anti_aliased=True, jpeg_quality=82, keep_tiles=False, hide_ui_glyphs=True)
+sdk.verify_part_gate(design, part_names, packet_or_path=None, baseline_keys=None, smt_indices=None, waived_regions=None, t_global=None, hausdorff_tol_mm=0.05, allow_same_document=False, require_fully_constrained_sketches=True, check_material=True, check_threads=True, check_neighbors=True, check_dfm=True, check_coaxial=True, approved_material_changes=None) -> dict  # <500ms shift-left gate
+sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path=None, triptych_path=None, up_axis=None, stress_deltas=None, sweep_spec=None, auto_sweep=True, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, tile_size=480) -> dict  # 1-call audit+parity+sweep+stress+renders
 sdk.verify_and_capture(design, out_path, up_axis=None, stress_deltas=None, sweep_spec=None, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, tile_size=480, detailed=False) -> dict
 
 # CAD Cleanup & 7-Layer Parity Engine (`cad_parity.py`, lazily re-exported on `sdk`)
-cad_parity.extract_forensic_packet(design, out_dir="/tmp/cad_parity_baseline", include_locked_pngs=True, up_axis=None, tile_size=480) -> dict
-cad_parity.verify_cad_parity(clean_design, packet_or_path, t_global=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, hausdorff_tol_mm=0.05, build_triptych_path=None, tile_size=480) -> dict
-cad_parity.capture_locked_ortho_views(design, out_prefix, shared_bbox_cm, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480) -> list
+sdk.inspect_part_blueprint(packet_or_path, part_selector, max_slices=8, emit_svg_path=None, force_recompute=False, compact=True) -> dict  # compact 2D loops + hole_stacks + interfaces
+sdk.summarize_part_blueprint(bp_or_path, max_json_bytes=7800) -> dict
+sdk.verify_part_parity(clean_design, part_names, packet_or_path, baseline_keys=None, smt_indices=None, waived_regions=None, t_global=None, hausdorff_tol_mm=0.05, allow_same_document=False, require_fully_constrained_sketches=True, check_material=True, check_threads=True, check_neighbors=True, check_dfm=True, check_coaxial=True, approved_material_changes=None) -> dict
+cad_parity.extract_forensic_packet(design, out_dir="/tmp/cad_parity_baseline", include_locked_pngs=True, include_part_blueprints=True, up_axis=None, tile_size=480) -> dict
+cad_parity.verify_cad_parity(clean_design, packet_or_path, t_global=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, hausdorff_tol_mm=0.05, build_triptych_path=None, tile_size=480, precollected=None) -> dict
+cad_parity.capture_locked_ortho_views(design, out_prefix, shared_bbox_cm, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480, hide_ui_glyphs=True, glyph_report=None) -> list
 cad_parity.compose_parity_triptych(dirty_tiles, clean_tiles, out_path, xor_defects_mm=None, shared_bbox_cm=None, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), diff_threshold=24, gain=8.0) -> dict
 audit_design.forensic_triage(design, report=None) -> dict   # CLEAN | SURGICAL_REWRITE | CLEAN_SHEET_REMASTER
 ```
 
+### Composite Verb Return Contracts (Zero Source-File Grep Needed)
+- **`compile_part()` returns:** `{verdict, part, elapsed_s, material, grouped, ops_completed, ops_total, failed_op: {name, error, rolled_back_count}|None, bbox_error, gate}`
+- **`verify_part_gate()` returns:** `{verdict, elapsed_s, part_names, missing_vol_mm3, extra_vol_mm3, hausdorff_mm, material_mismatches, missing_threads, neighbor_interferences, dfm_findings, coaxial_misalignments, unconstrained_sketches, unhealthy_features, reasons, defects: [{..., blueprint_hint}]}`
+- **`full_signoff_bundle()` returns:** `{verdict, elapsed_s, clean_fingerprint, fail_reasons, failures, stress_test, kinematic_sweep: {status, joint, worst_clearance_mm, poses: [...]}, audit_counts, clearance_checks, dfm_findings, verified_hardware_fits_count, suspicious_fit_candidates, brief_material_mismatches, coaxial_alignment, custom_materials_mass, parity_summary, artifacts: {composite_sheet_path, triptych_path, full_json_path}}`
+
 ## 3. Native Fusion MCP Tools (Call Directly — Don't Script in Python!)
 
-- **One-call Stage 5 verification (default):** Call `res = sdk.verify_and_capture(design, "/tmp/verify_sheet.jpg", stress_deltas={...}, section_plane=root.xYConstructionPlane, hide_occs=[cover_occ]); print(json.dumps(res, indent=2))` — runs stress test, 5-pose sweep, zero-intra-COTS audit + `brief["clearances"]`, and stitches one 2×2 JPEG (`iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`) in ~85 ms (**1 Fusion call + 1 `Read` call**).
+- **One-call Stage 5 sign-off bundle (default):** Call `res = sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path="/tmp/cad_parity_baseline/forensic_packet.json", triptych_path="/tmp/parity_triptych.jpg", stress_deltas={...}); print(json.dumps(res, indent=2))` — runs **1 unified body/interference collection**, stress test, moving-only 5-pose kinematic sweep, `audit_design.audit`, `cad_parity.verify_cad_parity` (when `parity_packet_path` given), 2×2 composite sheet + C-speed pixel-locked parity triptych, and caches the full JSON bundle with a matching `clean_fingerprint` for zero-rework review handoff (**1 Fusion call + 1–2 `Read` calls**).
 - **Mid-build visual check (when needed):** Call `sdk.capture_contact_sheet("/tmp/stage_sheet.jpg", up_axis=..., views=("iso", "top"))` (~50 ms in-process via macOS CoreGraphics), or `fusion_mcp_read(queryType="screenshot", direction="iso-top-right"|"iso-bottom-left"|"front"|"top"|"right", width=640, height=640)` for a single quick angle with zero temp files.
 - **Exact Fusion SDK docs:** Call `fusion_mcp_read(queryType="apiDocumentation", filter="adsk.fusion.<Class>", searchPattern="...")` before calling any unfamiliar API—local, instant, and version-exact.
 - **Open-dialog diagnostics & COTS search:** Call `fusion_mcp_read(queryType="activeCommand")` if a mutating script fails due to an open dialog, and `fusion_mcp_read(queryType="document", operation="open"|"search")` for tab/COTS discovery.

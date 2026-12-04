@@ -1,0 +1,299 @@
+"""
+_geom_math.py — Pure-Python shared geometry, rigid-transform, COTS-tree, timeline-leaf,
+and clean-fingerprint utilities shared across `cad_sdk.py`, `cad_parity.py`, `audit_design.py`,
+`cad_blueprint.py`, and `cad_compiler.py`.
+
+Zero Fusion imports required at module import time (100% unit-testable offline).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, List, Optional, Sequence, Tuple
+
+MM = 0.1  # Fusion internal unit is cm (1 mm = 0.1 cm)
+
+_UI_GLYPH_ATTRS = (
+    "isJointsFolderLightBulbOn",
+    "isOriginFolderLightBulbOn",
+    "isConstructionFolderLightBulbOn",
+    "isSketchFolderLightBulbOn",
+)
+
+
+def matrix_pose_delta(m1: Sequence[float], m2: Sequence[float]) -> Tuple[float, float]:
+    """Return `(translation_delta_mm, rotation_delta_deg)` between two row-major 4x4 Fusion cm matrices."""
+    tx = (float(m2[3]) - float(m1[3])) * 10.0
+    ty = (float(m2[7]) - float(m1[7])) * 10.0
+    tz = (float(m2[11]) - float(m1[11])) * 10.0
+    t_mm = math.sqrt(tx * tx + ty * ty + tz * tz)
+    tr = 0.0
+    for r in range(3):
+        for c in range(3):
+            tr += float(m1[r * 4 + c]) * float(m2[r * 4 + c])
+    cos_ang = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    r_deg = math.degrees(math.acos(cos_ang))
+    return t_mm, r_deg
+
+
+def orthonormalize_rigid_4x4(arr: Sequence[float]) -> List[float]:
+    """
+    Re-orthonormalize the 3x3 rotation block of a row-major 4x4 rigid matrix so Fusion's
+    `addByInsert` never rejects JSON-rounded or drifted rigid transforms.
+    Handles near-parallel columns (`c1 || c0`), degenerate vectors, and reflections cleanly.
+    """
+    a = [float(v) for v in arr]
+    if len(a) != 16:
+        raise ValueError(f"Expected 16-element 4x4 matrix, got {len(a)}")
+    c0 = [a[0], a[4], a[8]]
+    c1 = [a[1], a[5], a[9]]
+    c2 = [a[2], a[6], a[10]]
+
+    n0 = math.sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2])
+    if n0 < 1e-12:
+        return [
+            1.0, 0.0, 0.0, a[3],
+            0.0, 1.0, 0.0, a[7],
+            0.0, 0.0, 1.0, a[11],
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    u0 = [v / n0 for v in c0]
+
+    d01 = u0[0] * c1[0] + u0[1] * c1[1] + u0[2] * c1[2]
+    v1 = [c1[k] - d01 * u0[k] for k in range(3)]
+    n1 = math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2])
+    if n1 < 1e-12:
+        # Degenerate c1 parallel to u0: try c2, else pick least-aligned canonical axis
+        d02 = u0[0] * c2[0] + u0[1] * c2[1] + u0[2] * c2[2]
+        v2 = [c2[k] - d02 * u0[k] for k in range(3)]
+        n2 = math.sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
+        if n2 >= 1e-12:
+            u2_tmp = [v / n2 for v in v2]
+            # u1 = u2 x u0 (right-handed)
+            u1 = [
+                u2_tmp[1] * u0[2] - u2_tmp[2] * u0[1],
+                u2_tmp[2] * u0[0] - u2_tmp[0] * u0[2],
+                u2_tmp[0] * u0[1] - u2_tmp[1] * u0[0],
+            ]
+        else:
+            ref = [1.0, 0.0, 0.0] if abs(u0[0]) < 0.9 else [0.0, 1.0, 0.0]
+            dr = u0[0] * ref[0] + u0[1] * ref[1] + u0[2] * ref[2]
+            vr = [ref[k] - dr * u0[k] for k in range(3)]
+            nr = math.sqrt(vr[0] * vr[0] + vr[1] * vr[1] + vr[2] * vr[2])
+            u1 = [v / nr for v in vr]
+    else:
+        u1 = [v / n1 for v in v1]
+
+    # Right-handed u2 = u0 x u1 (preserve reflection only if input clearly had det < 0)
+    u2 = [
+        u0[1] * u1[2] - u0[2] * u1[1],
+        u0[2] * u1[0] - u0[0] * u1[2],
+        u0[0] * u1[1] - u0[1] * u1[0],
+    ]
+    n2_check = math.sqrt(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2])
+    if n2_check >= 1e-12 and (u2[0] * c2[0] + u2[1] * c2[1] + u2[2] * c2[2]) < 0.0:
+        u2 = [-v for v in u2]
+
+    return [
+        u0[0], u1[0], u2[0], a[3],
+        u0[1], u1[1], u2[1], a[7],
+        u0[2], u1[2], u2[2], a[11],
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def bboxes_overlap(b1: Sequence[float], b2: Sequence[float], pad: float = 0.0) -> bool:
+    """Fast 3D AABB overlap test for `[x0, y0, z0, x1, y1, z1]` tuples (any consistent unit)."""
+    return not (
+        b1[3] + pad < b2[0]
+        or b2[3] + pad < b1[0]
+        or b1[4] + pad < b2[1]
+        or b2[4] + pad < b1[1]
+        or b1[5] + pad < b2[2]
+        or b2[5] + pad < b1[2]
+    )
+
+
+def is_cots_occ(occ) -> bool:
+    """
+    Return True if `occ` OR ANY of its ancestor occurrences in `assemblyContext` is a linked
+    external reference (`isReferencedComponent`) or tagged as `local_cots_fallback`.
+    Fixes the flat `root.allOccurrences` pitfall where nested children of a linked COTS
+    sub-assembly report `occ.isReferencedComponent == False`.
+    """
+    cur = occ
+    seen = set()
+    while cur is not None:
+        oid = id(cur)
+        if oid in seen:
+            break
+        seen.add(oid)
+        try:
+            if bool(getattr(cur, "isReferencedComponent", False)):
+                return True
+        except Exception:
+            pass
+        try:
+            comp = getattr(cur, "component", None)
+            attrs = getattr(comp, "attributes", None)
+            if attrs is not None and attrs.itemByName("fusion_senior_cad", "local_cots_fallback") is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            cur = getattr(cur, "assemblyContext", None)
+        except Exception:
+            cur = None
+    return False
+
+
+def iter_timeline_leaves(tl) -> List[Tuple[Any, Optional[Any]]]:
+    """
+    Yield every leaf TimelineObject as `(item, parent_group)` cleanly, handling BOTH:
+      - Collapsed `TimelineGroup`s (iterated via `grp.item(j)`)
+      - Expanded `TimelineGroup`s (flattened into `tl.item(i)` with `item.parentGroup != None`)
+    Avoids duplicate visits when Fusion exposes items in both places.
+    """
+    leaves: List[Tuple[Any, Optional[Any]]] = []
+    seen_indices = set()
+    try:
+        n = int(tl.count)
+    except Exception:
+        return leaves
+
+    def _key(it):
+        idx = getattr(it, "index", None)
+        return ("idx", int(idx)) if idx is not None else ("id", id(it))
+
+    for i in range(n):
+        it = tl.item(i)
+        if getattr(it, "isGroup", False):
+            grp_count = getattr(it, "count", 0)
+            for j in range(grp_count):
+                sub = it.item(j)
+                k = _key(sub)
+                if k not in seen_indices:
+                    seen_indices.add(k)
+                    leaves.append((sub, it))
+        else:
+            k = _key(it)
+            if k not in seen_indices:
+                seen_indices.add(k)
+                leaves.append((it, getattr(it, "parentGroup", None)))
+    return leaves
+
+
+def _custom_components_for_glyphs(design) -> List[Any]:
+    """Collect root + all non-COTS custom components cleanly (never touching linked COTS components)."""
+    root = getattr(design, "rootComponent", None)
+    if root is None:
+        return []
+    comps: List[Any] = [root]
+    seen = {getattr(root, "id", id(root))}
+
+    # Collect linked/COTS component IDs first via recursive occurrence walk
+    cots_comp_ids = set()
+    try:
+        all_occs = getattr(root, "allOccurrences", None)
+        if all_occs is not None:
+            for i in range(all_occs.count):
+                occ = all_occs.item(i)
+                comp = getattr(occ, "component", None)
+                if comp is None:
+                    continue
+                cid = getattr(comp, "id", id(comp))
+                if is_cots_occ(occ):
+                    cots_comp_ids.add(cid)
+                elif cid not in seen:
+                    seen.add(cid)
+                    comps.append(comp)
+    except Exception:
+        pass
+
+    # Fallback when `allOccurrences` is empty/mocked (e.g. unit test mocks with `design.allComponents`)
+    if len(comps) == 1:
+        try:
+            all_c = getattr(design, "allComponents", None)
+            if all_c is not None:
+                for i in range(all_c.count):
+                    c = all_c.item(i)
+                    cid = getattr(c, "id", id(c))
+                    if cid not in seen and cid not in cots_comp_ids:
+                        seen.add(cid)
+                        comps.append(c)
+        except Exception:
+            pass
+    return [c for c in comps if getattr(c, "id", id(c)) not in cots_comp_ids]
+
+
+def suppress_ui_glyphs(design, *, best_effort_readonly: bool = False) -> Optional[List[Tuple[Any, str, bool]]]:
+    """
+    Temporarily turn off joint/origin/construction/sketch UI glyph folders on root + custom components
+    (strictly skipping linked COTS sub-assembly components).
+    Returns a restore list `[(comp, attr, prev_bool), ...]`.
+    When `best_effort_readonly=True`, catches read-only exceptions, restores partial changes, and returns `None`.
+    """
+    saved: List[Tuple[Any, str, bool]] = []
+    if design is None:
+        return saved
+    comps = _custom_components_for_glyphs(design)
+    try:
+        for comp in comps:
+            for attr in _UI_GLYPH_ATTRS:
+                if hasattr(comp, attr):
+                    was = bool(getattr(comp, attr))
+                    if was:
+                        setattr(comp, attr, False)
+                        saved.append((comp, attr, was))
+        return saved
+    except Exception:
+        if best_effort_readonly:
+            restore_ui_glyphs(saved)
+            return None
+        return saved
+
+
+def restore_ui_glyphs(saved: Optional[Sequence[Tuple[Any, str, bool]]]) -> None:
+    """Restore UI glyph folder visibility captured by `suppress_ui_glyphs()`."""
+    if not saved:
+        return
+    for comp, attr, was in reversed(list(saved)):
+        try:
+            setattr(comp, attr, was)
+        except Exception:
+            pass
+
+
+def compute_clean_fingerprint_from_records(
+    doc_name: Optional[str],
+    creation_id: Optional[str],
+    timeline_count: int,
+    visible_custom_records: Sequence[dict],
+) -> dict:
+    """
+    Canonical single-source-of-truth clean document fingerprint used by BOTH `audit_design.py`
+    and `cad_parity.py`. Always counts ONLY visible custom solid bodies (excluding COTS and
+    hidden `REF_`/`KEEP_OUT_` bodies) so `audit_design` and `cad_parity` receipts are byte-identical!
+    """
+    filtered = []
+    total_vol = 0.0
+    for r in visible_custom_records:
+        if r.get("is_cots"):
+            continue
+        if r.get("is_visible") is False:
+            continue
+        bname = str(r.get("name") or r.get("body_name") or "").upper()
+        if bname.startswith("REF_") or bname.startswith("KEEP_OUT_"):
+            continue
+        filtered.append(r)
+        v = r.get("volume_mm3")
+        if v is None:
+            v = r.get("vol_mm3", 0.0)
+        total_vol += float(v or 0.0)
+    return {
+        "document_name": doc_name,
+        "creation_id": creation_id,
+        "timeline_count": int(timeline_count),
+        "custom_body_count": len(filtered),
+        "custom_total_vol_mm3": round(total_vol, 3),
+    }

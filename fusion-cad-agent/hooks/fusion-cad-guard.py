@@ -224,6 +224,12 @@ def lint_fusion_script(script: str) -> list:
                         "line": node.lineno,
                         "msg": "`copyPasteBodies` is banned for repeated/variant parts. Use `sdk.instance_component(parent, comp)` or associative `Derive`.",
                     })
+                elif node.attr == "addExistingComponent":
+                    _seen_attr_lines.add(key)
+                    violations.append({
+                        "line": node.lineno,
+                        "msg": "Raw `occurrences.addExistingComponent` is banned (causes cross-design / linked-COTS double-transform displacement bugs). Use `sdk.instance_component(parent, comp, transform)` for local custom parts or `sdk.rehydrate_cots_manifest(...)` / `sdk.insert_cots(...)` for linked COTS/fasteners.",
+                    })
                 elif node.attr == "createByReal" and not allow_raw_real:
                     _seen_attr_lines.add(key)
                     violations.append({
@@ -275,10 +281,33 @@ def lint_fusion_script(script: str) -> list:
                 })
 
             # Raw sketch.offset(curves, dir_pt, float_cm[, isChainSelection]) creates unparameterized offsets
-            if last == "offset" and (len(node.args) + len(node.keywords)) in (3, 4) and (not chain or chain[0] not in ("sdk", "ci")):
+            _non_sketch_offset_receivers = (
+                "sdk", "ci", "shape", "loop", "poly", "rect", "circle", "slot", "hull",
+                "path", "cam", "plane", "pl", "face", "edge", "bbox", "mat", "vec", "pt", "cp",
+            )
+            _offset_recv = (chain[-2].lower() if len(chain) >= 2 else "")
+            if (
+                last == "offset"
+                and (len(node.args) + len(node.keywords)) in (3, 4)
+                and (not chain or chain[0] not in ("sdk", "ci"))
+                and _offset_recv not in _non_sketch_offset_receivers
+            ):
                 violations.append({
                     "line": node.lineno,
                     "msg": "Direct `sketch.offset()` creates non-parametric float dimensions. Call `sdk.project_and_offset(sk, entity, 'fx_param_expr', dir_pt_mm)` instead.",
+                })
+
+            # Warn/block importlib.reload(sdk) which wipes warm CoreGraphics & DesignBrief caches
+            if (
+                tail2 == "importlib.reload"
+                and "# ALLOW_SDK_RELOAD" not in script
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in (sdk_aliases | {"cad_sdk", "cad_parity", "audit_design"})
+            ):
+                violations.append({
+                    "line": node.lineno,
+                    "msg": "`importlib.reload(sdk)` wipes warm in-process CoreGraphics & DesignBrief caches. Omit `importlib.reload` unless actively editing the SDK itself (tag `# ALLOW_SDK_RELOAD` when intentionally reloading).",
                 })
 
             # Protect user documents from unsanctioned save/close (blocks `d.save()`, `src.close()`, AND tainted aliases!)

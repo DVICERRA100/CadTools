@@ -7,11 +7,18 @@ description: Performs an independent, adversarial Principal-Engineer mechanical 
 
 Conduct an independent, adversarial review of the active Autodesk Fusion model. **Only a verdict from an agent that did not build the model counts**—assume defects exist until proved clean by deterministic Fusion evidence (`verify_and_capture` / `audit_design.py`), minimum-clearance measurements, kinematic pose sweeps, and visual section cuts. **100% read-only:** never modify, save, or close the document (and never call mutating helpers like `sweep_joint_and_check`, `capture_section_view`, or `hide_occs` inside `readOnly: true`—Fusion throws on mutations in read-only mode; inspect the builder's tool-generated evidence bundle or request a missing capture in a `FAIL` item).
 
-## Review Workflow (Evidence-First Fast Path)
+## Review Workflow (Evidence-First 2-Turn Fast Path, Max 2 Spot-Checks)
 
-- **Evidence-First Mode (default when caller provides a `sdk.verify_and_capture()` JSON bundle + 2×2 composite JPEG):**
-  1. **Turn 1:** `Read(sheet_path)` (contains `iso`, `iso_rear_bottom`, `internal_hidden/top`, and `hatched_section`) while auditing the tool-generated JSON bundle (`audit`, `clearance_checks`, `dfm_findings`, `stress_test`, `kinematic_sweep`, `intended_fit_candidates`).
-  2. **Turn 2:** Issue `PASS (CLEAN)` or `FAIL` immediately — **0 redundant Fusion re-runs** unless a suspicious anomaly, missing `brief["clearances"]`, or unverified `intended_fit_candidate` requires a targeted `readOnly: true` probe (`measureMinimumDistance` / face-normal read / `fusion_mcp_read(queryType="screenshot")`).
+- **Pre-Review Entry Gate:** The builder must supply a passing **`sdk.full_signoff_bundle()`** (or `verify_and_capture` + `verify_cad_parity`) JSON summary + `composite_sheet_path` (+ `parity_triptych_path` for cleanups). If `verdict != "PASS"` or any deterministic check failed, issue `FAIL` immediately on Turn 1 without burning Fusion calls.
+- **Evidence-First Mode (default, target ≤ 3–4 min, 0–2 MCP calls max):**
+  1. **Turn 1 (Parallel Reads, 0 Fusion calls):** In parallel, `Read(composite_sheet_path)` **AND** (for cleanups) `Read(parity_triptych_path)` while auditing the inline `full_signoff_bundle` JSON (read `full_json_path` only if drilling into a specific anomaly). Attack these **4 high-signal adversarial vectors**:
+     - **1. Anti-Tamper Freshness (`clean_fingerprint`):** Confirm `clean_fingerprint` matches identically across `audit` and `parity_summary` (`creation_id`, `timeline_count`, `custom_body_count`, `custom_total_vol_mm3`).
+     - **2. Waiver Scope Audit:** Scrutinize every `waived_regions`, `approved_material_changes`, and `strict_1to1_overrides` entry — reject unjustified or overly broad radii (`> 10 mm`) as CRITICAL.
+     - **3. Worst-Pose Margins, Suspicious Fits & DFM:** Check `kinematic_sweep.worst_clearance_mm` across all 5 poses (flag `SKIPPED` on moving mechanisms), `suspicious_fit_candidates` (must be 0; `verified_hardware_fits_count` covers verified coaxial threads/inserts), `coaxial_alignment.misaligned_count` (must be 0), `brief_material_mismatches` (must be 0), and `dfm_findings` (distinguish hard air-bridged ceilings from approved print-proven overrides).
+     - **4. Visual & Section Audit:** Inspect 2×2 composite (`iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`) + triptych Row 3 for unwaived magenta clusters, red crosshairs, bearing double-capture, tool-access traps, inverted fasteners, or knife edges.
+  2. **Optional Turn 2 (Hard Budget: `<= 2` targeted `readOnly: true` spot-checks):** ONLY run 1–2 short read-only probes if an actual suspicion warrants it (e.g., verifying live `clean_fingerprint` freshness or probing one undeclared gap/tool-access line). **FORBIDDEN:** Do NOT re-run full `audit_design.py`, do NOT re-iterate all 21 fasteners individually, and do NOT re-measure clearances already proven in `full_signoff_bundle`.
+  3. **Issue Final Verdict (`PASS (CLEAN)` or `FAIL`).**
+- **Scoped Round-2 Delta Review (if a rare `FAIL` occurs):** Builder returns a fresh `full_signoff_bundle` + `delta_summary` naming only touched parts. Reviewer confirms `clean_fingerprint` updated, re-reads only updated images, and verifies only the remediated items (**≤ 1 min, 0–1 MCP calls**).
 - **Standalone Mode (when invoked directly without a fresh evidence bundle):**
   1. Run `../fusion-senior-cad/scripts/audit_design.py` (`readOnly: true`) + `fusion_mcp_read(queryType="screenshot")` on key angles.
   2. Probe any undeclared critical clearances with a short `readOnly: true` `measureMinimumDistance` script.
@@ -30,7 +37,7 @@ Severities are strictly harmonized with `fusion-senior-cad`—**any `fail_reason
   - Unverified `intended_fit_candidates`: confirm every entry (using `overlap_frac` & `hw_bbox_mm`) is a genuine thread/heat-set/press fit (not a clearance-hole crash or buried head)
   - Circular COTS/custom driver dependencies or late `Body → Component` promotion breaking fastener/joint refs
 - **MAJOR (Blocks `PASS`):**
-  - `unconstrained_sketches` (non-spline/non-text), `floating_occurrences`, `hidden_occurrences` / `hidden_custom_bodies`, `rule1_root_bodies` on finished multi-part assemblies, `sliver_or_surface_bodies` (`< 10 mm³` or open surfaces)
+  - `unconstrained_sketches` (non-spline/non-text), `floating_occurrences`, `unseated_hardware_occurrences` (fasteners/hardware disconnected `> 0.5 mm` from the structural contact graph), `hidden_occurrences` / `hidden_custom_bodies`, `rule1_root_bodies` on finished multi-part assemblies, `sliver_or_surface_bodies` (`< 10 mm³` or open surfaces)
   - Missing `DesignBrief` / uncalibrated default `Steel` material on plastic or aluminum parts when mass/CG matters; missing `stress_test` (`status: "SKIPPED"`) on parametric designs with dimensional `fx` knobs when signing off for manufacturing
   - Fits sized from generic tables instead of measured COTS geometry
 - **MINOR (Warn / Polish — Does Not Block `PASS` Alone):**

@@ -13,9 +13,11 @@ Run with either:
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+import types
 import unittest
 
 SCRIPTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -1158,6 +1160,700 @@ def run(_):
         self.assertNotIn("Motor Mount", imported)
         self.assertIn("Vendor_Servo_STEP", imported)
         self.assertIn("Bearings_Pack v4", imported)
+
+
+class ToolchainHardeningRegressionTests(unittest.TestCase):
+    """Offline regression tests covering all 7 audited toolchain hardening invariants."""
+
+    def test_1_sloped_classification_principal_frame_slicing_and_svg(self):
+        import cad_parity as cp
+
+        # Sloped/draft bucket thresholds against Y axis
+        self.assertIsNone(cp.classify_sloped_plane_angle((0.0, 1.0, 0.0), (0.0, 1.0, 0.0)))
+        self.assertIsNone(cp.classify_sloped_plane_angle((1.0, 0.004, 0.0), (0.0, 1.0, 0.0)))  # <= 0.005 vertical
+        d05 = cp.classify_sloped_plane_angle((math.cos(math.radians(0.5)), math.sin(math.radians(0.5)), 0.0), (0.0, 1.0, 0.0))
+        self.assertEqual(d05["kind"], "draft_wall")
+        self.assertAlmostEqual(d05["draft_from_wall_deg"], 0.5, places=1)
+        d2 = cp.classify_sloped_plane_angle((math.cos(math.radians(2.0)), math.sin(math.radians(2.0)), 0.0), (0.0, 1.0, 0.0))
+        self.assertEqual(d2["kind"], "draft_wall")
+        d45 = cp.classify_sloped_plane_angle((0.7071, 0.7071, 0.0), (0.0, 1.0, 0.0))
+        self.assertEqual(d45["kind"], "chamfer_or_ramp_45")
+        d22 = cp.classify_sloped_plane_angle((math.cos(math.radians(22.5)), math.sin(math.radians(22.5)), 0.0), (0.0, 1.0, 0.0))
+        self.assertEqual(d22["kind"], "angled_plane")
+
+        # Orientation-agnostic principal frame: near-canonical snap (<0.1 deg)
+        f_snap = cp.detect_principal_frame([
+            ((0.0005, 0.9999998, 0.0), 500.0),
+            ((1.0, 0.0, 0.0), 120.0),
+        ])
+        self.assertEqual(f_snap["primary_axis"], "Y")
+        self.assertEqual(f_snap["secondary_axis"], "X")
+        self.assertEqual(f_snap["u3"], [0.0, 1.0, 0.0])
+
+        # Orientation-agnostic principal frame: 30 deg oblique part stays orthonormal right-handed
+        ang = math.radians(30.0)
+        f_obl = cp.detect_principal_frame([
+            ((math.sin(ang), math.cos(ang), 0.0), 800.0),
+            ((0.0, 0.0, 1.0), 250.0),
+        ])
+        self.assertEqual(f_obl["primary_axis"], "CUSTOM")
+        u1, u2, u3 = f_obl["u1"], f_obl["u2"], f_obl["u3"]
+        self.assertAlmostEqual(cp._v_dot(u1, u2), 0.0, places=5)
+        self.assertAlmostEqual(cp._v_dot(u1, u3), 0.0, places=5)
+        self.assertAlmostEqual(cp._v_dot(u2, u3), 0.0, places=5)
+        det = cp._v_dot(u1, cp._v_cross(u2, u3))
+        self.assertAlmostEqual(det, 1.0, places=5)
+
+        # Adaptive slicing with min_gap_mm=0.4 and thin slabs
+        plan = cp._select_adaptive_slice_coords([0.0, 0.1, 0.6, 10.0, 22.0], min_gap_mm=0.4)
+        self.assertEqual(len(plan), 3)
+        self.assertAlmostEqual(plan[0][0], 0.325, places=2)
+        self.assertAlmostEqual(plan[0][1], 0.55, places=2)
+
+        # Pure-Python 2D SVG preview with arc midpoint "m" & NURBS "pts"
+        svg = cp.render_slices_svg(
+            [{
+                "coord_mm": 5.0,
+                "faces": [{
+                    "area_mm2": 100.0,
+                    "loops": [{
+                        "outer": True,
+                        "edges": [
+                            {"t": "L", "s": [0, 5, 0], "e": [20, 5, 0]},
+                            {"t": "A", "c": [10, 5, 0], "r": 10, "s": [20, 5, 0], "m": [10, 5, 10], "e": [0, 5, 0]},
+                            {"t": "N", "s": [0, 5, 0], "e": [5, 5, 5], "pts": [[0, 5, 0], [2, 5, 3], [5, 5, 5]]},
+                        ],
+                    }],
+                }],
+            }],
+            bbox_mm=[0, 0, 0, 20, 10, 10],
+            frame_or_axis_idx=f_snap,
+            title="UnitTestPart",
+        )
+        self.assertIn("<svg", svg)
+        self.assertIn("polyline", svg)
+        self.assertIn("Y=5.00mm", svg)
+
+    def test_2_verify_part_parity_spline_exempt_and_lazy_reexports(self):
+        import cad_parity as cp
+
+        # Lazy re-exports on cad_sdk
+        self.assertTrue(callable(cad_sdk.inspect_part_blueprint))
+        self.assertTrue(callable(cad_sdk.summarize_part_blueprint))
+        self.assertTrue(callable(cad_sdk.verify_part_parity))
+
+        # Spline/text-aware sketch constraint rule matches audit_design
+        class _Cnt:
+            def __init__(self, n): self.count = n
+        class _Curves:
+            def __init__(self, sp): self.sketchFittedSplines = _Cnt(sp)
+        class _Sk:
+            def __init__(self, fc, sp=0, tx=0):
+                self.isFullyConstrained = fc
+                self.sketchCurves = _Curves(sp)
+                self.sketchTexts = _Cnt(tx)
+
+        self.assertEqual(cp._sketch_is_constrained_or_exempt(_Sk(True)), (True, False))
+        self.assertEqual(cp._sketch_is_constrained_or_exempt(_Sk(False, sp=1)), (True, True))
+        self.assertEqual(cp._sketch_is_constrained_or_exempt(_Sk(False, tx=1)), (True, True))
+        self.assertEqual(cp._sketch_is_constrained_or_exempt(_Sk(False, sp=0, tx=0)), (False, False))
+
+        # 1:1 / 1:N / N:1 index normalization
+        self.assertEqual(cp._normalize_smt_indices(3), [3])
+        self.assertEqual(cp._normalize_smt_indices([3, 7, 3]), [3, 7])
+        self.assertEqual(cp._normalize_str_or_seq("Upper Link"), ["Upper Link"])
+        self.assertEqual(cp._normalize_str_or_seq(["Part A", "Part B"]), ["Part A", "Part B"])
+
+    def test_3_rehydrate_cots_manifest_and_instance_component_guard(self):
+        class _FakeMat:
+            def __init__(self, arr=None):
+                self._arr = list(arr or [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+            def setWithArray(self, arr):
+                self._arr = list(arr)
+            def asArray(self):
+                return list(self._arr)
+
+        class _FakeChildColl:
+            def __init__(self, items):
+                self._items = list(items)
+                self.count = len(self._items)
+            def item(self, i):
+                return self._items[i]
+
+        class _FakeOcc:
+            def __init__(self, name, mat_arr, is_ref=True, children=None):
+                self.name = name
+                self.transform2 = _FakeMat(mat_arr)
+                self.isReferencedComponent = is_ref
+                self.isLightBulbOn = True
+                self.component = types.SimpleNamespace(name=name.split(":")[0])
+                self.childOccurrences = _FakeChildColl(children or [])
+
+        inserted_log = []
+        displace_next = [False]
+
+        class _FakeOccs:
+            def addByInsert(self, df, mat, linked):
+                arr = list(mat.asArray())
+                if displace_next[0]:
+                    arr[3] += 2.5  # 25 mm displacement bug!
+                child = _FakeOcc("Top Gearbox:1", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+                occ = _FakeOcc(f"{df['name']}:1", arr, is_ref=True, children=[child])
+                inserted_log.append((df["name"], arr, linked))
+                return occ
+            def addExistingComponent(self, comp, mat):
+                return _FakeOcc(f"{comp.name}:2", mat.asArray(), is_ref=False)
+
+        doc = types.SimpleNamespace(dataFile=object(), name="Clean")
+        des = types.SimpleNamespace(parentDocument=doc)
+        parent_comp = types.SimpleNamespace(parentDesign=des, occurrences=_FakeOccs())
+
+        # Patch cad_sdk.adsk temporarily for pure-Python offline execution
+        orig_adsk = cad_sdk.adsk
+        cad_sdk.adsk = types.SimpleNamespace(
+            core=types.SimpleNamespace(Matrix3D=types.SimpleNamespace(create=lambda: _FakeMat())),
+            fusion=types.SimpleNamespace(),
+        )
+        try:
+            manifest = [
+                {
+                    "occurrence": "Gearbox:1",
+                    "component": "Gearbox",
+                    "is_linked": True,
+                    "is_visible": True,
+                    "data_file": {"data_file_id": "urn:gb", "name": "Gearbox"},
+                    "transform2_cm": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                    "hidden_child_paths": ["Top Gearbox:1"],
+                },
+                {
+                    "occurrence": "Bolt:1",
+                    "component": "Bolt",
+                    "is_linked": True,
+                    "is_visible": True,
+                    "data_file": {"data_file_id": "urn:bolt", "name": "Bolt"},
+                    "transform2_cm": [1, 0, 0, 1.0, 0, 1, 0, 2.0, 0, 0, 1, 3.0, 0, 0, 0, 1],
+                    "hidden_child_paths": [],
+                },
+                {
+                    "occurrence": "LocalShim:1",
+                    "component": "LocalShim",
+                    "is_linked": False,
+                    "is_local_fallback": True,
+                    "is_visible": True,
+                    "transform2_cm": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                },
+            ]
+            res = cad_sdk.rehydrate_cots_manifest(
+                parent_comp,
+                manifest,
+                pose_overrides={"Bolt:1": {"translation_mm": (15.0, 20.0, 30.0)}},
+                resolve_data_file=lambda info: {"name": info["name"]},
+            )
+            self.assertEqual(res["inserted_count"], 2)
+            self.assertEqual(res["unlinked_local_count"], 1)
+            self.assertEqual(res["inserted"][0]["hidden_children_applied"], ["Top Gearbox:1"])
+            self.assertFalse(res["occurrences"][0].childOccurrences.item(0).isLightBulbOn)
+            self.assertTrue(res["inserted"][1]["override_applied"])
+            self.assertAlmostEqual(inserted_log[1][1][3], 1.5, places=4)  # 15 mm = 1.5 cm
+
+            # Pose mismatch MUST raise CADRuleError!
+            displace_next[0] = True
+            with self.assertRaises(cad_sdk.CADRuleError):
+                cad_sdk.rehydrate_cots_manifest(
+                    parent_comp,
+                    [manifest[1]],
+                    resolve_data_file=lambda info: {"name": info["name"]},
+                )
+            displace_next[0] = False
+
+            # instance_component guard: block cross-design / referenced COTS, allow local custom
+            other_des = types.SimpleNamespace(parentDocument=types.SimpleNamespace(name="Other"))
+            ext_comp = types.SimpleNamespace(name="ExtBolt", parentDesign=other_des)
+            with self.assertRaises(cad_sdk.CADRuleError):
+                cad_sdk.instance_component(parent_comp, ext_comp)
+
+            local_comp = types.SimpleNamespace(name="CustomBushing", parentDesign=des)
+            des.rootComponent = types.SimpleNamespace(
+                allOccurrences=_FakeChildColl([])
+            )
+            inst = cad_sdk.instance_component(parent_comp, local_comp)
+            self.assertEqual(inst.name, "CustomBushing:2")
+        finally:
+            cad_sdk.adsk = orig_adsk
+
+    def test_4_extrude_distance_taper_angle_expr(self):
+        captured_args = []
+
+        class _FakeExtIn:
+            def setOneSideExtent(self, *args):
+                captured_args.append(args)
+
+        class _FakeExtFeats:
+            def createInput(self, prof, op):
+                return _FakeExtIn()
+            def add(self, ext_in):
+                return types.SimpleNamespace(name="EX", healthState=0)
+
+        comp = types.SimpleNamespace(features=types.SimpleNamespace(extrudeFeatures=_FakeExtFeats()))
+        orig_adsk = cad_sdk.adsk
+        cad_sdk.adsk = types.SimpleNamespace(
+            core=types.SimpleNamespace(
+                ValueInput=types.SimpleNamespace(createByString=lambda s: f"VAL({s})"),
+            ),
+            fusion=types.SimpleNamespace(
+                DistanceExtentDefinition=types.SimpleNamespace(create=lambda v: f"DIST({v})"),
+                FeatureHealthStates=types.SimpleNamespace(HealthyFeatureHealthState=0),
+                FeatureOperations=types.SimpleNamespace(
+                    NewBodyFeatureOperation=0,
+                    JoinFeatureOperation=1,
+                    CutFeatureOperation=2,
+                    IntersectFeatureOperation=3,
+                    NewComponentFeatureOperation=4,
+                ),
+            ),
+        )
+        try:
+            cad_sdk.extrude_distance(comp, "prof", "3 mm", operation="cut", direction=0, taper_angle_expr="-45 deg")
+            cad_sdk.extrude_distance(comp, "prof", "3 mm", operation="cut", direction=0)
+            self.assertEqual(len(captured_args[0]), 3)
+            self.assertEqual(captured_args[0][2], "VAL(-45 deg)")
+            self.assertEqual(len(captured_args[1]), 2)
+        finally:
+            cad_sdk.adsk = orig_adsk
+
+    def test_5_ui_glyph_suppression_and_restore(self):
+        class _Comp:
+            def __init__(self, cid, name):
+                self.id = cid
+                self.name = name
+                self.isJointsFolderLightBulbOn = True
+                self.isOriginFolderLightBulbOn = True
+                self.isConstructionFolderLightBulbOn = False
+                self.isSketchFolderLightBulbOn = True
+
+        root = _Comp("c0", "Root")
+        sub = _Comp("c1", "Upper Link")
+        all_c = types.SimpleNamespace(count=2, item=lambda i: (root, sub)[i])
+        des = types.SimpleNamespace(rootComponent=root, allComponents=all_c)
+
+        saved = cad_sdk._suppress_ui_glyphs(des)
+        self.assertFalse(root.isJointsFolderLightBulbOn)
+        self.assertFalse(sub.isOriginFolderLightBulbOn)
+        self.assertFalse(sub.isSketchFolderLightBulbOn)
+        cad_sdk._restore_ui_glyphs(saved)
+        self.assertTrue(root.isJointsFolderLightBulbOn)
+        self.assertTrue(sub.isOriginFolderLightBulbOn)
+        self.assertFalse(root.isConstructionFolderLightBulbOn)  # remained False
+        self.assertTrue(sub.isSketchFolderLightBulbOn)
+
+        res = cad_sdk.set_clean_viewport_state(des)
+        self.assertTrue(res["glyph_free"])
+        self.assertEqual(res["hidden_count"], 6)
+
+    def test_6_contact_graph_seated_hardware_and_diagonal_aabb_killer(self):
+        # 1. Valid chain: Link (structural) -> Bushing -> Washer -> Bolt => 0 unseated
+        chain_recs = [
+            {"top": "Upper Link:1", "path": "Upper Link:1/Body1", "bbox": (0.0, 0.0, 0.0, 10.0, 2.0, 2.0), "is_hw_leaf": False},
+            {"top": "POM Bushing:1", "path": "POM Bushing:1/Body1", "bbox": (1.0, 0.0, 0.0, 2.0, 2.0, 2.0), "is_hw_leaf": True},
+            {"top": "M5 Washer:1", "path": "M5 Washer:1/Body1", "bbox": (1.0, 2.01, 0.0, 2.0, 2.2, 2.0), "is_hw_leaf": True},
+            {"top": "M5 Bolt:1", "path": "M5 Bolt:1/Body1", "bbox": (1.0, 2.21, 0.0, 2.0, 3.0, 2.0), "is_hw_leaf": True},
+            # Ignored REF_ hardware
+            {"top": "REF_Bolt:1", "path": "REF_Bolt:1/REF_Ghost", "bbox": (50.0, 50.0, 50.0, 51.0, 51.0, 51.0), "is_hw_leaf": True},
+        ]
+        self.assertEqual(audit_design.find_unseated_hardware(chain_recs), [])
+
+        # 2. Mid-air disconnected bolt => FAIL
+        floating_recs = chain_recs + [
+            {"top": "M3_Floating_Bolt:1", "path": "M3_Floating_Bolt:1/Body1", "bbox": (25.0, 25.0, 25.0, 26.0, 26.0, 26.0), "is_hw_leaf": True},
+        ]
+        unseated = audit_design.find_unseated_hardware(floating_recs)
+        self.assertEqual([u["occurrence"] for u in unseated], ["M3_Floating_Bolt:1"])
+
+        # 3. Diagonal-link AABB false-negative killer:
+        #    Bolt sits INSIDE Link's huge diagonal AABB, yet real minimum B-Rep distance is 1.5 cm (> 0.05 cm)!
+        diag_recs = [
+            {"top": "Leg Link:1", "path": "Leg Link:1/Body1", "bbox": (0.0, 0.0, 0.0, 20.0, 2.0, 20.0), "is_hw_leaf": False},
+            {"top": "M3_MidAir_InsideAABB:1", "path": "M3_MidAir_InsideAABB:1/Body1", "bbox": (15.0, 0.5, 2.0, 16.0, 1.5, 3.0), "is_hw_leaf": True},
+        ]
+        # Without exact dist callback, AABB overlaps -> would falsely pass
+        self.assertEqual(audit_design.find_unseated_hardware(diag_recs), [])
+        # With exact measure_min_dist_cm callback returning 1.5 cm (> 0.05 cm), MUST catch it!
+        unseated_exact = audit_design.find_unseated_hardware(diag_recs, measure_min_dist_cm=lambda a, b: 1.5)
+        self.assertEqual([u["occurrence"] for u in unseated_exact], ["M3_MidAir_InsideAABB:1"])
+
+    def test_7_guard_blocks_raw_addExistingComponent(self):
+        bad_direct = """
+import cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    root.occurrences.addExistingComponent(comp, mat)
+"""
+        r1 = _run_hook(_mcp_payload(bad_direct))
+        self.assertEqual(r1["permission"], "deny")
+        self.assertIn("addExistingComponent", r1["agent_message"])
+
+        bad_aliased = """
+import cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    fn = root.occurrences.addExistingComponent
+    fn(comp, mat)
+"""
+        r2 = _run_hook(_mcp_payload(bad_aliased))
+        self.assertEqual(r2["permission"], "deny")
+        self.assertIn("addExistingComponent", r2["agent_message"])
+
+        good_sdk = """
+import cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    sdk.instance_component(root, local_comp, mat)
+    sdk.rehydrate_cots_manifest(root, manifest)
+"""
+        r3 = _run_hook(_mcp_payload(good_sdk))
+        self.assertEqual(r3["permission"], "allow")
+
+
+class TestPrincipalSpeedAndAuditOverhaul(unittest.TestCase):
+    """Comprehensive unit tests for all 7 Principal-Engineer speed & verification upgrades + 5 bug fixes."""
+
+    def test_1_geom_math_orthonormalize_cots_walk_and_unified_fingerprint(self):
+        import _geom_math as gm
+
+        # 1. Rounded matrix re-orthonormalizes cleanly with det=+1
+        noisy = [
+            0.9994, -0.0349, 0.0, 1.23456789,
+            0.0349,  0.9994, 0.0, -2.5,
+            0.0,     0.0,    1.0, 0.75,
+            0.0,     0.0,    0.0, 1.0,
+        ]
+        ortho = gm.orthonormalize_rigid_4x4(noisy)
+        c0 = (ortho[0], ortho[4], ortho[8])
+        c1 = (ortho[1], ortho[5], ortho[9])
+        c2 = (ortho[2], ortho[6], ortho[10])
+        self.assertAlmostEqual(sum(v * v for v in c0), 1.0, places=9)
+        self.assertAlmostEqual(sum(v * v for v in c1), 1.0, places=9)
+        self.assertAlmostEqual(sum(v * v for v in c2), 1.0, places=9)
+        self.assertAlmostEqual(sum(a * b for a, b in zip(c0, c1)), 0.0, places=9)
+        self.assertAlmostEqual(ortho[3], 1.23456789, places=8)
+
+        # 2. Degenerate c1 || c0 falls back gracefully without NaN/ZeroDivision
+        degen = [
+            1.0, 1.0, 0.0, 0.5,
+            0.0, 0.0, 0.0, 0.5,
+            0.0, 0.0, 1.0, 0.5,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        od = gm.orthonormalize_rigid_4x4(degen)
+        d0 = (od[0], od[4], od[8])
+        d1 = (od[1], od[5], od[9])
+        self.assertAlmostEqual(sum(v * v for v in d1), 1.0, places=9)
+        self.assertAlmostEqual(sum(a * b for a, b in zip(d0, d1)), 0.0, places=9)
+
+        # 3. Reflection matrix preserves det = -1
+        refl = [
+            1.0, 0.0,  0.0, 0.0,
+            0.0, 1.0,  0.0, 0.0,
+            0.0, 0.0, -1.0, 0.0,
+            0.0, 0.0,  0.0, 1.0,
+        ]
+        oref = gm.orthonormalize_rigid_4x4(refl)
+        self.assertAlmostEqual(oref[10], -1.0, places=9)
+
+        # 4. Recursive ancestor walk catches nested child inside linked COTS sub-assembly
+        class _FakeOcc:
+            def __init__(self, ref=False, parent=None):
+                self.isReferencedComponent = ref
+                self.assemblyContext = parent
+                self.component = types.SimpleNamespace(attributes=None)
+
+        cots_parent = _FakeOcc(ref=True)
+        nested_child = _FakeOcc(ref=False, parent=cots_parent)
+        custom_occ = _FakeOcc(ref=False, parent=_FakeOcc(ref=False))
+        self.assertTrue(gm.is_cots_occ(nested_child))
+        self.assertFalse(gm.is_cots_occ(custom_occ))
+
+        # 5. Unified clean_fingerprint ignores hidden REF_ bodies so audit_design & cad_parity match 100%
+        recs_with_ref = [
+            {"is_cots": False, "is_visible": True, "name": "Housing", "bbox_mm": [0, 0, 0, 50, 40, 20], "volume_mm3": 12000.0},
+            {"is_cots": False, "is_visible": False, "name": "REF_Seed", "bbox_mm": [0, 0, 0, 50, 40, 20], "volume_mm3": 12000.0},
+            {"is_cots": True, "is_visible": True, "name": "M3_Screw", "bbox_mm": [10, 10, 0, 13, 13, 10], "volume_mm3": 70.0},
+        ]
+        recs_without_ref = [recs_with_ref[0], recs_with_ref[2]]
+        fp1 = gm.compute_clean_fingerprint_from_records("CleanDoc", "cid-123", 42, recs_with_ref)
+        fp2 = gm.compute_clean_fingerprint_from_records("CleanDoc", "cid-123", 42, recs_without_ref)
+        self.assertEqual(fp1, fp2)
+        self.assertEqual(fp1["custom_body_count"], 1)
+        self.assertAlmostEqual(fp1["custom_total_vol_mm3"], 12000.0, places=3)
+
+    def test_2_fdm_overhang_coaxial_matrix_and_fastener_bore_classifiers(self):
+        # 1. FDM face overhang & air-bridged cavity classifier
+        # Bed face -> None
+        self.assertIsNone(
+            audit_design.classify_fdm_face_overhang((0, -1, 0), (0, 1, 0), z_face_mm=0.0, z_min_mm=0.0, area_mm2=250.0, spans_mm=(20.0, 15.0))
+        )
+        # Elevated horizontal pocket ceiling (50 mm² air-bridged cavity) -> FAIL
+        air = audit_design.classify_fdm_face_overhang((0, -1, 0), (0, 1, 0), z_face_mm=12.0, z_min_mm=0.0, area_mm2=50.0, spans_mm=(10.0, 5.0))
+        self.assertIsNotNone(air)
+        self.assertEqual(air["kind"], "fdm_air_bridged_cavity")
+        self.assertEqual(air["severity"], "FAIL")
+
+        # Same face with waived_1to1=True -> downgraded to ADVISORY
+        air_waived = audit_design.classify_fdm_face_overhang(
+            (0, -1, 0), (0, 1, 0), z_face_mm=12.0, z_min_mm=0.0, area_mm2=50.0, spans_mm=(10.0, 5.0), waived_1to1=True
+        )
+        self.assertEqual(air_waived["severity"], "ADVISORY")
+
+        # Sacrificial counterbore bridge -> exempt (None)
+        self.assertIsNone(
+            audit_design.classify_fdm_face_overhang(
+                (0, -1, 0), (0, 1, 0), z_face_mm=8.0, z_min_mm=0.0, area_mm2=28.0, spans_mm=(6.0, 6.0), is_sacrificial_cb=True
+            )
+        )
+        # 45° chamfer -> exempt (None)
+        self.assertIsNone(
+            audit_design.classify_fdm_face_overhang(
+                (0.7071, -0.7071, 0), (0, 1, 0), z_face_mm=10.0, z_min_mm=0.0, area_mm2=40.0, spans_mm=(10.0, 4.0)
+            )
+        )
+        # 65° steep overhang (dot = -sin(65°) = -0.906) -> FAIL
+        steep = audit_design.classify_fdm_face_overhang(
+            (0.4226, -0.9063, 0), (0, 1, 0), z_face_mm=15.0, z_min_mm=0.0, area_mm2=60.0, spans_mm=(12.0, 5.0)
+        )
+        self.assertIsNotNone(steep)
+        self.assertEqual(steep["kind"], "fdm_steep_overhang")
+        self.assertEqual(steep["severity"], "FAIL")
+
+        # 2. Cross-part coaxial alignment matrix
+        cyls = [
+            {"part": "MotorMount", "body": "Mount", "origin_mm": (10.0, 0.0, 0.0), "axis": (0, 1, 0), "dia_mm": 2.7, "axial_span_mm": (0.0, 10.0)},
+            {"part": "BottomHousing", "body": "Housing", "origin_mm": (10.01, 10.0, 0.0), "axis": (0, 1, 0), "dia_mm": 2.5, "axial_span_mm": (10.0, 18.0)},
+            {"part": "TopCover", "body": "Cover", "origin_mm": (30.0, 0.0, 0.0), "axis": (0, 1, 0), "dia_mm": 3.4, "axial_span_mm": (0.0, 5.0)},
+            {"part": "BasePlate", "body": "Base", "origin_mm": (30.35, 5.0, 0.0), "axis": (0, 1, 0), "dia_mm": 2.5, "axial_span_mm": (5.0, 12.0)},
+        ]
+        coax = audit_design.build_coaxial_alignment_matrix(cyls)
+        self.assertEqual(coax["aligned_count"], 1)
+        self.assertEqual(coax["misaligned_count"], 1)
+        self.assertAlmostEqual(coax["misaligned_pairs"][0]["radial_err_mm"], 0.35, places=2)
+
+        # 3. Fastener-to-bore fit & missing thread detector
+        miss = audit_design.classify_fastener_bore_fit("M3x10 SHCS", bore_dia_mm=2.50, has_thread_feature=False)
+        self.assertEqual(miss["status"], "MISSING_THREAD_FEATURE")
+        self.assertEqual(miss["severity"], "FAIL")
+
+        ok_th = audit_design.classify_fastener_bore_fit("M3x10 SHCS", bore_dia_mm=2.50, has_thread_feature=True)
+        self.assertEqual(ok_th["status"], "VERIFIED_HARDWARE_FIT")
+
+        ok_clr = audit_design.classify_fastener_bore_fit("M3x10 SHCS", bore_dia_mm=3.40, has_thread_feature=False)
+        self.assertEqual(ok_clr["status"], "VERIFIED_CLEARANCE_HOLE")
+
+    def test_3_shape2d_rounded_rect_rounded_poly_and_loop2d(self):
+        import shape2d
+
+        # RoundedRect: center inside, corner outside, bounds exact
+        rr = shape2d.RoundedRect(0.0, 0.0, 20.0, 10.0, 3.0)
+        self.assertEqual(rr.bounds(), (-10.0, -5.0, 10.0, 5.0))
+        self.assertTrue(rr.contains(0.0, 0.0))
+        self.assertTrue(rr.contains(8.0, 3.0))
+        self.assertFalse(rr.contains(9.8, 4.8))  # outside rounded corner!
+        rr_baked = rr.bake({})
+        self.assertEqual(rr_baked.contains(9.8, 4.8), rr.contains(9.8, 4.8))
+
+        # RoundedPoly: triangle with filleted vertices
+        rp = shape2d.RoundedPoly([(0.0, 0.0, 2.0), (20.0, 0.0, 2.0), (10.0, 15.0, 2.0)])
+        self.assertTrue(rp.contains(10.0, 5.0))
+        self.assertFalse(rp.contains(0.1, 0.1))  # trimmed by corner fillet
+
+        # Loop2D: closed loop from line + arc segments (output format of chain_edges_to_2d_loops)
+        loop = shape2d.Loop2D([
+            ["L", 0.0, 0.0, 10.0, 0.0],
+            ["L", 10.0, 0.0, 10.0, 10.0],
+            ["L", 10.0, 10.0, 0.0, 10.0],
+            ["L", 0.0, 10.0, 0.0, 0.0],
+        ])
+        self.assertTrue(loop.contains(5.0, 5.0))
+        self.assertFalse(loop.contains(15.0, 5.0))
+        self.assertEqual(loop.bounds(), (0.0, 0.0, 10.0, 10.0))
+        svg = shape2d.render_svg(rr - shape2d.Circle(0.0, 0.0, 2.0))
+        self.assertIn("<svg", svg)
+
+    def test_4_cad_blueprint_loop_chaining_hole_stacks_and_xor_attribution(self):
+        import cad_blueprint as cb
+
+        frame = {"origin_mm": [0.0, 0.0, 0.0], "u1": [1.0, 0.0, 0.0], "u2": [0.0, 1.0, 0.0], "primary_axis": [0.0, 0.0, 1.0]}
+        # Unordered, partially reversed edges of a 20x10 rectangle + 1 full circle
+        edges_3d = [
+            {"t": "L", "s": [20.0, 0.0, 0.0], "e": [20.0, 10.0, 0.0]},
+            {"t": "L", "s": [0.0, 10.0, 0.0], "e": [0.0, 0.0, 0.0]},
+            {"t": "L", "s": [0.0, 0.0, 0.0], "e": [20.0, 0.0, 0.0]},
+            {"t": "L", "s": [0.0, 10.0, 0.0], "e": [20.0, 10.0, 0.0]},  # reversed!
+            {"t": "C", "c": [10.0, 5.0, 0.0], "r": 2.5},
+        ]
+        loops = cb.chain_edges_to_2d_loops(edges_3d, frame)
+        self.assertEqual(len(loops), 2)
+        seg_counts = sorted(len(lp) for lp in loops)
+        self.assertEqual(seg_counts, [1, 4])
+
+        # Group coaxial through-bore + counterbore + join thread + COTS screw
+        cyls = [
+            {"origin_mm": [10.0, 5.0, 0.0], "axis": [0, 0, 1], "dia_mm": 3.4, "depth_mm": 12.0},
+            {"origin_mm": [10.02, 5.01, 8.0], "axis": [0, 0, 1], "dia_mm": 6.0, "depth_mm": 3.5},
+        ]
+        threads = [{"location_mm": [10.0, 5.0, 2.0], "axis": [0, 0, 1], "designation": "M3x0.5", "is_internal": True}]
+        cots = [{"occurrence": "M3x12_SHCS:1", "bbox_mm": [7.0, 2.0, -1.0, 13.0, 8.0, 11.0]}]
+        stacks = cb.group_coaxial_hole_stacks(cyls, frame=frame, threads=threads, cots_manifest=cots)
+        self.assertEqual(len(stacks), 1)
+        self.assertAlmostEqual(stacks[0]["thru_d_mm"], 3.4, places=2)
+        self.assertAlmostEqual(stacks[0]["cb_d_mm"], 6.0, places=2)
+        self.assertEqual(stacks[0]["thread"]["designation"], "M3x0.5")
+        self.assertIn("M3x12_SHCS:1", stacks[0]["mating_cots"])
+
+        # Attribute XOR defect lump to nearest hole & planar level
+        bp = {
+            "part_name": "Bracket",
+            "frame": frame,
+            "hole_stacks": stacks,
+            "planar_levels": [{"coord_mm": 0.0, "loops": loops}, {"coord_mm": 12.0, "loops": loops}],
+        }
+        enriched = cb.attribute_xor_defects_to_blueprint(
+            [{"kind": "missing", "vol_mm3": 14.2, "center_mm": [10.1, 5.0, 0.2]}], bp
+        )
+        self.assertIn("blueprint_hint", enriched[0])
+        self.assertIn("H1", enriched[0]["blueprint_hint"])
+        self.assertIn("CB Ø6.0", enriched[0]["blueprint_hint"])
+
+        # Compact digest preserves all planar level loops without silent 7800-byte edge stripping
+        digest = cb.build_compact_blueprint_digest(bp)
+        self.assertEqual(len(digest["planar_levels"]), 2)
+        self.assertEqual(len(digest["hole_stacks"]), 1)
+
+    def test_5_cad_compiler_checkpoint_cots_matcher_and_moving_partition(self):
+        import cad_compiler as cc
+
+        # 1. Checkpoint rolls back ONLY nodes added during the failing op, preserving prior nodes
+        class _FakeTlItem:
+            def __init__(self, idx, items):
+                self.idx = idx
+                self._items = items
+            def deleteMe(self):
+                self._items.pop()
+
+        class _FakeTimeline:
+            def __init__(self, n):
+                self._items = [f"feat_{i}" for i in range(n)]
+            @property
+            def count(self):
+                return len(self._items)
+            def item(self, i):
+                return _FakeTlItem(i, self._items)
+
+        des = types.SimpleNamespace(timeline=_FakeTimeline(3))
+        with cc.checkpoint(des, "op_good", reraise=False) as cp1:
+            des.timeline._items.extend(["sketch_1", "extrude_1"])
+        self.assertTrue(cp1.ok)
+        self.assertEqual(des.timeline.count, 5)
+
+        with cc.checkpoint(des, "op_bad_fillet", reraise=False) as cp2:
+            des.timeline._items.extend(["bad_sketch", "bad_fillet"])
+            raise RuntimeError("Fillet radius too large")
+        self.assertFalse(cp2.ok)
+        self.assertEqual(cp2.rolled_back_count, 2)
+        self.assertEqual(des.timeline.count, 5)  # op_good preserved!
+
+        # 2. COTS-to-host deterministic matching (host_map > coaxial_stacks > AABB)
+        cots_recs = [
+            {"name": "M3_A:1", "bbox_mm": [0, 0, 0, 3, 3, 10]},
+            {"name": "M3_B:1", "bbox_mm": [50, 0, 0, 53, 3, 10]},
+            {"name": "M3_C:1", "bbox_mm": [100, 0, 0, 103, 3, 10]},
+        ]
+        host_recs = [
+            {"name": "Base:1", "component": "Base", "bbox_mm": [-5, -5, -5, 20, 20, 15]},
+            {"name": "Cover:1", "component": "Cover", "bbox_mm": [45, -5, -5, 70, 20, 15]},
+            {"name": "Bracket:1", "component": "Bracket", "bbox_mm": [95, -5, -5, 120, 20, 15]},
+        ]
+        matched = cc.match_cots_to_hosts(
+            cots_recs,
+            host_recs,
+            host_map={"M3_A:1": "Cover:1"},
+            coaxial_stacks=[{"parts": ["M3_B:1", "Base:1"]}],
+        )
+        self.assertEqual(matched["M3_A:1"], "Cover:1")     # explicit host_map wins
+        self.assertEqual(matched["M3_B:1"], "Base:1")      # coaxial_stack wins over AABB
+        self.assertEqual(matched["M3_C:1"], "Bracket:1")   # AABB overlap fallback
+
+        # 3. Static-vs-moving BFS partition
+        static_tops, moving_tops = cc.partition_moving_occurrences(
+            occ_names=["Frame:1", "Mount:1", "Bolt1:1", "Crank:1", "Coupler:1", "Rocker:1"],
+            grounded_names=["Frame:1"],
+            rigid_edges=[("Frame:1", "Mount:1"), ("Mount:1", "Bolt1:1")],
+            non_rigid_edges=[("Frame:1", "Crank:1"), ("Crank:1", "Coupler:1"), ("Coupler:1", "Rocker:1")],
+        )
+        self.assertEqual(static_tops, {"Frame:1", "Mount:1", "Bolt1:1"})
+        self.assertEqual(moving_tops, {"Crank:1", "Coupler:1", "Rocker:1"})
+
+    def test_6_cg_render_zero_scanline_diff_heatmap(self):
+        import _cg_render as cgr
+
+        w, h = 64, 64
+        identical = (b"\x00\x00\x00\xff") * (w * h)
+        out_rgba, raw_px, cluster_px, max_ch = cgr.scan_rgba_diff_heatmap(identical, w, h)
+        self.assertEqual(len(out_rgba), w * h * 4)
+        self.assertEqual(raw_px, 0)
+        self.assertEqual(cluster_px, 0)
+        self.assertEqual(max_ch, 0)
+
+        # Inject a 3x3 hot patch (diff=120 > threshold=24) -> all 9 pixels are clustered
+        buf = bytearray(identical)
+        for y in range(20, 23):
+            for x in range(30, 33):
+                off = (y * w + x) * 4
+                buf[off] = 120
+        _, raw_px2, cluster_px2, max_ch2 = cgr.scan_rgba_diff_heatmap(bytes(buf), w, h, diff_threshold=24)
+        self.assertEqual(raw_px2, 9)
+        self.assertEqual(cluster_px2, 9)
+        self.assertEqual(max_ch2, 120)
+
+    def test_7_cad_sdk_iso_thread_parser_and_hook_narrowed_offset_plus_reload_ban(self):
+        # 1. ISO metric thread designation parser -> (size_str, designation_str, tap_drill_expr)
+        sz, desig, tap_expr = cad_sdk._parse_iso_metric_designation("M3x0.5")
+        self.assertEqual(sz, "3")
+        self.assertEqual(desig, "M3x0.5")
+        self.assertEqual(tap_expr, "2.5 mm")
+        sz2, desig2, tap_expr2 = cad_sdk._parse_iso_metric_designation("M2.5")
+        self.assertEqual(sz2, "2.5")
+        self.assertEqual(desig2, "M2.5x0.45")
+        self.assertEqual(tap_expr2, "2.05 mm")
+
+        # 2. Hook allows non-sketch `.offset(...)` (e.g. shape2d/plane) while still blocking `sk.offset(...)`
+        ok_shape_offset = """
+import cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    p2 = poly.offset(2.0)
+"""
+        self.assertEqual(_run_hook(_mcp_payload(ok_shape_offset))["permission"], "allow")
+
+        bad_sketch_offset = """
+import cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    sk.offset(curves, pt, 0.2)
+"""
+        r_off = _run_hook(_mcp_payload(bad_sketch_offset))
+        self.assertEqual(r_off["permission"], "deny")
+        self.assertIn("project_and_offset", r_off["agent_message"])
+
+        # 3. Hook blocks importlib.reload(sdk) unless `# ALLOW_SDK_RELOAD` escape hatch is present
+        bad_reload = """
+import importlib, cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    importlib.reload(sdk)
+"""
+        r_rel = _run_hook(_mcp_payload(bad_reload))
+        self.assertEqual(r_rel["permission"], "deny")
+        self.assertIn("importlib.reload", r_rel["agent_message"])
+
+        ok_reload = """
+import importlib, cad_sdk as sdk
+with sdk.stage("cid") as (doc, des, root):
+    importlib.reload(sdk)  # ALLOW_SDK_RELOAD
+"""
+        self.assertEqual(_run_hook(_mcp_payload(ok_reload))["permission"], "allow")
 
 
 if __name__ == "__main__":

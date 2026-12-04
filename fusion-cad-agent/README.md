@@ -26,24 +26,37 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
    - `SKILL.md`, `standards.md`, and `reference.md` guide the agent through a staged workflow:
      inspect existing hardware first → set parameters & datums → build primary geometry → add
      pockets/holes/clearances → assign materials & organize timeline groups → verify.
-   - `scripts/cad_sdk.py` provides safe wrappers (`stage`, `cleanup_stage`, `save_new_clean_document`,
-     `tag_component`, `edit_sketch`, `ensure_user_params`, `extrude_distance`, `apply_fillet`,
-     `apply_chamfer`, `add_simple_holes`, `add_counterbored_holes`, `circular_pattern_features`,
-     `assert_clearance`, `capture_contact_sheet`, `capture_composite_sheet`,
-     `stress_test_params_batch`, `verify_and_capture`, etc.) that verify every step actually worked
-     (checking that holes removed material instead of drilling into air, confirming every sketch is
-     100% constrained, checking geometric sensitivity so dead `fx` knobs fail loudly, computing exact
-     B-Rep coedge convexity in-process, and stitching contact sheets via native CoreGraphics).
-   - `scripts/shape2d.py` is a pure-Python 2D profile helper (boolean unions/cuts, circle
-     bitangents, SVG preview) for tricky sketches.
+   - `scripts/cad_sdk.py` provides safe modeling, material, thread, kinematic, and sign-off verbs
+     (`stage`, `cleanup_stage`, `checkpoint`, `compile_part`, `save_new_clean_document`,
+     `tag_component`, `edit_sketch`, `ensure_user_params`, `find_occ`, `find_body`,
+     `assign_material` with R&D aliases + custom-density cloning, `extrude_distance`, `apply_fillet`,
+     `apply_chamfer`, `add_simple_holes`, `add_counterbored_holes`, `add_thread`, `add_tapped_holes`,
+     `anchor_rehydrated_cots`, `rig_joints_from_packet`, `run_kinematic_sweep`, `verify_part_gate`,
+     `full_signoff_bundle`, etc.) that verify every step actually worked (checking that holes removed
+     material instead of drilling into air, confirming every sketch is 100% constrained, checking
+     geometric sensitivity so dead `fx` knobs fail loudly, and caching a unified `clean_fingerprint`).
+   - `scripts/cad_compiler.py` provides the **Declarative Batch Part Compiler & Per-Feature
+     Checkpointing** (`checkpoint`, `compile_part`, `anchor_rehydrated_cots`, `rig_joints_from_packet`,
+     `match_cots_to_hosts`, `partition_moving_occurrences`): compiles multi-feature parts in a single
+     MCP call with partial-rollback checkpoints and inline shift-left verification, anchors rehydrated
+     COTS fasteners in 1 call, and prunes static↔static pairs during kinematic sweeps.
+   - `scripts/cad_blueprint.py` generates build-ready 2D chained loops, coaxial hole stacks (joined with
+     baseline threads & COTS fasteners), mating part interfaces, and blueprint-attributed XOR defect
+     hints without silently truncating geometry.
+   - `scripts/shape2d.py` is a pure-Python 2D profile composer (`Circle`, `Rect`, `RoundedRect`,
+     `Slot`, `TangentHull`, `Polygon`, `RoundedPoly`, `Loop2D`, boolean unions/cuts, circle
+     bitangents, SVG preview) compiling directly into fully constrained Fusion sketches.
+   - `scripts/_geom_math.py` and `scripts/_cg_render.py` provide shared rigid-transform, recursive
+     COTS-tree, timeline-leaf, unified `clean_fingerprint`, and C-speed zero-scanline-skipping
+     macOS CoreGraphics contact-sheet & difference-heatmap rendering (zero pip dependencies).
    - `scripts/cad_parity.py` is the shared read-only **7-Layer CAD Parity & Visual Diff Engine**
-     (`extract_forensic_packet`, `verify_cad_parity`, `capture_locked_ortho_views`,
-     `compose_parity_triptych`): snapshots baseline custom solids to lossless native ASM `.smt`,
-     runs bidirectional `TemporaryBRepManager` Boolean XOR with a scale-independent hydraulic-thickness
-     sliver filter (`t_eff = 2·V/A`) + dense edge-sampled Hausdorff fallback, checks COTS linkage/URNs/4×4
-     poses, conservation of bodies, world-space thread metadata, neighbor clearances, coaxial bolt stacks,
-     and kinematic joint axes/limits, and renders a 3×4 macOS CoreGraphics difference heatmap triptych
-     with projected red XOR defect crosshairs (zero pip dependencies).
+     (`extract_forensic_packet`, `verify_part_parity`, `verify_cad_parity`,
+     `capture_locked_ortho_views`, `compose_parity_triptych`): snapshots baseline custom solids to
+     lossless native ASM `.smt`, runs bidirectional `TemporaryBRepManager` Boolean XOR with a
+     scale-independent hydraulic-thickness sliver filter (`t_eff = 2·V/A`) + lazy Hausdorff skip on
+     exact `0.0 mm³` matches, checks COTS linkage/URNs/4×4 poses, conservation of bodies, world-space
+     thread metadata, neighbor clearances, coaxial bolt stacks, and kinematic joint axes/limits, and
+     renders a 3×4 macOS CoreGraphics difference heatmap triptych with projected red XOR crosshairs.
 
 2. **Cleanup & re-mastering skill (`skills/fusion-cad-cleanup/`)**
    - Takes a messy prototype Fusion file and cleans up or re-masters its design history into a clean,
@@ -73,18 +86,21 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
      - Zero-intra-COTS cross-component B-Rep interference checking (occurrence-AABB gate +
        X-axis sweep-and-prune + Jordan–Brouwer hollow-cavity pruning + zero-intra-top batching,
        separating real crashes from intended thread/press fits).
-     - Automatic `brief["clearances"]` measurement and deterministic post-build B-Rep DFM scanning
-       (FDM downward-overhang fillets & CNC internal corner radii).
+     - Automatic `brief["clearances"]` measurement, nested-component material verification,
+       cross-part coaxial hole/fastener alignment checks, ISO tap-drill missing-thread detection,
+       and deterministic post-build B-Rep DFM scanning (FDM elevated air-bridged cavities & steep
+       overhangs, downward-overhang fillets, and CNC internal corner radii).
      - Sketch constraint health, unused user parameters, stray root bodies, floating/hidden
        occurrences, micro-slivers, and assigned materials/mass.
 
 5. **Independent review skill (`skills/fusion-cad-review/`)**
-   - Designed to be run by a **fresh subagent** that did not build the model (including fast
-     Evidence-First mode consuming the `sdk.verify_and_capture()` bundle and `verify_cad_parity()`
-     receipt, plus full independent Fusion verification for complex assemblies).
-   - Verifies `audit_design.py` output, declared clearances, actual B-Rep wall thicknesses and
-     clearances, and multi-view / section contact sheets, returning a severity-ranked sign-off
-     report (`BLOCKER` / `MAJOR` / `MINOR`).
+   - Designed to be run by a **fresh subagent** that did not build the model in **Zero-Rework
+     Evidence-First mode** consuming the cached `sdk.full_signoff_bundle()` JSON + contact sheet +
+     parity triptych (proving freshness via the unified `clean_fingerprint`), with targeted read-only
+     Fusion queries only for flagged anomalies or unverified designs.
+   - Verifies `audit_design.py` output, declared clearances, FDM/CNC DFM, coaxial alignment, threads,
+     materials, actual B-Rep wall thicknesses, and multi-view / section contact sheets, returning a
+     severity-ranked sign-off report (`BLOCKER` / `MAJOR` / `MINOR`).
 
 ## Prerequisites
 

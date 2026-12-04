@@ -13,9 +13,15 @@ Outputs bounded, actionable JSON covering:
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import Counter, defaultdict, deque
-from typing import Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from _geom_math import (
+    compute_clean_fingerprint_from_records as _compute_clean_fingerprint_from_records,
+    is_cots_occ as _is_cots_occ,
+)
 
 try:
     import adsk.core
@@ -222,6 +228,74 @@ def _is_hardware_leaf(comp_path: str, body_name: str, top_name: str = "") -> boo
     return bool(HARDWARE_LEAF_RE.search(label)) and not bool(STRUCTURAL_NOUN_RE.search(comp_path))
 
 
+def find_unseated_hardware(
+    records: list,
+    measure_min_dist_cm=None,
+    pad_cm: float = 0.05,
+) -> list:
+    """
+    Fast (<20 ms) contact-graph seated hardware check:
+      1. Ignores `REF_`/`KEEP_OUT_`/`ENV_`/`SRF_` reference bodies.
+      2. Seeds a BFS with all structural (non-hardware-leaf) solid bodies.
+      3. Traverses candidate contact edges (`+0.5 mm` padded-AABB prefilter + lazy exact
+         `measure_min_dist_cm(r_u, r_v) <= 0.5 mm` verification on candidate AABB edges to
+         defeat diagonal-link AABB false negatives!).
+      4. Flags any hardware/fastener occurrence disconnected from the structural component graph
+         (so `Bolt -> Washer -> Bushing -> Link` PASSES, while mid-air rigidly-jointed bolts FAIL!).
+    """
+    active = []
+    for r in records:
+        leaf_name = str(r.get("path", "")).rsplit("/", 1)[-1]
+        if REF_PREFIX_RE.match(leaf_name):
+            continue
+        active.append(r)
+
+    structural_idxs = [i for i, r in enumerate(active) if not r.get("is_hw_leaf", False)]
+    hw_idxs = [i for i, r in enumerate(active) if r.get("is_hw_leaf", False)]
+    if not structural_idxs or not hw_idxs:
+        return []
+
+    visited = set(structural_idxs)
+    unvisited_hw = set(hw_idxs)
+    queue = list(structural_idxs)
+
+    while queue and unvisited_hw:
+        u = queue.pop(0)
+        bb_u = active[u]["bbox"]
+        newly_reached = []
+        for v in list(unvisited_hw):
+            if not _bboxes_overlap(bb_u, active[v]["bbox"], pad_cm=pad_cm):
+                continue
+            if measure_min_dist_cm is not None:
+                try:
+                    d_cm = measure_min_dist_cm(active[u], active[v])
+                except Exception:
+                    d_cm = None
+                if d_cm is not None and d_cm > pad_cm:
+                    continue
+            newly_reached.append(v)
+        for v in newly_reached:
+            unvisited_hw.discard(v)
+            visited.add(v)
+            queue.append(v)
+
+    unseated = []
+    seen_tops = set()
+    for v in sorted(unvisited_hw):
+        r = active[v]
+        top_name = r.get("top") or r.get("path")
+        if top_name in seen_tops:
+            continue
+        seen_tops.add(top_name)
+        bb = r["bbox"]
+        unseated.append({
+            "occurrence": top_name,
+            "path": r.get("path"),
+            "bbox_mm": [round(float(x) * 10.0, 2) for x in bb],
+        })
+    return unseated
+
+
 def _collect_all_solids(root, report):
     """
     Collect ALL visible solid bodies recursively WITHOUT arbitrary [:3] dense-component truncation,
@@ -267,22 +341,23 @@ def _collect_all_solids(root, report):
     for bi in range(root_bodies.count):
         _add(root_bodies.item(bi), "Root", root.name, True)
 
-    def _walk(occ, top_name):
+    def _walk(occ, top_name, parent_is_cots: bool = False):
         if not occ.isLightBulbOn or not occ.isVisible:
             return
-        is_custom = (not occ.isReferencedComponent) and (not _has_comp_tag(occ.component, "local_cots_fallback"))
+        is_cots = parent_is_cots or bool(occ.isReferencedComponent) or _has_comp_tag(occ.component, "local_cots_fallback")
+        is_custom = not is_cots
         cname = getattr(occ, "fullPathName", None) or occ.component.name
         bodies = occ.bRepBodies
         for bi in range(bodies.count):
             _add(bodies.item(bi), top_name, cname, is_custom)
         children = occ.childOccurrences
         for ci in range(children.count):
-            _walk(children.item(ci), top_name)
+            _walk(children.item(ci), top_name, is_cots)
 
     root_occs = root.occurrences
     for oi in range(root_occs.count):
         occ = root_occs.item(oi)
-        _walk(occ, occ.name)
+        _walk(occ, occ.name, False)
 
     return records
 
@@ -716,15 +791,382 @@ def _evaluate_brief_clearances(root, brief: Optional[dict]) -> tuple:
     return checks, violations
 
 
-def _static_dfm_scan(root, brief: Optional[dict]) -> list:
+# Standard ISO metric tap-drill and clearance hole ranges (mm) for deterministic fastener-bore checks
+ISO_METRIC_BORE_SPECS: Dict[str, Dict[str, Tuple[float, float]]] = {
+    "M2":   {"tap_drill": (1.50, 1.72), "clearance": (2.10, 2.55)},
+    "M2.5": {"tap_drill": (1.95, 2.18), "clearance": (2.60, 3.05)},
+    "M3":   {"tap_drill": (2.40, 2.65), "clearance": (3.10, 3.70)},
+    "M4":   {"tap_drill": (3.20, 3.45), "clearance": (4.15, 4.80)},
+    "M5":   {"tap_drill": (4.10, 4.35), "clearance": (5.15, 5.90)},
+    "M6":   {"tap_drill": (4.90, 5.15), "clearance": (6.20, 7.00)},
+}
+
+_METRIC_SIZE_RE = re.compile(r"\bM(2\.5|2|3|4|5|6)(?:\b|[xX×\-])", re.IGNORECASE)
+
+
+def classify_fdm_face_overhang(
+    normal: Sequence[float],
+    up: Sequence[float],
+    z_face_mm: float,
+    z_min_mm: float,
+    area_mm2: float,
+    spans_mm: Tuple[float, float],
+    *,
+    max_overhang_deg: float = 45.0,
+    is_sacrificial_cb: bool = False,
+    waived_1to1: bool = False,
+    is_cylindrical_bore: bool = False,
+    bore_dia_mm: float = 0.0,
+) -> Optional[dict]:
+    """
+    Pure-Python deterministic FDM overhang & air-bridged cavity classifier.
+    Evaluates a single face in the part's Print-Z frame (`up` unit vector):
+      1. Build-plate faces (`z_face_mm <= z_min_mm + 0.30`) -> None (supported by bed).
+      2. Elevated down-facing horizontal planar faces (`dot(n, up) < -0.95`):
+         - Exempts thin sacrificial counterbore bridges (`is_sacrificial_cb=True` or `min_span <= 0.35 mm`).
+         - Otherwise flags `fdm_air_bridged_cavity` (`severity='FAIL'` when `area >= 15 mm²` and
+           `min_span >= 3.0 mm` unless `waived_1to1=True`, which downgrades to `'ADVISORY'`).
+      3. Steep non-horizontal overhangs (`-0.95 <= dot(n, up) < -cos(max_overhang_deg)`):
+         - Exempts small horizontal cylindrical bores (`<= 4.5 mm`) and faces `< 5.0 mm²`.
+         - Otherwise flags `fdm_steep_overhang` (`severity='ADVISORY'` or `'FAIL'` if `area >= 25 mm²`
+           and angle > `max_overhang_deg + 10°` and not `waived_1to1`).
+    """
+    nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
+    ux, uy, uz = float(up[0]), float(up[1]), float(up[2])
+    nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
+    ulen = math.sqrt(ux * ux + uy * uy + uz * uz)
+    if nlen < 1e-9 or ulen < 1e-9:
+        return None
+    dot = (nx * ux + ny * uy + nz * uz) / (nlen * ulen)
+    if dot >= 0.0:
+        return None  # upward or vertical face
+
+    height_above_bed = float(z_face_mm) - float(z_min_mm)
+    if height_above_bed <= 0.30:
+        return None  # resting on print bed
+
+    min_span = min(float(spans_mm[0]), float(spans_mm[1]))
+    max_span = max(float(spans_mm[0]), float(spans_mm[1]))
+
+    # 1. Elevated down-facing horizontal ceiling / step-down cavity
+    if dot < -0.95:
+        if float(area_mm2) < 4.0:
+            return None
+        if is_sacrificial_cb or min_span <= 0.35:
+            return None
+        hard_fail = (float(area_mm2) >= 15.0 and min_span >= 3.0 and not waived_1to1)
+        return {
+            "kind": "fdm_air_bridged_cavity",
+            "severity": "FAIL" if hard_fail else "ADVISORY",
+            "z_mm": round(float(z_face_mm), 2),
+            "height_above_bed_mm": round(height_above_bed, 2),
+            "area_mm2": round(float(area_mm2), 2),
+            "min_span_mm": round(min_span, 2),
+            "max_span_mm": round(max_span, 2),
+            "waived_1to1": bool(waived_1to1),
+            "msg": (
+                f"Elevated down-facing horizontal cavity/ceiling ({area_mm2:.1f} mm², "
+                f"span {min_span:.1f}×{max_span:.1f} mm at +{height_above_bed:.1f} mm above bed)."
+            ),
+        }
+
+    # 2. Steep non-horizontal overhang (> max_overhang_deg from vertical)
+    # Normal angle from horizontal = arcsin(|dot|); overhang angle from vertical = arcsin(|dot|)
+    # Wait: vertical wall has dot=0 (0° overhang), 45° chamfer has dot=-0.707 (45° overhang),
+    # 60° from vertical has dot=-sin(60°)=-0.866.
+    overhang_deg = math.degrees(math.asin(min(1.0, abs(dot))))
+    if overhang_deg <= float(max_overhang_deg) + 1.5:
+        return None
+    if float(area_mm2) < 5.0:
+        return None
+    if is_cylindrical_bore and 0.0 < float(bore_dia_mm) <= 4.5:
+        return None
+    hard_fail = (float(area_mm2) >= 25.0 and overhang_deg > float(max_overhang_deg) + 10.0 and not waived_1to1)
+    return {
+        "kind": "fdm_steep_overhang",
+        "severity": "FAIL" if hard_fail else "ADVISORY",
+        "overhang_deg": round(overhang_deg, 1),
+        "height_above_bed_mm": round(height_above_bed, 2),
+        "area_mm2": round(float(area_mm2), 2),
+        "waived_1to1": bool(waived_1to1),
+        "msg": f"Steep FDM overhang {overhang_deg:.1f}° from vertical ({area_mm2:.1f} mm², limit {max_overhang_deg:.0f}°).",
+    }
+
+
+def build_coaxial_alignment_matrix(
+    cylinders: Sequence[dict],
+    *,
+    cots_cylinders: Optional[Sequence[dict]] = None,
+    aligned_tol_mm: float = 0.05,
+    max_search_mm: float = 2.5,
+    max_axial_gap_mm: float = 30.0,
+) -> dict:
+    """
+    Pure-Python cross-part coaxial hole & fastener alignment checker.
+    Each record in `cylinders` / `cots_cylinders` must have:
+      `{part, body, origin_mm: (x,y,z), axis: (ax,ay,az), dia_mm: float, axial_span_mm: (s0, s1), is_cots?: bool}`
+    Checks every cross-part parallel pair (`|dot(a1, a2)| >= 0.998`) whose axial spans are within
+    `max_axial_gap_mm` and perpendicular axis distance `d_perp <= max_search_mm`:
+      - `d_perp <= aligned_tol_mm` -> `aligned_pairs`
+      - `aligned_tol_mm < d_perp <= max_search_mm` -> `misaligned_pairs` (FAIL!) with exact radial error & delta XYZ.
+    """
+    all_cyls = [dict(c, is_cots=bool(c.get("is_cots", False))) for c in cylinders]
+    for cc in (cots_cylinders or []):
+        all_cyls.append(dict(cc, is_cots=True))
+
+    aligned = []
+    misaligned = []
+    n = len(all_cyls)
+    for i in range(n):
+        ci = all_cyls[i]
+        ai = ci["axis"]
+        li = math.sqrt(ai[0] ** 2 + ai[1] ** 2 + ai[2] ** 2)
+        if li < 1e-9:
+            continue
+        ui = (ai[0] / li, ai[1] / li, ai[2] / li)
+        oi = ci["origin_mm"]
+        si0, si1 = ci.get("axial_span_mm", (0.0, 0.0))
+        if si0 > si1:
+            si0, si1 = si1, si0
+        for j in range(i + 1, n):
+            cj = all_cyls[j]
+            if ci.get("part") == cj.get("part"):
+                continue
+            if ci["is_cots"] and cj["is_cots"]:
+                continue
+            aj = cj["axis"]
+            lj = math.sqrt(aj[0] ** 2 + aj[1] ** 2 + aj[2] ** 2)
+            if lj < 1e-9:
+                continue
+            uj = (aj[0] / lj, aj[1] / lj, aj[2] / lj)
+            dot = ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2]
+            if abs(dot) < 0.998:
+                continue
+            oj = cj["origin_mm"]
+            dx, dy, dz = oj[0] - oi[0], oj[1] - oi[1], oj[2] - oi[2]
+            proj = dx * ui[0] + dy * ui[1] + dz * ui[2]
+            px, py, pz = dx - proj * ui[0], dy - proj * ui[1], dz - proj * ui[2]
+            d_perp = math.sqrt(px * px + py * py + pz * pz)
+            if d_perp > max_search_mm:
+                continue
+            # Compare axial spans along ui
+            sj0, sj1 = cj.get("axial_span_mm", (0.0, 0.0))
+            if dot < 0.0:
+                sj0, sj1 = -sj1, -sj0
+            # Shift j's axial coordinates into i's frame if origins differ
+            if si0 == 0.0 and si1 == 0.0 and sj0 == 0.0 and sj1 == 0.0:
+                axial_gap = abs(proj)
+            else:
+                j_lo = proj + min(sj0, sj1)
+                j_hi = proj + max(sj0, sj1)
+                axial_gap = max(0.0, max(si0 - j_hi, j_lo - si1))
+            if axial_gap > max_axial_gap_mm:
+                continue
+            # Ignore huge diameter mismatches (e.g. Ø60 outer boss next to Ø3 screw)
+            di = float(ci.get("dia_mm", 0.0))
+            dj = float(cj.get("dia_mm", 0.0))
+            if di > 0.0 and dj > 0.0 and max(di, dj) / min(di, dj) > 2.6:
+                continue
+            rec = {
+                "part_a": ci.get("part"),
+                "part_b": cj.get("part"),
+                "dia_a_mm": round(di, 3),
+                "dia_b_mm": round(dj, 3),
+                "radial_err_mm": round(d_perp, 4),
+                "axial_gap_mm": round(axial_gap, 3),
+                "delta_xyz_mm": [round(px, 4), round(py, 4), round(pz, 4)],
+                "origin_a_mm": [round(float(v), 3) for v in oi],
+            }
+            if d_perp <= aligned_tol_mm:
+                aligned.append(rec)
+            else:
+                misaligned.append(rec)
+
+    return {
+        "aligned_count": len(aligned),
+        "misaligned_count": len(misaligned),
+        "misaligned_pairs": misaligned,
+        "aligned_sample": aligned[:12],
+    }
+
+
+def classify_fastener_bore_fit(
+    fastener_name: str,
+    bore_dia_mm: float,
+    has_thread_feature: bool,
+    *,
+    overlap_frac: float = 0.0,
+    coaxial_err_mm: float = 0.0,
+) -> dict:
+    """
+    Pure-Python fastener-to-bore fit classifier:
+      - Parses metric screw designation (`M2`, `M2.5`, `M3`, `M4`, `M5`, `M6`) from `fastener_name`.
+      - If `bore_dia_mm` falls in ISO tap-drill range AND `not has_thread_feature` -> `MISSING_THREAD_FEATURE` (FAIL).
+      - If coaxial (`<= 0.08 mm`) & low overlap (`<= 0.18`) with thread or insert fit -> `VERIFIED_HARDWARE_FIT`.
+      - If `bore_dia_mm` falls in clearance range -> `VERIFIED_CLEARANCE_HOLE`.
+      - Otherwise -> `SUSPICIOUS_FIT`.
+    """
+    m = _METRIC_SIZE_RE.search(str(fastener_name or ""))
+    size_key = f"M{m.group(1)}" if m else None
+    spec = ISO_METRIC_BORE_SPECS.get(size_key) if size_key else None
+    dia = float(bore_dia_mm)
+
+    if spec is not None:
+        t_lo, t_hi = spec["tap_drill"]
+        c_lo, c_hi = spec["clearance"]
+        if t_lo <= dia <= t_hi:
+            if not has_thread_feature:
+                return {
+                    "status": "MISSING_THREAD_FEATURE",
+                    "severity": "FAIL",
+                    "metric_size": size_key,
+                    "bore_dia_mm": round(dia, 3),
+                    "msg": f"{size_key} fastener '{fastener_name}' coaxial with Ø{dia:.2f} mm ISO tap-drill bore missing ThreadFeature/TappedHole.",
+                }
+            return {
+                "status": "VERIFIED_HARDWARE_FIT",
+                "severity": "PASS",
+                "metric_size": size_key,
+                "bore_dia_mm": round(dia, 3),
+                "msg": f"Verified {size_key} tapped thread engagement.",
+            }
+        if c_lo <= dia <= c_hi and overlap_frac <= 0.05:
+            return {
+                "status": "VERIFIED_CLEARANCE_HOLE",
+                "severity": "PASS",
+                "metric_size": size_key,
+                "bore_dia_mm": round(dia, 3),
+                "msg": f"Verified {size_key} clearance bore (Ø{dia:.2f} mm).",
+            }
+
+    if coaxial_err_mm <= 0.08 and overlap_frac <= 0.18:
+        return {
+            "status": "VERIFIED_HARDWARE_FIT",
+            "severity": "PASS",
+            "metric_size": size_key,
+            "bore_dia_mm": round(dia, 3),
+            "msg": f"Verified coaxial hardware fit (overlap_frac={overlap_frac:.3f}).",
+        }
+
+    return {
+        "status": "SUSPICIOUS_FIT",
+        "severity": "WARN",
+        "metric_size": size_key,
+        "bore_dia_mm": round(dia, 3),
+        "msg": f"Unverified fastener/bore fit for '{fastener_name}' (Ø{dia:.2f} mm, overlap_frac={overlap_frac:.3f}).",
+    }
+
+
+def check_interferences(
+    design,
+    *,
+    focus_tops: Optional[Sequence[str]] = None,
+    interference_scope: str = "full",
+    body_records: Optional[list] = None,
+) -> dict:
+    """
+    Shared zero-intra-top B-Rep interference engine used by full `audit()`, fast `< 30 ms`
+    per-part `verify_part_gate()`, and moving-only `run_kinematic_sweep()`.
+    When `focus_tops` is supplied (iterable of top-level occurrence names / component names),
+    ONLY checks pairs where at least one body belongs to `focus_tops`!
+    """
+    root = design.rootComponent
+    if body_records is None:
+        sliver_dummy = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
+        body_records = _collect_all_solids(root, sliver_dummy)
+
+    focus_set = set(focus_tops) if focus_tops is not None else None
+    if focus_set is not None:
+        # Filter to pairs touching `focus_set` with BBox overlap
+        n = len(body_records)
+        edges = []
+        for i in range(n):
+            ri = body_records[i]
+            in_i = (ri["top_occ"] in focus_set or ri["comp"] in focus_set)
+            for j in range(i + 1, n):
+                rj = body_records[j]
+                if ri["top_occ"] == rj["top_occ"]:
+                    continue
+                in_j = (rj["top_occ"] in focus_set or rj["comp"] in focus_set)
+                if not (in_i or in_j):
+                    continue
+                if bboxes_overlap(ri["bbox"], rj["bbox"], tol_cm=0.005):
+                    edges.append((i, j))
+        edges = _hollow_cavity_prune(body_records, edges)
+        batches = _pack_zero_intra_top_batches(body_records, edges)
+    else:
+        cand_pairs = _find_cross_top_pairs(body_records, custom_only=(interference_scope == "custom_vs_all"))
+        cand_pairs = _hollow_cavity_prune(body_records, cand_pairs)
+        batches = _pack_zero_intra_top_batches(body_records, cand_pairs)
+
+    meta_by_tok = {}
+    for rec in body_records:
+        b = rec["body"]
+        meta_by_tok[b.entityToken] = rec
+        nat = getattr(b, "nativeObject", None)
+        if nat is not None:
+            meta_by_tok.setdefault(nat.entityToken, rec)
+
+    buckets: Dict[str, list] = {
+        "interferences": [],
+        "fastener_crash_interferences": [],
+        "intended_fit_candidates": [],
+        "internal_subassembly_overlaps": [],
+    }
+    seen_pairs = set()
+    for batch in batches:
+        if len(batch) < 2:
+            continue
+        check_col = adsk.core.ObjectCollection.create()
+        for idx in batch:
+            check_col.add(body_records[idx]["body"])
+        inter_in = design.createInterferenceInput(check_col)
+        inter_in.areCoincidentFacesIncluded = False
+        results = design.analyzeInterference(inter_in)
+        if results is None:
+            continue
+        for ri in range(results.count):
+            r = results.item(ri)
+            t1 = getattr(r.entityOne, "entityToken", "")
+            t2 = getattr(r.entityTwo, "entityToken", "")
+            pkey = (t1, t2) if t1 <= t2 else (t2, t1)
+            if pkey in seen_pairs:
+                continue
+            seen_pairs.add(pkey)
+            vol_mm3 = round(r.interferenceBody.volume * 1000.0, 3) if r.interferenceBody else 0.0
+            if vol_mm3 <= 0.01:
+                continue
+            m1 = meta_by_tok.get(t1)
+            m2 = meta_by_tok.get(t2)
+            if m1 is None or m2 is None:
+                continue
+            bucket, entry = classify_interference_pair(m1, m2, vol_mm3)
+            buckets[bucket].append(entry)
+
+    return {
+        "batches": len(batches),
+        "checked_bodies": len(body_records),
+        **buckets,
+    }
+
+
+def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[Sequence[str]] = None) -> list:
     """
     Fast deterministic post-build B-Rep DFM audit driven by `brief['parts']`:
-      - FDM: flags convex fillets/toroids adjacent to downward-facing (-print_z) planar faces
+      - FDM: flags convex fillets/toroids on down-facing faces, elevated air-bridged horizontal
+        cavities/ceilings (`fdm_air_bridged_cavity`), and steep >45° overhangs (`fdm_steep_overhang`)
       - CNC: flags concave vertical cylindrical corners tighter than `tool_radius_mm + 0.25 mm`
     """
     if not brief or not brief.get("parts") or adsk is None:
         return []
     parts = brief.get("parts", {})
+    strict_overrides = set()
+    for ov in (brief.get("strict_1to1_overrides") or []):
+        if isinstance(ov, str):
+            strict_overrides.add(ov.lower())
+        elif isinstance(ov, dict):
+            strict_overrides.add(str(ov.get("part") or ov.get("name") or "").lower())
+    focus_set = set(focus_part_names) if focus_part_names else None
     findings = []
     plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
     cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
@@ -739,22 +1181,79 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
         if up.length < 1e-9:
             return
         up.normalize()
+        up_t = (up.x, up.y, up.z)
+        waived_1to1 = (part_name.lower() in strict_overrides) or bool(spec.get("waive_fdm_overhangs", False))
+        # Build orthonormal frame (u1, u2, up) for face span projections
+        ref = (1.0, 0.0, 0.0) if abs(up.x) < 0.9 else (0.0, 1.0, 0.0)
+        u1 = adsk.core.Vector3D.create(
+            up.y * ref[2] - up.z * ref[1],
+            up.z * ref[0] - up.x * ref[2],
+            up.x * ref[1] - up.y * ref[0],
+        )
+        u1.normalize()
+        u2 = up.crossProduct(u1)
+        u2.normalize()
+
+        # Part-frame z_min along print_z
+        bb = body.boundingBox
+        corners = [
+            (x, y, z)
+            for x in (bb.minPoint.x * 10.0, bb.maxPoint.x * 10.0)
+            for y in (bb.minPoint.y * 10.0, bb.maxPoint.y * 10.0)
+            for z in (bb.minPoint.z * 10.0, bb.maxPoint.z * 10.0)
+        ]
+        z_min_mm = min(c[0] * up.x + c[1] * up.y + c[2] * up.z for c in corners)
+
         faces = body.faces
         if proc == "fdm":
             bottom_fillet_hits = 0
             for fi in range(faces.count):
                 f = faces.item(fi)
                 st = f.geometry.surfaceType
-                if st != plane_type:
-                    continue
-                pl = adsk.core.Plane.cast(f.geometry)
-                if abs(pl.normal.dotProduct(up)) < 0.95:
-                    continue
                 ok, fn = f.evaluator.getNormalAtPoint(f.pointOnFace)
                 if not ok:
                     continue
                 fn.normalize()
-                if fn.dotProduct(up) >= -0.95:
+                dot_up = fn.dotProduct(up)
+                if dot_up >= -0.05:
+                    continue
+
+                # Face centroid & span perpendicular to print_z
+                fbb = f.boundingBox
+                fcorners = [
+                    (x, y, z)
+                    for x in (fbb.minPoint.x * 10.0, fbb.maxPoint.x * 10.0)
+                    for y in (fbb.minPoint.y * 10.0, fbb.maxPoint.y * 10.0)
+                    for z in (fbb.minPoint.z * 10.0, fbb.maxPoint.z * 10.0)
+                ]
+                u1_vals = [c[0] * u1.x + c[1] * u1.y + c[2] * u1.z for c in fcorners]
+                u2_vals = [c[0] * u2.x + c[1] * u2.y + c[2] * u2.z for c in fcorners]
+                span_u = max(u1_vals) - min(u1_vals)
+                span_v = max(u2_vals) - min(u2_vals)
+                pt = f.pointOnFace
+                z_face_mm = (pt.x * up.x + pt.y * up.y + pt.z * up.z) * 10.0
+                area_mm2 = float(f.area) * 100.0
+
+                is_cyl_bore = (st == cyl_type)
+                bore_dia_mm = (adsk.core.Cylinder.cast(f.geometry).radius * 20.0) if is_cyl_bore else 0.0
+
+                ov = classify_fdm_face_overhang(
+                    (fn.x, fn.y, fn.z),
+                    up_t,
+                    z_face_mm,
+                    z_min_mm,
+                    area_mm2,
+                    (span_u, span_v),
+                    waived_1to1=waived_1to1,
+                    is_cylindrical_bore=is_cyl_bore,
+                    bore_dia_mm=bore_dia_mm,
+                )
+                if ov is not None:
+                    ov["part"] = part_name
+                    ov["centroid_mm"] = [round(pt.x * 10.0, 2), round(pt.y * 10.0, 2), round(pt.z * 10.0, 2)]
+                    findings.append(ov)
+
+                if st != plane_type or dot_up >= -0.95:
                     continue
                 # Down-facing Print-Z face: check adjacent edges for convex fillet/torus overhangs
                 edges = f.edges
@@ -765,7 +1264,6 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
                     other = e.faces.item(1) if e.faces.item(0) == f else e.faces.item(0)
                     ost = other.geometry.surfaceType
                     if ost in (cyl_type, torus_type):
-                        # Check whether the adjacent curved face is tangent to this bottom face (fillet!)
                         p_e = e.pointOnEdge
                         ok_o, on = other.evaluator.getNormalAtPoint(p_e)
                         if ok_o:
@@ -776,6 +1274,7 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
                 findings.append({
                     "part": part_name,
                     "kind": "fdm_down_facing_fillet",
+                    "severity": "ADVISORY",
                     "count": bottom_fillet_hits,
                     "msg": f"{bottom_fillet_hits} tangent fillet edge(s) on down-facing (-print_z) face(s); verify 45° chamfer vs intentional print-proven geometry.",
                 })
@@ -793,7 +1292,6 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
                 r_mm = cyl.radius * 10.0
                 if r_mm >= min_r - 1e-3:
                     continue
-                # Check concavity: inward normal points toward axis (dot(normal, axis_to_pt) < 0)
                 pt = f.pointOnFace
                 ok, fn = f.evaluator.getNormalAtPoint(pt)
                 if not ok:
@@ -802,13 +1300,13 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
                 proj = v.dotProduct(cyl.axis)
                 rad = adsk.core.Vector3D.create(v.x - proj * cyl.axis.x, v.y - proj * cyl.axis.y, v.z - proj * cyl.axis.z)
                 if rad.length > 1e-9 and fn.dotProduct(rad) < 0.0:
-                    # Exclude full 360° drilled bores (2 circular edges); partial pocket corners have >= 4 edges
                     if f.edges.count >= 4:
                         tight_radii.append(round(r_mm, 2))
             if tight_radii:
                 findings.append({
                     "part": part_name,
                     "kind": "cnc_tight_internal_corner",
+                    "severity": "ADVISORY",
                     "min_found_mm": min(tight_radii),
                     "required_mm": round(min_r, 2),
                     "msg": f"Concave vertical corner R={min(tight_radii):.2f} mm < tool_R+0.25 ({min_r:.2f} mm).",
@@ -818,16 +1316,17 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
     all_occs = root.allOccurrences
     for oi in range(all_occs.count):
         occ = all_occs.item(oi)
-        if occ.isReferencedComponent or not occ.isVisible or not occ.isLightBulbOn:
+        if _is_cots_occ(occ) or not occ.isVisible or not occ.isLightBulbOn:
             continue
         comp = occ.component
         cname = comp.name
         if cname in seen_comps:
             continue
+        if focus_set is not None and cname not in focus_set and occ.name.split(":")[0] not in focus_set:
+            continue
         spec = parts.get(cname) or parts.get(occ.name.split(":")[0])
         if spec:
             seen_comps.add(cname)
-            # Scan native component bodies so normals match part-frame `spec["primary_axis"]` even on rotated instances
             comp_bodies = comp.bRepBodies
             for bi in range(comp_bodies.count):
                 b = comp_bodies.item(bi)
@@ -836,6 +1335,8 @@ def _static_dfm_scan(root, brief: Optional[dict]) -> list:
     for bi in range(root.bRepBodies.count):
         b = root.bRepBodies.item(bi)
         if b.isSolid and b.isVisible:
+            if focus_set is not None and b.name not in focus_set and root.name not in focus_set:
+                continue
             spec = parts.get(b.name) or parts.get(root.name)
             if spec:
                 _scan_body(b, b.name, spec)
@@ -891,6 +1392,8 @@ def build_concise_report(report: dict) -> dict:
         "fixed_sketch_entities": cs.get("fixed_sketch_entities", [])[:15],
         "unconstrained_sketches_sample": cs.get("unconstrained_sketches", [])[:10],
         "floating_occurrences_sample": report["floating_occurrences"][:10],
+        "unseated_hardware_occurrences": report.get("unseated_hardware_occurrences", [])[:15],
+        "clean_fingerprint": report.get("clean_fingerprint"),
         "hidden_occurrences": report["hidden_occurrences"][:10],
         "hidden_custom_bodies": report["hidden_custom_bodies"][:10],
         "sliver_or_surface_bodies": report["sliver_or_surface_bodies"][:10],
@@ -898,16 +1401,103 @@ def build_concise_report(report: dict) -> dict:
         "kinematic_joints": report["kinematic_joints"][:15],
         "intended_fit_candidates_count": len(report["intended_fit_candidates"]),
         "intended_fit_candidates_sample": report["intended_fit_candidates"][:8],
+        "verified_hardware_fits_count": report.get("verified_hardware_fits_count", 0),
+        "suspicious_fit_candidates": report.get("suspicious_fit_candidates", [])[:12],
+        "brief_material_mismatches": report.get("brief_material_mismatches", []),
+        "coaxial_alignment": report.get("coaxial_alignment"),
         "sketch_placement": cs.get("sketch_placement", {}),
         "offset_planes_per_comp": cs.get("offset_planes_per_comp", {}),
         "note": "Concise default view. Call audit_design.run(_context, detailed=True) for exhaustive occurrence/parameter/default-name lists.",
     }
 
 
-def audit(design, detailed: bool = False, interference_scope: str = "full") -> dict:
+def _collect_live_cylinders_for_coaxial(root) -> Tuple[List[dict], List[dict]]:
+    """Extract lightweight world-space cylindrical faces on visible custom & COTS bodies for coaxial alignment checks."""
+    if adsk is None:
+        return [], []
+    cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
+    custom_cyls: List[dict] = []
+    cots_cyls: List[dict] = []
+
+    def _scan_body(body, part_name: str, is_cots: bool):
+        faces = body.faces
+        seen_axes = []
+        for fi in range(faces.count):
+            f = faces.item(fi)
+            if f.geometry.surfaceType != cyl_type:
+                continue
+            cyl = adsk.core.Cylinder.cast(f.geometry)
+            dia_mm = cyl.radius * 20.0
+            if dia_mm < 1.2 or dia_mm > 35.0:
+                continue
+            ax = cyl.axis
+            ax.normalize()
+            ori = cyl.origin
+            ox, oy, oz = ori.x * 10.0, ori.y * 10.0, ori.z * 10.0
+            ux, uy, uz = ax.x, ax.y, ax.z
+            # Compute axial span along u using face bbox
+            bb = f.boundingBox
+            corners = [
+                (x * 10.0 - ox, y * 10.0 - oy, z * 10.0 - oz)
+                for x in (bb.minPoint.x, bb.maxPoint.x)
+                for y in (bb.minPoint.y, bb.maxPoint.y)
+                for z in (bb.minPoint.z, bb.maxPoint.z)
+            ]
+            projs = [c[0] * ux + c[1] * uy + c[2] * uz for c in corners]
+            s0, s1 = min(projs), max(projs)
+            if (s1 - s0) < 0.8:
+                continue
+            # Deduplicate split cylinder halves on the same body
+            dup = False
+            for prev in seen_axes:
+                if abs(prev[0] - dia_mm) < 0.05 and abs(prev[1][0] * ux + prev[1][1] * uy + prev[1][2] * uz) > 0.998:
+                    dx, dy, dz = ox - prev[2][0], oy - prev[2][1], oz - prev[2][2]
+                    pr = dx * ux + dy * uy + dz * uz
+                    if math.sqrt((dx - pr * ux) ** 2 + (dy - pr * uy) ** 2 + (dz - pr * uz) ** 2) < 0.05:
+                        dup = True
+                        break
+            if dup:
+                continue
+            seen_axes.append((dia_mm, (ux, uy, uz), (ox, oy, oz)))
+            rec = {
+                "part": part_name,
+                "body": body.name,
+                "origin_mm": (ox, oy, oz),
+                "axis": (ux, uy, uz),
+                "dia_mm": dia_mm,
+                "axial_span_mm": (s0, s1),
+                "is_cots": is_cots,
+            }
+            if is_cots:
+                cots_cyls.append(rec)
+            else:
+                custom_cyls.append(rec)
+
+    for oi in range(root.allOccurrences.count):
+        occ = root.allOccurrences.item(oi)
+        if not occ.isVisible or not occ.isLightBulbOn:
+            continue
+        is_cots = _is_cots_occ(occ)
+        pname = occ.name if is_cots else occ.component.name
+        if is_cots and not HARDWARE_LEAF_RE.search(pname):
+            continue
+        for bi in range(occ.bRepBodies.count):
+            b = occ.bRepBodies.item(bi)
+            if b.isSolid and b.isVisible:
+                _scan_body(b, pname, is_cots)
+    return custom_cyls, cots_cyls
+
+
+def audit(
+    design,
+    detailed: bool = False,
+    interference_scope: str = "full",
+    precollected: Optional[dict] = None,
+) -> dict:
     """
     Run the Principal-Engineer CAD audit in-process and return the report dict.
     `interference_scope`: 'full' (all cross-top pairs, Stage 5 default) or 'custom_vs_all' (fast mid-build).
+    `precollected`: optional dict `{body_records: [...]}` reused by `sdk.full_signoff_bundle()`.
     """
     doc = design.parentDocument
     is_param = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
@@ -938,8 +1528,11 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         "component_count": design.allComponents.count,
         "custom_materials_mass": [],
         "unassigned_default_material": [],
+        "brief_material_mismatches": [],
         "top_level_occurrences": [],
         "floating_occurrences": [],
+        "unseated_hardware_occurrences": [],
+        "clean_fingerprint": None,
         "hidden_occurrences": [],
         "hidden_custom_bodies": [],
         "sliver_or_surface_bodies": [],
@@ -973,7 +1566,10 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         "interferences": [],
         "fastener_crash_interferences": [],
         "intended_fit_candidates": [],
+        "verified_hardware_fits_count": 0,
+        "suspicious_fit_candidates": [],
         "internal_subassembly_overlaps": [],
+        "coaxial_alignment": None,
         "clearance_checks": [],
         "clearance_violations": [],
         "dfm_findings": [],
@@ -1036,6 +1632,30 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
             })
             if mname == "Steel":
                 report["unassigned_default_material"].append(comp.name)
+
+    # Walk ALL visible custom occurrences (including nested) to enforce `brief["parts"][p]["material"]`
+    if brief and brief.get("parts"):
+        seen_mat_comps = set()
+        brief_parts = brief.get("parts", {})
+        for oi in range(root.allOccurrences.count):
+            occ = root.allOccurrences.item(oi)
+            if _is_cots_occ(occ) or not occ.isVisible or not occ.isLightBulbOn or occ.bRepBodies.count == 0:
+                continue
+            comp = occ.component
+            cname = comp.name
+            if cname in seen_mat_comps:
+                continue
+            seen_mat_comps.add(cname)
+            pspec = brief_parts.get(cname) or brief_parts.get(occ.name.split(":")[0])
+            if pspec and pspec.get("material"):
+                expected_mat = str(pspec["material"]).strip()
+                actual_mat = (comp.material.name if comp.material else "None").strip()
+                if actual_mat.lower() != expected_mat.lower() and expected_mat.lower() not in actual_mat.lower():
+                    report["brief_material_mismatches"].append({
+                        "component": cname,
+                        "expected_material": expected_mat,
+                        "actual_material": actual_mat,
+                    })
 
     # Kinematic joint summary
     for coll in (root.joints, root.asBuiltJoints):
@@ -1173,7 +1793,10 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         cs["offset_planes_per_comp"] = dict(offset_planes)
 
     # 3. Exact zero-intra-COTS B-Rep interference (occurrence-AABB + sweep-and-prune + Jordan-Brouwer cavity filter)
-    records = _collect_all_solids(root, report)
+    if precollected and precollected.get("body_records") is not None:
+        records = precollected["body_records"]
+    else:
+        records = _collect_all_solids(root, report)
     cand_pairs = _find_cross_top_pairs(records, custom_only=(interference_scope == "custom_vs_all"))
     cand_pairs = _hollow_cavity_prune(records, cand_pairs)
     batches = _pack_zero_intra_top_batches(records, cand_pairs)
@@ -1224,7 +1847,43 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         except Exception as e:
             report["warnings"].append(f"Interference check skipped: {e}")
 
-    # 3b. Enforce declared `brief["clearances"]` & run deterministic static DFM scan
+    # 3b. Enforce declared `brief["clearances"]`, seated hardware contact-graph check & static DFM scan
+    def _measure_rec_dist_cm(r1, r2):
+        res = design.measureManager.measureMinimumDistance(r1["body"], r2["body"])
+        return float(res.value) if res is not None else None
+
+    report["unseated_hardware_occurrences"] = find_unseated_hardware(
+        records,
+        measure_min_dist_cm=_measure_rec_dist_cm,
+        pad_cm=0.05,
+    )
+    custom_recs = [r for r in records if r.get("is_custom")]
+    report["clean_fingerprint"] = _compute_clean_fingerprint_from_records(
+        doc.name,
+        doc.creationId,
+        report["timeline_count"],
+        custom_recs,
+    )
+
+    # Partition intended_fit_candidates into verified coaxial fits vs suspicious fits
+    verified_fits = 0
+    suspicious_fits = []
+    for fit in report["intended_fit_candidates"]:
+        ov_frac = float(fit.get("overlap_frac") or 0.0)
+        if ov_frac <= 0.18:
+            verified_fits += 1
+        else:
+            suspicious_fits.append(fit)
+    report["verified_hardware_fits_count"] = verified_fits
+    report["suspicious_fit_candidates"] = suspicious_fits
+
+    # Coaxial alignment matrix across custom bores & COTS fasteners
+    try:
+        c_cyls, hw_cyls = _collect_live_cylinders_for_coaxial(root)
+        report["coaxial_alignment"] = build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
+    except Exception:
+        report["coaxial_alignment"] = None
+
     clr_checks, clr_violations = _evaluate_brief_clearances(root, brief)
     report["clearance_checks"] = clr_checks
     report["clearance_violations"] = clr_violations
@@ -1309,6 +1968,12 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         _fail("floating_occurrences", n, 0,
               f"{n} floating occurrence(s) not anchored to ground.",
               "Ground the base chassis (occ.isGrounded = True) and connect every occurrence via Joints/AsBuiltJoints/RigidGroups.")
+    if report["unseated_hardware_occurrences"]:
+        n = len(report["unseated_hardware_occurrences"])
+        sample = [u["occurrence"] for u in report["unseated_hardware_occurrences"][:6]]
+        _fail("unseated_hardware_occurrences", n, 0,
+              f"{n} unseated hardware/fastener occurrence(s) disconnected (>0.5 mm) from structural component graph: {sample}.",
+              "Re-place linked hardware via sdk.rehydrate_cots_manifest() (never raw addExistingComponent) or seat fasteners onto their mating faces.")
     if report["hidden_occurrences"] or report["hidden_custom_bodies"]:
         nh = len(report["hidden_occurrences"]) + len(report["hidden_custom_bodies"])
         _fail("hidden_geometry", nh, 0,
@@ -1323,6 +1988,26 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         _fail("sliver_or_surface_bodies", n, 0,
               f"{n} micro-sliver (<10 mm³) or stray open surface body(ies).",
               "Fix cut/split alignment so no sliver bodies remain, or prefix intentional construction surfaces with SRF_.")
+    if report["brief_material_mismatches"]:
+        n = len(report["brief_material_mismatches"])
+        sample = [f"{m['component']}: {m['actual_material']} != {m['expected_material']}" for m in report["brief_material_mismatches"][:4]]
+        _fail("brief_material_mismatch", n, 0,
+              f"{n} custom component(s) do not match declared DesignBrief material: {sample}.",
+              "Assign calibrated physical materials via sdk.assign_material(comp, mat, fallback_base=..., density_g_cm3=..., strict=True).")
+    hard_dfm = [f for f in report["dfm_findings"] if f.get("severity") == "FAIL"]
+    if hard_dfm:
+        n = len(hard_dfm)
+        sample = [f"{f.get('part')}:{f.get('kind')}" for f in hard_dfm[:4]]
+        _fail("fdm_air_bridged_or_overhang", n, 0,
+              f"{n} hard FDM printability failure(s) (air-bridged cavity or steep overhang): {sample}.",
+              "Eliminate elevated horizontal pocket ceilings / >45° overhangs (use 45° ramps, print-Z split, or 0.2 mm sacrificial CB bridges) or explicitly record print-proven parts in brief['strict_1to1_overrides'].")
+    coax = report.get("coaxial_alignment") or {}
+    if coax.get("misaligned_count", 0) > 0:
+        n = coax["misaligned_count"]
+        sample = coax.get("misaligned_pairs", [])[:3]
+        _fail("coaxial_hole_misalignment", n, 0,
+              f"{n} misaligned cross-part coaxial bore/fastener pair(s) (0.05..2.5 mm offset): {sample}.",
+              "Project mating bolt centers from one driver sketch/face so cross-part bores align to <= 0.05 mm.")
     report["failures"] = failures
 
     # 5. Harmonized WARN list
