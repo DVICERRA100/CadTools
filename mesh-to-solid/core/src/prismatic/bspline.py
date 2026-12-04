@@ -15,7 +15,8 @@ def basis(knots, degree, x, count):
         right[j] = knots[span + j] - x
         saved = 0.0
         for r in range(j):
-            temp = n[r] / (right[r + 1] + left[j - r])
+            denom = right[r + 1] + left[j - r]
+            temp = n[r] / denom if denom != 0.0 else 0.0
             n[r] = saved + right[r + 1] * temp
             saved = left[j - r] * temp
         n[j] = saved
@@ -25,7 +26,9 @@ def basis(knots, degree, x, count):
 
 def basis_many(knots, degree, xs, count):
     """basis() for an array of parameters at once: (len(xs), count)."""
-    xs = np.asarray(xs, dtype=float)
+    xs = np.atleast_1d(np.asarray(xs, dtype=float))
+    if len(xs) == 0:
+        return np.zeros((0, count))
     span = np.clip(np.searchsorted(knots, xs, side='right') - 1, degree, count - 1)
     n = np.zeros((len(xs), degree + 1))
     n[:, 0] = 1.0
@@ -37,7 +40,8 @@ def basis_many(knots, degree, xs, count):
         right[:, j] = knots[span + j] - xs
         saved = np.zeros(len(xs))
         for r in range(j):
-            temp = n[:, r] / (right[:, r + 1] + left[:, j - r])
+            denom = right[:, r + 1] + left[:, j - r]
+            temp = np.divide(n[:, r], denom, out=np.zeros_like(denom), where=denom != 0.0)
             n[:, r] = saved + right[:, r + 1] * temp
             saved = left[:, j - r] * temp
         n[:, j] = saved

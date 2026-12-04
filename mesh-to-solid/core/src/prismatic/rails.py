@@ -86,6 +86,9 @@ def _levels(points, h, edges, near):
         level = np.empty(group.max() + 1)
         level[group[first]] = mid[first]
         on = np.all(np.abs(h[e] - level[group][:, None]) <= near, axis=1)
+        on[first] = True
+        if not on.any():
+            break
         height[todo[on]] = level[group][on]
         todo = todo[~on]
     return height
@@ -153,7 +156,8 @@ def from_rails(mesh, segmentation):
             surface = _primitive(mesh, tris, seed, profile, near)
             if surface is not None:
                 found.append((surface, tris[_off(mesh, surface, tris) <= near]))
-        if sum(areas[on].sum() for _, on in found) < HOLD * areas[tris].sum():
+        covered = np.unique(np.concatenate([on for _, on in found])) if found else np.zeros(0, int)
+        if areas[covered].sum() < HOLD * areas[tris].sum():
             surface = _loft(mesh, tris, chains, near)
             if surface is not None:
                 found = [(surface, tris)]
@@ -229,6 +233,8 @@ def _section_radius(points, chains, fraction=0.5):
     rail cuts them, that fraction along it (inf: fewer than three crossings)."""
     ref = max(chains, key=lambda c: np.linalg.norm(np.diff(points[c], axis=0), axis=1).sum())
     steps = np.linalg.norm(np.diff(points[ref], axis=0), axis=1)
+    if steps.sum() <= 1e-12:
+        return np.inf
     i = min(np.searchsorted(np.cumsum(steps), fraction * steps.sum()), len(steps) - 1)
     tangent = (points[ref[i + 1]] - points[ref[i]]) / max(steps[i], 1e-12)
     at = points[ref[i]] + (fraction * steps.sum() - steps[:i].sum()) * tangent
@@ -246,8 +252,13 @@ def _section_radius(points, chains, fraction=0.5):
     u = np.cross(tangent, [1.0, 0, 0] if abs(tangent[0]) < 0.9 else [0, 1.0, 0])
     u /= np.linalg.norm(u)
     flat = np.c_[(found - at) @ u, (found - at) @ np.cross(tangent, u)]
-    sol = np.linalg.lstsq(np.c_[2 * flat, np.ones(len(flat))], (flat ** 2).sum(axis=1), rcond=None)[0]
-    return float(np.sqrt(max(sol[2] + sol[:2] @ sol[:2], 0.0)))
+    mean = flat.mean(axis=0)
+    q = flat - mean
+    sol = np.linalg.lstsq(np.c_[2 * q, np.ones(len(q))], (q ** 2).sum(axis=1), rcond=None)[0]
+    r2 = float(sol[2] + sol[:2] @ sol[:2])
+    if r2 <= 0.0:
+        return np.inf
+    return float(np.sqrt(r2))
 
 
 def _all_directions(mesh, segmentation):
@@ -273,6 +284,8 @@ def _runs(mesh, directions):
     order = np.argsort(key, kind='stable')
     key, tri, third, edges = key[order], tri[order], third[order], edges[order]
     two = np.flatnonzero(key[:-1] == key[1:])
+    if len(two) == 0:
+        return []
     key, tri, third, edges = key[two], np.c_[tri[two], tri[two + 1]], np.c_[third[two], third[two + 1]], edges[two]
     along = v[edges[:, 1]] - v[edges[:, 0]]
     length = np.linalg.norm(along, axis=1)

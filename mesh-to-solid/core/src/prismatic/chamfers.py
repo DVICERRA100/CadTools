@@ -14,7 +14,6 @@ import numpy as np
 from .regions import connected_labels
 from .topology import boundary_loops
 from .ruled import ruled_between
-from .segment import Segmentation
 from .units import scaled_tolerance
 
 
@@ -31,7 +30,7 @@ CHAMFER_ANGLES = (20.0, 70.0)
 CHAMFER_SHARE = 0.8  # share of a strip's border that must meet its neighbours like that
 
 
-def find_strips(mesh, segmentation, max_width=None):
+def find_strips(mesh, segmentation, max_width=None, borders=None):
     """Chamfer chains: smooth regions (faces meeting almost tangentially, so a chamfer's
     flat, conical and freeform pieces join up) that are narrow and meet their
     neighbours at chamfer-like angles along almost all their border. Walls are too wide;
@@ -39,7 +38,7 @@ def find_strips(mesh, segmentation, max_width=None):
     max_width = scaled_tolerance(mesh.diagonal, 2e-2) if max_width is None else max_width
     labels, surfaces = segmentation.labels, segmentation.surfaces
     n = len(surfaces)
-    border, angle = _face_borders(mesh, segmentation)
+    border, angle = _face_borders(mesh, segmentation) if borders is None else borders
 
     region = connected_labels(n, [k for k, a in angle.items() if a < SOFT])
     area = np.bincount(region[labels], weights=mesh.triangle_areas(), minlength=region.max() + 1)
@@ -48,7 +47,7 @@ def find_strips(mesh, segmentation, max_width=None):
         faces = np.flatnonzero(region == r).tolist()
         outside = [(k, ln) for k, ln in border.items() if (region[k[0]] == r) != (region[k[1]] == r)]
         perimeter = sum(ln for _, ln in outside)
-        if not outside or 2 * area[r] / perimeter > max_width:
+        if not outside or perimeter <= 1e-12 or 2 * area[r] / perimeter > max_width:
             continue
         lo, hi = CHAMFER_ANGLES
         if sum(ln for k, ln in outside if lo <= angle[k] <= hi) < CHAMFER_SHARE * perimeter:
@@ -61,19 +60,43 @@ def _face_borders(mesh, segmentation):
     """For each pair of touching faces: shared border length, and the median angle
     between their surfaces along it."""
     labels, surfaces = segmentation.labels, segmentation.surfaces
-    border, angles = {}, {}
-    tris = mesh.triangles
-    for t, u in mesh.adjacent_triangles().tolist():
-        a, b = labels[t], labels[u]
-        if a == b:
-            continue
-        shared = mesh.vertices[np.intersect1d(tris[t], tris[u])]
-        key = (min(a, b), max(a, b))
-        border[key] = border.get(key, 0.0) + np.linalg.norm(shared[0] - shared[1])
-        mid = shared.mean(axis=0, keepdims=True)
-        cos = abs(surfaces[a].normal_at(mid)[0] @ surfaces[b].normal_at(mid)[0])
-        angles.setdefault(key, []).append(np.degrees(np.arccos(min(1.0, cos))))
-    return border, {k: float(np.median(v)) for k, v in angles.items()}
+    t = mesh.triangles
+    if len(t) == 0:
+        return {}, {}
+    e = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1)
+    owner = np.tile(np.arange(len(t)), 3)
+    order = np.lexsort((e[:, 1], e[:, 0]))
+    e, owner = e[order], owner[order]
+    same = np.all(e[1:] == e[:-1], axis=1)
+    ta, tb, edge = owner[:-1][same], owner[1:][same], e[:-1][same]
+    la, lb = labels[ta], labels[tb]
+    cut = la != lb
+    if not cut.any():
+        return {}, {}
+    edge, la, lb = edge[cut], la[cut], lb[cut]
+    a_lab, b_lab = np.minimum(la, lb), np.maximum(la, lb)
+    seg = mesh.vertices[edge]
+    mid = seg.mean(axis=1)
+    length = np.linalg.norm(seg[:, 1] - seg[:, 0], axis=1)
+    na, nb = np.empty_like(mid), np.empty_like(mid)
+    for lab, out in ((a_lab, na), (b_lab, nb)):
+        for f in np.unique(lab):
+            k = np.flatnonzero(lab == f)
+            out[k] = surfaces[f].normal_at(mid[k])
+    cos = np.abs(np.einsum('ij,ij->i', na, nb))
+    ang = np.degrees(np.arccos(np.clip(cos, 0.0, 1.0)))
+    stride = len(surfaces) + 1
+    key = a_lab.astype(np.int64) * stride + b_lab
+    idx_order = np.argsort(key, kind='stable')
+    uniq, starts = np.unique(key[idx_order], return_index=True)
+    starts = np.r_[starts, len(idx_order)]
+    border, angle = {}, {}
+    for i, k in enumerate(uniq.tolist()):
+        idx = idx_order[starts[i]:starts[i + 1]]
+        pair = (k // stride, k % stride)
+        border[pair] = float(length[idx].sum())
+        angle[pair] = float(np.median(ang[idx]))
+    return border, angle
 
 
 CONTROLS = (30, 60, 120, 240, 480)  # control points per ruled-face side, tried in turn
@@ -87,10 +110,11 @@ def rule_strips(mesh, segmentation, strips=None, tol=None):
     freeform strip meet with small kinks. Only kinked strips are replaced, and only if
     the ruled face fits every one of their vertices and triangle centres within `tol`.
     """
-    strips = find_strips(mesh, segmentation) if strips is None else strips
+    borders = _face_borders(mesh, segmentation)
+    _, angle = borders
+    strips = find_strips(mesh, segmentation, borders=borders) if strips is None else strips
     from .freeform import intent_tolerance, standard_strip  # freeform builds on chamfers
     tol = scaled_tolerance(mesh.diagonal, 4e-4) if tol is None else tol
-    _, angle = _face_borders(mesh, segmentation)
     labels = segmentation.labels.copy()
     surfaces = list(segmentation.surfaces)
     intent = intent_tolerance(mesh, segmentation)
@@ -121,7 +145,7 @@ def rule_strips(mesh, segmentation, strips=None, tol=None):
                 surfaces.append(surface)
                 break
     used, labels = np.unique(labels, return_inverse=True)
-    return Segmentation(labels, [surfaces[u] for u in used], segmentation.noise)
+    return segmentation.with_faces(labels, [surfaces[u] for u in used])
 
 
 def _well_formed(surface, samples=1000):
@@ -131,16 +155,25 @@ def _well_formed(surface, samples=1000):
     a, b = surface.curves(np.linspace(0, 1, samples))
     rulings = b - a
     lengths = np.linalg.norm(rulings, axis=1)
-    if lengths.min() < 0.3 * lengths.max():
+    if lengths.max() <= 1e-12 or lengths.min() < 0.3 * lengths.max():
         return False
     for side in (a, b):
         tangent = np.diff(side, axis=0)
         tangent /= np.linalg.norm(tangent, axis=1, keepdims=True) + 1e-30
         if np.einsum('ij,ij->i', tangent[1:], tangent[:-1]).min() < 0.9:  # a 26 degree turn between samples
             return False
-    normals = np.cross(np.gradient(a, axis=0), rulings)
-    normals /= np.linalg.norm(normals, axis=1, keepdims=True) + 1e-30
-    return bool(np.einsum('ij,ij->i', normals[1:], normals[:-1]).min() > 0.5)
+    na = np.cross(np.gradient(a, axis=0), rulings)
+    nb = np.cross(np.gradient(b, axis=0), rulings)
+    la = np.linalg.norm(na, axis=1, keepdims=True)
+    lb = np.linalg.norm(nb, axis=1, keepdims=True)
+    if la.min() <= 1e-12 or lb.min() <= 1e-12:
+        return False
+    na /= la
+    nb /= lb
+    if np.einsum('ij,ij->i', na, nb).min() <= 0.5:
+        return False
+    return bool(np.einsum('ij,ij->i', na[1:], na[:-1]).min() > 0.5
+                and np.einsum('ij,ij->i', nb[1:], nb[:-1]).min() > 0.5)
 
 
 KINK = 0.1  # degrees: median angle between a strip's pieces above which they're slivers
@@ -174,7 +207,10 @@ def strip_sides(mesh, segmentation, strip):
     loop = loops[0]
     n = len(loop)
     points = mesh.vertices[loop]
-    width = 2 * mesh.triangle_areas()[tris].sum() / _length(np.vstack([points, points[:1]]))
+    perim = _length(np.vstack([points, points[:1]]))
+    if perim <= 1e-12:
+        return None
+    width = 2 * mesh.triangle_areas()[tris].sum() / perim
 
     # Ends: approximate diameter of the strip by two farthest-point sweeps.
     graph = _vertex_graph(mesh, tris)
@@ -205,6 +241,9 @@ def strip_sides(mesh, segmentation, strip):
 
     p1, q1 = end_corners(i1)
     p2, q2 = end_corners(i2)
+    d_q1, d_p2, d_q2 = (q1 - p1) % n, (p2 - p1) % n, (q2 - p1) % n
+    if not (d_q1 < d_p2 <= d_q2 < n):
+        return None
     side_a = points[[(q1 + k) % n for k in range(((p2 - q1) % n) + 1)]]
     side_b = points[[(q2 + k) % n for k in range(((p1 - q2) % n) + 1)]][::-1]
     if len(side_a) < 2 or len(side_b) < 2:

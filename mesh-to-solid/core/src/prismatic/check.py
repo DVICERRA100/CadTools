@@ -9,8 +9,6 @@ takes seconds instead of a Fusion build, and names the edge or vertex at fault.
 - no edge between two corners is shorter than `on`: two corners solved onto one point.
 """
 
-from collections import Counter
-
 import numpy as np
 
 ON = 1e-3  # mm: how far a vertex or curve may sit off its faces
@@ -38,7 +36,8 @@ def check(topo, on=ON):
             for (_, end), (start, _) in zip(ends, ends[1:] + ends[:1]):
                 if end != start:
                     report('loop gap', f)
-    for edge, u in uses.items():
+    for edge in range(len(topo.edges)):
+        u = uses.get(edge, [])
         if sorted(u) != [False, True]:
             report('edge not used once each way', edge, len(u))
 
@@ -54,7 +53,7 @@ def check(topo, on=ON):
         gap = max(np.linalg.norm(points[0] - topo.vertices[e.start]), np.linalg.norm(points[-1] - topo.vertices[e.end]))
         if gap > on:
             report('curve end off vertex', i, gap)
-        off = max(topo.faces[f].surface.distance(points).max() for f in set(faces_of.get(i, [])))
+        off = max((topo.faces[f].surface.distance(points).max() for f in set(faces_of.get(i, []))), default=0.0)
         if off > on:
             report('curve off face', i, off)
         if e.start != e.end and _length(e.samples) < on:

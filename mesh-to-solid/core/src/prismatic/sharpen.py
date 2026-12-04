@@ -44,7 +44,7 @@ def sharp_topology(mesh, segmentation, blends, kept=()):
         problems = [s for s in problems if _new(s, before)]
         # A corner off its faces drags the edges ending there along: corners first.
         corners = [s for s in problems if s[0]]
-        blame = _blame(mesh, segmentation, blends, kept, [(faces, p) for _, faces, p, _ in corners or problems])
+        blame = _blame(mesh, segmentation, blends, kept, [(faces, p) for _, _, faces, p, _ in corners or problems])
         if not blame:
             for face in topo.faces:
                 face.label = int(face_of[face.label])  # as in `segmentation`
@@ -101,7 +101,7 @@ def sharpen(mesh, segmentation, blends, kept=()):
         np.maximum.at(reach, mesh.triangles[tris].ravel(), setback)
     _reconnect(mesh, out, band)
     used, out = np.unique(out, return_inverse=True)
-    return Segmentation(out, [surfaces[u] for u in used], segmentation.noise, reach), kept, used
+    return Segmentation(out, [surfaces[u] for u in used], segmentation.noise, reach, segmentation.left_sharp), kept, used
 
 
 def sharp_edges(mesh, segmentation, blends):
@@ -149,31 +149,44 @@ def _closure(blends, kept):
 def _resolve(pieces):
     """{face: (blend, faces that stay it goes to, setback behind it)}: a side that is a
     removed face stands for that face's own sides, and adds its setback."""
-    out = {}
-
-    def walk(f, seen):
-        if f not in out:
-            k, sides, setback = pieces[f]
-            faces, behind = set(), 0.0
-            for g in sides:
-                if g not in pieces:
-                    faces.add(g)
-                elif g not in seen:
-                    _, more, back = walk(g, seen | {f})
-                    faces |= more
-                    behind = max(behind, back)
-            out[f] = (k, faces, setback + behind)
-        return out[f]
-
-    for f in pieces:
-        walk(f, {f})
-    return out
+    stay = {f: {g for g in sides if g not in pieces} for f, (_, sides, _) in pieces.items()}
+    deps = {f: [g for g in sides if g in pieces and g != f] for f, (_, sides, _) in pieces.items()}
+    reach = {f: {f} | set(deps[f]) for f in pieces}
+    changed = True
+    while changed:
+        changed = False
+        for f, ds in deps.items():
+            before_s, before_r = len(stay[f]), len(reach[f])
+            for g in ds:
+                stay[f] |= stay[g]
+                reach[f] |= reach[g]
+            if len(stay[f]) > before_s or len(reach[f]) > before_r:
+                changed = True
+    total = {f: pieces[f][2] for f in pieces}
+    changed = True
+    while changed:
+        changed = False
+        for f, ds in deps.items():
+            behind = 0.0
+            for g in ds:
+                behind = max(behind, total[g] if f not in reach[g] else pieces[g][2])
+            cand = pieces[f][2] + behind
+            if cand > total[f]:
+                total[f] = cand
+                changed = True
+    return {f: (pieces[f][0], stay[f], total[f]) for f in pieces}
 
 
 def _meet(surfaces, p, reach):
     """Whether the surfaces meet in one point within reach of p."""
-    q = project(surfaces, p, TANGENT)[0]
-    return np.linalg.norm(q - p) <= reach and max(s.distance(q[None])[0] for s in surfaces) <= ON
+    if any(s.kind in FITTED for s in surfaces):
+        return False
+    try:
+        q = project(surfaces, p, TANGENT)[0]
+    except np.linalg.LinAlgError:
+        return False
+    return bool(np.isfinite(q).all() and np.linalg.norm(q - p) <= reach
+                and max(s.distance(q[None])[0] for s in surfaces) <= ON)
 
 
 def _nearest(surfaces, p):
@@ -206,7 +219,7 @@ def _reconnect(mesh, labels, band, rounds=10, surfaces=None):
 
 
 def _spots(problems, topo, face_of):
-    """[(at a corner, labels of the faces there, points, size)] for each problem check() found."""
+    """[(at a corner, kind, labels of the faces there, points, size)] for each problem check() found."""
     faces_of = {}
     for face in topo.faces:
         for loop in face.loops:
@@ -220,17 +233,28 @@ def _spots(problems, topo, face_of):
     for kind, items in problems.items():
         for i, size in items:
             if kind.startswith('vertex'):
-                out.append((True, at.get(i, set()), np.asarray(topo.vertices[i])[None], size))
-            elif kind != 'loop gap':
-                out.append((False, faces_of.get(i, set()), topo.edges[i].samples, size))
+                out.append((True, kind, at.get(i, set()), np.asarray(topo.vertices[i])[None], size))
+            elif kind == 'loop gap':
+                face = topo.faces[i]
+                f_labels = {int(face_of[face.label])}
+                pts = []
+                for loop in face.loops:
+                    for e, _ in loop:
+                        f_labels.update(faces_of.get(e, ()))
+                        pts.append(topo.edges[e].samples)
+                if pts:
+                    out.append((False, kind, f_labels, np.vstack(pts), size))
+            else:
+                out.append((False, kind, faces_of.get(i, set()), topo.edges[i].samples, size))
     return out
 
 
 def _new(spot, before):
-    """Whether a problem is new: not within NEAR of one the unsharpened topology has, or
-    NEAR bigger than that one."""
-    _, _, points, size = spot
-    return not any(_gap(points, q) <= NEAR and size <= old + NEAR for _, _, q, old in before)
+    """Whether a problem is new: not within NEAR of one of the same kind the unsharpened
+    topology has, or NEAR bigger than that one."""
+    _, kind, _, points, size = spot
+    return not any(old_kind == kind and _gap(points, q) <= NEAR and size <= old + NEAR
+                   for _, old_kind, _, q, old in before)
 
 
 def _gap(a, b):

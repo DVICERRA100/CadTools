@@ -15,7 +15,6 @@ import numpy as np
 from .bspline import basis_many
 from .primitives import ALIGNED, fit_axial, fit_curved, fit_plane, fit_sphere, fit_torus, refine
 from .regions import connected_labels
-from .segment import Segmentation
 from .units import scaled_tolerance
 
 KINK = (0.1, 10.0)  # degrees: joins in this range are between slices of one smooth area
@@ -97,7 +96,8 @@ class FreeformSurface:
         su = self.evaluate(np.minimum(u + h, 1), v) - self.evaluate(np.maximum(u - h, 0), v)
         sv = self.evaluate(u, np.minimum(v + h, 1)) - self.evaluate(u, np.maximum(v - h, 0))
         n = np.cross(su, sv)
-        return n / np.linalg.norm(n, axis=1, keepdims=True)
+        length = np.linalg.norm(n, axis=1, keepdims=True)
+        return np.divide(n, length, out=np.zeros_like(n), where=length > 0)
 
 
 def fit_freeform(points, normals, centres, weights, tol):
@@ -149,7 +149,8 @@ def folds(surface, samples=41):
     sv = surface.evaluate(u, np.minimum(v + h, 1)) - surface.evaluate(u, np.maximum(v - h, 0))
     n = np.cross(su, sv)
     length = np.linalg.norm(n, axis=1)
-    if length.min() < 1e-3 * np.median(length):
+    med = float(np.median(length))
+    if not np.isfinite(med) or med <= 1e-15 or length.min() < 1e-3 * med:
         return True
     n = (n / length[:, None]).reshape(samples, samples, 3)
     along_u = np.einsum('ijk,ijk->ij', n[1:], n[:-1])
@@ -186,12 +187,14 @@ def _coordinates(base, points):
     if base.kind == 'sphere':
         d = points - base.center
         pole = -d.mean(axis=0)
-        pole /= np.linalg.norm(pole)  # patch sits away from the pole
+        pnorm = np.linalg.norm(pole)
+        pole = pole / pnorm if pnorm > 1e-12 else np.array([0.0, 0.0, 1.0])
         e1 = np.cross(pole, [1.0, 0, 0] if abs(pole[0]) < 0.9 else [0, 1.0, 0])
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(pole, e1)
         lon = _unwrap(np.arctan2(d @ e2, d @ e1))
-        lat = np.arccos(np.clip(d @ pole / np.linalg.norm(d, axis=1), -1, 1))
+        dnorm = np.maximum(np.linalg.norm(d, axis=1), 1e-30)
+        lat = np.arccos(np.clip(d @ pole / dnorm, -1, 1))
         return np.c_[lon * base.radius, lat * base.radius]
     origin = base.point if base.kind == 'cylinder' else base.center if base.kind == 'torus' else base.apex
     axis = base.axis
@@ -222,19 +225,39 @@ def _fit_grid(points, uv, nu, nv, smoothing):
     a = _design(ku, kv, nu, nv, uv)
     # Smoothing: each control point near the average of its grid neighbours, so parts of
     # the grid the points don't pin down stay calm instead of flying off.
-    rows = []
-    for i in range(nu):
-        for j in range(nv):
-            nb = [(i + di, j + dj) for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)) if 0 <= i + di < nu and 0 <= j + dj < nv]
-            row = np.zeros(nu * nv)
-            row[i * nv + j] = len(nb)
-            for p, q in nb:
-                row[p * nv + q] = -1
-            rows.append(row)
-    weight = smoothing * np.sqrt(len(points) / (nu * nv))
-    system = np.vstack([a, weight * np.array(rows)])
-    rhs = np.vstack([points, np.zeros((nu * nv, 3))])
-    control = np.linalg.lstsq(system, rhs, rcond=None)[0]
+    m = nu * nv
+    idx = np.arange(m).reshape(nu, nv)
+    L = np.zeros((m, m))
+    if nu > 1:
+        ai, bi = idx[:-1, :].ravel(), idx[1:, :].ravel()
+        L[ai, bi] = -1.0
+        L[bi, ai] = -1.0
+        np.add.at(L, (ai, ai), 1.0)
+        np.add.at(L, (bi, bi), 1.0)
+    if nv > 1:
+        aj, bj = idx[:, :-1].ravel(), idx[:, 1:].ravel()
+        L[aj, bj] = -1.0
+        L[bj, aj] = -1.0
+        np.add.at(L, (aj, aj), 1.0)
+        np.add.at(L, (bj, bj), 1.0)
+    mean = points.mean(axis=0)
+    q = points - mean
+    weight = smoothing * np.sqrt(len(points) / m)
+    ata = a.T @ a + (weight * weight) * (L.T @ L)
+    atq = a.T @ q
+    try:
+        chol = np.linalg.cholesky(ata)
+        diag = np.diag(chol)
+        if not np.isfinite(diag).all() or diag.max() <= 0.0 or diag.min() <= 1e-6 * diag.max():
+            raise np.linalg.LinAlgError
+        y = np.linalg.solve(chol, atq)
+        control = mean + np.linalg.solve(chol.T, y)
+        if not np.isfinite(control).all():
+            raise np.linalg.LinAlgError
+    except np.linalg.LinAlgError:
+        system = np.vstack([a, weight * L])
+        rhs = np.vstack([q, np.zeros((m, 3))])
+        control = mean + np.linalg.lstsq(system, rhs, rcond=None)[0]
     return FreeformSurface(control.reshape(nu, nv, 3), ku, kv)
 
 
@@ -280,7 +303,7 @@ def merge_freeform(mesh, segmentation, tol=None):
             intent_tolerance(mesh, segmentation))
     joins = [k for k, a in angle.items() if lo < a < hi and slice_[k[0]] and slice_[k[1]]]
     group = connected_labels(len(surfaces), joins)
-    _absorb_islands(group, angle)
+    _absorb_islands(group, angle, surfaces)
     out = labels.copy()
     for g in np.unique(group):
         faces = np.flatnonzero(group == g)
@@ -324,7 +347,7 @@ def merge_freeform(mesh, segmentation, tol=None):
             _absorb_leftovers(mesh, out, rest, fitted, surfaces, tol)
     out = _split_disconnected(mesh, out, surfaces)
     used, out = np.unique(out, return_inverse=True)
-    return Segmentation(out, [surfaces[u] for u in used], segmentation.noise)
+    return segmentation.with_faces(out, [surfaces[u] for u in used])
 
 
 MIN_PRIMITIVE = 0.02  # share of a group's area a primitive piece must explain
@@ -475,10 +498,11 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
             perimeter[b] += length
         width = np.where(perimeter > 0, 2 * area / np.maximum(perimeter, 1e-30), np.inf)
         small = np.flatnonzero((area > 0) & ((area < min_area) | (width < SLIVER)))
+        small_set = set(small.tolist())
         changed = False
         bands = np.flatnonzero((area > 0) & (width < narrow))
         for face in bands[np.argsort(width[bands])]:  # narrowest first, into wider faces
-            if face in small or face not in shared or area[face] == 0:
+            if face in small_set or face not in shared or area[face] == 0:
                 continue
             tris = labels == face
             points = mesh.vertices[np.unique(mesh.triangles[tris])]
@@ -497,20 +521,20 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
                 area[face] = 0
                 changed = True
         for face in small:
-            if face not in shared:
+            if area[face] == 0 or face not in shared:
                 continue
             tris = labels == face
             points = mesh.vertices[np.unique(mesh.triangles[tris])]
             target = None
             for other, _ in shared[face].most_common():
-                if other in small or surfaces[other].kind in ('ruled', 'freeform'):
+                if other in small_set or area[other] == 0 or surfaces[other].kind in ('ruled', 'freeform'):
                     continue
                 if surfaces[other].distance(points).max() <= within:
                     target = other
                     break
             if target is None:  # nothing fits within `within`: the neighbour that fits best,
                 # if it fits at all; a sliver the kernel would remove goes regardless
-                candidates = [o for o in shared[face] if o not in small]
+                candidates = [o for o in shared[face] if o not in small_set and area[o] > 0]
                 gaps = {o: surfaces[o].distance(points).max() for o in candidates}
                 target = min(gaps, key=gaps.get, default=None)
                 if target is not None and gaps[target] > FALLBACK * within and width[face] >= SLIVER:
@@ -524,7 +548,7 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
             break
     labels = _merge_coincident(mesh, labels, surfaces, pairs, segmentation.fit_tolerance(within))
     used, labels = np.unique(labels, return_inverse=True)
-    return Segmentation(labels, [surfaces[u] for u in used], segmentation.noise)
+    return segmentation.with_faces(labels, [surfaces[u] for u in used])
 
 
 EXACT = ('plane', 'cylinder', 'cone', 'sphere', 'torus')
@@ -557,11 +581,13 @@ def _merge_coincident(mesh, labels, surfaces, pairs, within):
 
 def _unpinched(mesh, labels, surfaces, rounds=3):
     """Labels with no face touching itself at a vertex: where a face's triangles round a
-    vertex fall in two separate fans (four of its border edges meet there), they go to
-    the neighbouring face round that vertex whose surface they lie closest to. A B-rep
-    face can't pinch, and the faces either side couldn't agree on its border there."""
+    vertex fall in two separate fans (four of its border edges meet there), all but the
+    largest fan go to the neighbouring face round that vertex whose surface they lie
+    closest to. A B-rep face can't pinch, and the faces either side couldn't agree on
+    its border there."""
     labels = labels.copy()
     tris = mesh.triangles
+    areas = mesh.triangle_areas()
     for _ in range(rounds):
         directed = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
         owner = np.tile(labels, 3)
@@ -586,9 +612,31 @@ def _unpinched(mesh, labels, surfaces, rounds=3):
             if len(rest) == 0:
                 continue
             mine = around[labels[around] == lab]
-            corners = mesh.vertices[np.unique(tris[mine])]
-            target = min(set(labels[rest].tolist()), key=lambda l: surfaces[l].distance(corners).max())
-            labels[mine] = target
+            if len(mine) == 0:
+                continue
+            other_vs = {}
+            fan_pairs = []
+            for idx, t in enumerate(mine.tolist()):
+                for u in tris[t].tolist():
+                    if u == v:
+                        continue
+                    if u in other_vs:
+                        fan_pairs.append((other_vs[u], idx))
+                    else:
+                        other_vs[u] = idx
+            fan = connected_labels(len(mine), fan_pairs)
+            if fan.max() == 0:
+                continue
+            fan_areas = np.bincount(fan, weights=areas[mine])
+            keep_fan = int(np.argmax(fan_areas))
+            nbr_labels = set(labels[rest].tolist())
+            for f_id in range(fan.max() + 1):
+                if f_id == keep_fan:
+                    continue
+                sub = mine[fan == f_id]
+                corners = mesh.vertices[np.unique(tris[sub])]
+                target = min(nbr_labels, key=lambda l: surfaces[l].distance(corners).max())
+                labels[sub] = target
     return labels
 
 
@@ -651,7 +699,7 @@ def patch_unbounded(mesh, segmentation, tol=None):
             labels[tris] = len(surfaces)
             surfaces.append(patch)
     used, labels = np.unique(labels, return_inverse=True)
-    return Segmentation(labels, [surfaces[u] for u in used], segmentation.noise, segmentation.reach)
+    return segmentation.with_faces(labels, [surfaces[u] for u in used])
 
 
 def _absorb_leftovers(mesh, labels, tris, fitted, surfaces, tol):
@@ -732,7 +780,7 @@ def _connected_pieces(mesh, tris):
     return [tris[labels == k] for k in np.unique(labels)]
 
 
-def _absorb_islands(group, angle, rounds=3):
+def _absorb_islands(group, angle, surfaces, rounds=3):
     """A face all of whose neighbours are in one multi-face group joins that group: a
     tiny exact face inside a freeform area would otherwise leave a hole in it."""
     touching = {}
@@ -743,6 +791,8 @@ def _absorb_islands(group, angle, rounds=3):
     for _ in range(rounds):
         changed = False
         for face, others in touching.items():
+            if surfaces[face].kind not in EXACT:
+                continue
             around = {group[o] for o in others}
             if len(around) == 1:
                 g = around.pop()

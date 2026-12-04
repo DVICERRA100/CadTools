@@ -27,6 +27,8 @@ def truth_labels(mesh, brep, tol=None):
     tris = mesh.triangles
     centres = mesh.vertices[tris].mean(axis=1)
     normals = mesh.triangle_normals()
+    if not brep['faces']:
+        return np.full(len(tris), -1, dtype=int)
     misfit = np.full((len(tris), len(brep['faces'])), np.inf)  # 1 - |cos| between normals
     dist = np.full_like(misfit, np.inf)                         # centroid to surface
     for j, face in enumerate(brep['faces']):
@@ -34,15 +36,18 @@ def truth_labels(mesh, brep, tol=None):
         if surface is None:
             continue
         on = (surface.distance(mesh.vertices)[tris] <= tol).all(axis=1)
+        if not on.any():
+            continue
         cos = np.einsum('ij,ij->i', normals[on], surface.normal_at(centres[on]))
         misfit[on, j] = 1 - np.abs(cos)
         dist[on, j] = surface.distance(centres[on])
 
-    known = np.isfinite(misfit.min(axis=1))
-    candidate = misfit <= misfit.min(axis=1, keepdims=True) + 1e-3
+    min_misfit = misfit.min(axis=1, keepdims=True)
+    known = np.isfinite(min_misfit[:, 0])
+    candidate = known[:, None] & (misfit <= min_misfit + 1e-3)
     best = np.where(candidate, dist, np.inf).argmin(axis=1)
     pairs = mesh.adjacent_triangles()
-    _vote_ambiguous(best, candidate, dist, pairs)
+    _vote_ambiguous(best, candidate, dist, pairs, known)
 
     pairs = pairs[known[pairs[:, 0]] & known[pairs[:, 1]]]
     a, b = pairs[:, 0], pairs[:, 1]
@@ -51,20 +56,22 @@ def truth_labels(mesh, brep, tol=None):
         join = same(dist, a, b) & same(dist, b, a) & same(misfit, a, b) & same(misfit, b, a)
     labels = connected_labels(len(tris), pairs[join])
     labels = np.where(known, labels, -1)
-    _, labels[known] = np.unique(labels[known], return_inverse=True)
+    if known.any():
+        _, labels[known] = np.unique(labels[known], return_inverse=True)
     return labels
 
 
-def _vote_ambiguous(best, candidate, dist, pairs):
+def _vote_ambiguous(best, candidate, dist, pairs, known=None):
     """Move each triangle with several candidate faces to the candidate most of its
     unambiguous neighbours have, keeping the closest-centroid choice on a tie. Ambiguous
     neighbours don't vote, so a pair of slivers can't outvote the face around them."""
     ambiguous = candidate.sum(axis=1) > 1
+    can_vote = ~ambiguous if known is None else (known & ~ambiguous)
     voters = [[] for _ in best]
     for t, u in pairs.tolist():
-        if not ambiguous[u]:
+        if can_vote[u]:
             voters[t].append(u)
-        if not ambiguous[t]:
+        if can_vote[t]:
             voters[u].append(t)
     for t in np.flatnonzero(ambiguous):
         votes = Counter(best[u] for u in voters[t] if candidate[t, best[u]])
@@ -87,6 +94,8 @@ def score(pred, truth, ambiguous=None):
     on their predicted face's surface as well as on the real one; a misplaced triangle
     there is counted as ambiguous, not as a mistake."""
     known = truth >= 0
+    if not known.any():
+        return Score(correct=1.0, lumped=0, split=0, ambiguous=0, faces=0, segments=0)
     ambiguous = np.zeros(len(truth), dtype=bool) if ambiguous is None else ambiguous
     main_face = _majority(pred[known], truth[known])
     main_segment = _majority(truth[known], pred[known])
@@ -120,12 +129,18 @@ def ambiguous_triangles(mesh, segmentation, brep, truth, tol=None):
     normals = mesh.triangle_normals()
     true_surface = {}
     for f in np.unique(truth[truth >= 0]):
-        pts = mesh.vertices[np.unique(mesh.triangles[truth == f])]
+        mask = truth == f
+        pts = mesh.vertices[np.unique(mesh.triangles[mask])]
+        fc, fn = centres[mask], normals[mask]
+        best_s, best_misfit = None, np.inf
         for face in brep['faces']:
             s = from_brep(face)
             if s is not None and s.distance(pts).max() <= tol:
-                true_surface[f] = s
-                break
+                m = float(np.median(1.0 - np.abs(np.einsum('ij,ij->i', fn, s.normal_at(fc)))))
+                if m < best_misfit:
+                    best_s, best_misfit = s, m
+        if best_s is not None:
+            true_surface[f] = best_s
     out = np.zeros(len(truth), dtype=bool)
     for t in np.flatnonzero(truth >= 0):
         ours = segmentation.surfaces[segmentation.labels[t]]

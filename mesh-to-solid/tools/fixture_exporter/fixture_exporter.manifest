@@ -3,6 +3,7 @@
     "type": "script",
     "id": "e52e7ca0-0d89-4ea1-84f4-44b6e4e70fab",
     "author": "Dean Vicerra",
+    "version": "0.1.0",
     "description": {
         "": "Exports solid bodies as test fixtures: STL meshes with face-group labels plus ground-truth B-rep data."
     },

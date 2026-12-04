@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 
-from prismatic.primitives import Cone, Cylinder, fit_curved, fit_sphere, fit_torus, from_brep, refine
+from prismatic.primitives import (Cone, Cylinder, Plane, Sphere, Torus, _unit, fit_axial, fit_curved,
+                                  fit_plane, fit_sphere, fit_torus, from_brep, project, refine)
 
 rng = np.random.default_rng(1)
 AXIS = np.array([1.0, 2.0, 2.0]) / 3.0
@@ -82,3 +83,84 @@ def test_torus_found_for_a_fillet_along_an_arc():
     assert torus.major_radius == pytest.approx(major, abs=0.01)
     assert torus.minor_radius == pytest.approx(minor, abs=0.01)
     assert abs(torus.axis @ axis) == pytest.approx(1.0)
+
+
+def test_zero_division_guards_in_normals_and_unit():
+    s = Sphere(np.array([1.0, 2.0, 3.0]), 5.0)
+    n_s = s.normal_at(np.array([[1.0, 2.0, 3.0]]))
+    assert np.allclose(n_s, 0.0)
+
+    c = Cylinder(np.zeros(3), np.array([0.0, 0.0, 1.0]), 4.0)
+    n_c = c.normal_at(np.array([[0.0, 0.0, 5.0]]))
+    assert np.allclose(n_c, 0.0)
+
+    t = Torus(np.zeros(3), np.array([0.0, 0.0, 1.0]), 10.0, 2.0)
+    n_t = t.normal_at(np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]))
+    assert np.isfinite(n_t).all()
+    assert np.allclose(n_t[1], 0.0)
+
+    assert np.allclose(_unit(np.zeros(3)), 0.0)
+
+
+def test_project_guards_empty_and_non_finite():
+    pl = Plane(np.zeros(3), np.array([0.0, 0.0, 1.0]))
+    empty = project([pl], np.zeros((0, 3)))
+    assert empty.shape == (0, 3)
+
+    class _Broken:
+        def signed_distance(self, p):
+            return np.full(len(p), np.nan)
+
+        def normal_at(self, p):
+            return np.full_like(p, np.nan)
+
+    p0 = np.array([[1.0, 2.0, 3.0]])
+    out = project([_Broken()], p0)
+    assert np.allclose(out, p0)
+
+
+def test_mean_centered_sphere_and_torus_at_large_offset():
+    far = np.array([1e6, -2e6, 5e5])
+    d = rng.normal(size=(200, 3))
+    pts = far + 6.0 * d / np.linalg.norm(d, axis=1, keepdims=True)
+    s = fit_sphere(pts)
+    assert s.radius == pytest.approx(6.0, abs=1e-6)
+    assert np.allclose(s.center, far, atol=1e-6)
+
+    u = np.linspace(0, 1.5, 40)
+    v = np.linspace(0, np.pi, 20)
+    uu, vv = np.meshgrid(u, v, indexing='ij')
+    uu, vv = uu.ravel(), vv.ravel()
+    major, minor = 12.0, 2.0
+    axis = np.array([0.0, 0.0, 1.0])
+    spoke = np.c_[np.cos(uu), np.sin(uu), np.zeros_like(uu)]
+    t_pts = far + (major + minor * np.cos(vv))[:, None] * spoke + np.outer(minor * np.sin(vv), axis)
+    t_n = t_pts - (far + major * spoke)
+    t_n /= np.linalg.norm(t_n, axis=1, keepdims=True)
+    torus = fit_torus(t_pts, t_n, t_pts, np.ones(len(t_pts)))[0]
+    assert torus.major_radius == pytest.approx(major, abs=1e-4)
+    assert torus.minor_radius == pytest.approx(minor, abs=1e-4)
+
+
+def test_zero_weights_fallback_and_constant_height_no_rank_warning():
+    angles = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+    pts = np.array([ORIGIN + 4.0 * (np.cos(t) * U + np.sin(t) * V) for t in angles])
+    n = np.array([np.cos(t) * U + np.sin(t) * V for t in angles])
+    w0 = np.zeros(len(n))
+    fits = fit_axial(pts, n, pts, w0)  # constant height h == 0 -> closed-form regression, no RankWarning
+    assert any(f.kind == 'cylinder' and np.isclose(f.radius, 4.0, atol=1e-6) for f in fits)
+    pl = fit_plane(np.array([[0.0, 0.0, 5.0], [1.0, 0.0, 5.0], [0.0, 1.0, 5.0]]), weights=np.zeros(3))
+    assert abs(pl.normal[2]) == pytest.approx(1.0)
+
+
+def test_fit_curved_respects_max_radius_for_cones_and_refine_keeps_valid_bounds():
+    pts, n, c, w = ring_points(lambda h: 50.0 + 0.5 * h, [0.0, 3.0, 6.0])
+    # Effective cone radius ~51.5 mm exceeds max_radius=10.0 -> rejected.
+    assert fit_curved(pts, n, c, w, tol=1e-4, max_radius=10.0) is None
+
+    # refine() must never return a cylinder with non-positive radius or invalid torus.
+    bad_pts = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]])
+    cyl = refine(Cylinder(np.zeros(3), np.array([0.0, 0.0, 1.0]), 0.5), bad_pts)
+    assert cyl.radius > 0
+    tor = refine(Torus(np.zeros(3), np.array([0.0, 0.0, 1.0]), 5.0, 1.0), bad_pts)
+    assert 0 < tor.minor_radius < tor.major_radius

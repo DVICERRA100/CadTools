@@ -88,3 +88,35 @@ def test_rejects_bad_input():
 def test_scaled_tolerance():
     assert scaled_tolerance(100.0) == pytest.approx(1e-3)
     assert scaled_tolerance(0.0) == 1e-6
+    for bad in (-1.0, np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError):
+            scaled_tolerance(bad)
+
+
+def test_welded_validates_tolerance_and_compacts_orphan_vertices():
+    soup = stl_soup(cube())
+    for bad in (0.0, -1e-4, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            soup.welded(bad)
+    # Add a collapsed sliver triangle with its own unique vertices far from the cube.
+    extra_v = np.vstack([soup.vertices, [[50, 50, 0], [50, 50, 1e-8], [50, 50, 2e-8]]])
+    extra_t = np.vstack([soup.triangles, [[36, 37, 38]]])
+    m = Mesh(extra_v, extra_t)
+    w = m.welded(1e-4)
+    assert len(w.triangles) == 12
+    assert len(w.vertices) == 8  # orphan vertex from collapsed triangle compacted away
+
+
+def test_adjacent_triangles_handles_non_manifold_and_degenerate():
+    # Three triangles sharing edge (0, 1): must emit all 3 pairs (0,1), (0,2), (1,2).
+    verts = np.array([
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+        [0.5, 1.0, 0.0], [0.5, -1.0, 0.0], [0.5, 0.0, 1.0],
+    ])
+    tris = np.array([[0, 1, 2], [0, 1, 3], [0, 1, 4]])
+    pairs = {tuple(sorted(p)) for p in Mesh(verts, tris).adjacent_triangles().tolist()}
+    assert pairs == {(0, 1), (0, 2), (1, 2)}
+
+    # Degenerate triangle (0, 0, 1) must not report self-adjacency (0, 0).
+    deg = Mesh(verts[:2], np.array([[0, 0, 1]]))
+    assert len(deg.adjacent_triangles()) == 0

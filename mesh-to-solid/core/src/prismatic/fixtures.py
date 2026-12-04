@@ -22,7 +22,7 @@ def load_mesh(path):
     """A mesh_<refinement>.json as (Mesh, metadata). Metadata keeps everything except the
     big arrays, including 'groups' (per-label is_planar and area)."""
     data = _read(path)
-    mesh = Mesh(data.pop('vertices'), data.pop('triangles'), data.pop('face_groups'))
+    mesh = Mesh(data.pop('vertices'), data.pop('triangles'), data.pop('face_groups', None))
     return mesh, data
 
 

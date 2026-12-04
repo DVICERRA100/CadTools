@@ -140,7 +140,7 @@ def detect_blends(mesh, segmentation):
         sides = _sides(f, nbrs, borders, area, sheet_area)
         if surfaces[f].kind in CURVED:
             c = _fillet(f, sides, normal, surfaces, area[f])
-            c = c and _measure_fillet(c, mesh, np.flatnonzero(labels == f), surfaces, tol)
+            c = c and _measure_fillet(c, mesh, np.flatnonzero(labels == f), surfaces, normal, tol)
             if c:
                 cands.append(c)
         if surfaces[f].kind in FLAT:
@@ -309,11 +309,15 @@ def _continues(f, hits, blends, mesh, labels, surfaces, nbrs, member, area, norm
     sides = [{g for k in hits for g in blends[k]['sides'][i]} for i in (0, 1)]
     if f in sides[0] | sides[1]:
         return False
+    turn = np.radians(blends[hits[0]]['turn_deg'])
+    if not (np.radians(MIN_TURN) <= turn <= np.radians(MAX_TURN)):
+        return False
     r, convex = blends[hits[0]]['radius'], blends[hits[0]]['convex']
     supports = sorted(g for g in {g for g in nbrs[f] if g not in member} | sides[0] | sides[1]
                       if surfaces[g].kind in EXACT and area[g] >= 2 * area[f])  # faces that stay
+    piece_sides = [(set(p['sides'][0]), set(p['sides'][1])) for k in hits for p in blends[k]['pieces']]
     pairs = [(g, h) for i, g in enumerate(supports) for h in supports[i + 1:]
-             if not ({g, h} <= sides[0] or {g, h} <= sides[1])]
+             if not any(({g, h} <= s0 or {g, h} <= s1) for s0, s1 in piece_sides)]
     if not pairs or len(pairs) > MAX_PAIRS:
         return False
     pts = mesh.vertices[np.unique(mesh.triangles[labels == f])]
@@ -333,7 +337,6 @@ def _continues(f, hits, blends, mesh, labels, surfaces, nbrs, member, area, norm
     if h in b['sides'][0] or g in b['sides'][1]:
         g, h = h, g
     b['sides'] = (sorted(set(b['sides'][0]) | {g}), sorted(set(b['sides'][1]) | {h}))
-    turn = np.radians(b['turn_deg'])
     b['pieces'].append(dict(face=int(f), sides=([int(g)], [int(h)]), size=r, setback=float(r * np.tan(turn / 2)),
                             rail_length=float(area[f] / (r * turn))))
     b['faces'].append(int(f))
@@ -348,6 +351,8 @@ def _beside(sides, walled):
 def _enclosed(start, nbrs, stop, cap, area):
     """The faces reachable from start without crossing `stop`, or None if their area
     passes cap (they are not walled in)."""
+    if area[start] > cap:
+        return None
     group, todo = {start}, [start]
     while todo:
         for g in nbrs[todo.pop()]:
@@ -426,6 +431,8 @@ def _sides(f, nbrs, borders, area, sheet_area):
         w = np.concatenate([d['lengths'] for d in ds])
         cvx = np.concatenate([d['convexes'] for d in ds])
         length = float(w.sum())
+        if length <= 1e-15:
+            continue
         angle = _weighted_median(ang, w)
         tangent = sum(d['length'] for d in ds if d['tangent']) >= 0.5 * length
         sides.append(dict(faces=faces, segments=np.concatenate([d['segments'] for d in ds]),
@@ -461,7 +468,7 @@ def _fillet(f, sides, normal, surfaces, area):
         if max(s1['area'], s2['area']) < area:
             continue  # a blend rounds an edge between bigger faces
         m = _across(f, s1, s2, normal, supports=True)
-        if m is None or not MIN_TURN <= m['turn'] <= MAX_TURN:
+        if m is None or not (MIN_TURN <= m['turn'] <= MAX_TURN and MIN_TURN <= m['A'] <= MAX_TURN):
             continue
         score = min(s1['length'], s2['length'])
         if best is None or score > best[0]:
@@ -480,17 +487,82 @@ def _fillet(f, sides, normal, surfaces, area):
                 convex=float(m['bulge'] > 0), rail_length=rail)
 
 
-def _measure_fillet(c, mesh, tris, surfaces, tol):
+def _two_plane_radius(pts, s1, s2, normal, g1, g2, convex, r0):
+    """1-DOF rolling-ball radius between two plane supports: the ball centre slides along
+    the angle bisector C(r) = E + r * b of the two planes."""
+    u1 = normal(g1, pts[:1])[0]
+    u2 = normal(g2, pts[:1])[0]
+    denom = 1.0 + float(u1 @ u2)
+    if denom <= 1e-9:
+        return r0
+    sign = -1.0 if convex else 1.0
+    b = sign * (u1 + u2) / denom
+    e_dir = np.cross(u1, u2)
+    e_len = np.linalg.norm(e_dir)
+    if e_len <= 1e-9:
+        return r0
+    e_dir /= e_len
+    edge_pt = project([s1, s2], pts[:1])[0]
+    rel = pts - edge_pt
+    q = rel - np.outer(rel @ e_dir, e_dir)
+
+    def cost(rv):
+        res = np.linalg.norm(q - rv * b[None, :], axis=1) - rv
+        return float(res @ res)
+
+    r = float(r0)
+    B = float(b @ b) - 1.0
+    if B > 1e-12:
+        qb = q @ b
+        q2 = np.einsum('ij,ij->i', q, q)
+        disc = np.maximum(qb * qb - B * q2, 0.0)
+        cand = (qb + np.sqrt(disc)) / B
+        good = cand[np.isfinite(cand) & (cand > 0.0)]
+        if len(good):
+            r_seed = float(np.median(good))
+            if r <= 0.0 or not np.isfinite(r) or cost(r_seed) < cost(r):
+                r = r_seed
+    c_cur = cost(r)
+    for _ in range(12):
+        v = q - r * b[None, :]
+        dist = np.linalg.norm(v, axis=1)
+        res = dist - r
+        grad = -np.divide(v @ b, dist, out=np.zeros_like(dist), where=dist > 1e-15) - 1.0
+        gg = float(grad @ grad)
+        if gg <= 1e-24:
+            break
+        step = -float(grad @ res) / gg
+        accepted = False
+        for _ in range(6):
+            nr = r + step
+            if nr > 0.0 and np.isfinite(nr):
+                c_new = cost(nr)
+                if c_new < c_cur:
+                    r, c_cur, accepted = nr, c_new, True
+                    break
+            step *= 0.5
+        if not accepted or abs(step) < 1e-10 * max(1.0, r):
+            break
+    return r if r > 0 and np.isfinite(r) else r0
+
+
+def _measure_fillet(c, mesh, tris, surfaces, normal, tol):
     """The fillet with its radius from cross-sections (with fewer than MIN_SECTIONS, a
-    trimmed refit), or None if the ball in them misses a support by more than CONTACT:
-    the extended supports, filleted at that radius, would not reproduce it."""
+    1-DOF rolling-ball fit between two planes or a trimmed refit), or None if the ball
+    misses a support by more than CONTACT: the extended supports, filleted at that radius,
+    would not reproduce it."""
     s1, s2 = c['rails']
     surface, turn = surfaces[c['face']], np.radians(c['turn'])
     radii, centres = _sections(mesh, tris, max(s1, s2, key=lambda s: s['length']), 2 * c['size'] * turn, tol)
+    pts = mesh.vertices[np.unique(mesh.triangles[tris])]
     if len(radii) >= MIN_SECTIONS:
         r = float(np.median(radii))
+    elif (len(c['sides'][0]) == 1 and len(c['sides'][1]) == 1
+          and surfaces[c['sides'][0][0]].kind == 'plane' and surfaces[c['sides'][1][0]].kind == 'plane'):
+        g1, g2 = c['sides'][0][0], c['sides'][1][0]
+        r = _two_plane_radius(pts, surfaces[g1], surfaces[g2], normal, g1, g2, bool(c['convex']), c['size'])
     else:
-        r = _refit_radius(surface, mesh.vertices[np.unique(mesh.triangles[tris])], c['size'])
+        r = _refit_radius(surface, pts, c['size'])
     gap, spread = 0.0, 0.0
     if len(radii):
         # The ball touches each side on whichever of its faces it is nearest.
@@ -499,6 +571,14 @@ def _measure_fillet(c, mesh, tris, surfaces, tol):
         if gap > max(CONTACT[0] * tol, CONTACT[1] * r):
             return None
         spread = float(np.subtract(*np.percentile(radii, [75, 25])))
+    else:
+        pairs = [(g1, g2) for g1 in c['sides'][0] for g2 in c['sides'][1]]
+        if pairs:
+            errs = np.min([_off_ball(pts, surfaces[g1], surfaces[g2], normal, g1, g2, r, bool(c['convex']))
+                           for g1, g2 in pairs], axis=0)
+            gap = float(np.median(errs))
+            if not np.isfinite(gap) or gap > max(CONTACT[0] * tol, CONTACT[1] * r):
+                return None
     return dict(c, size=r, width=r * turn, setback=float(r * np.tan(turn / 2)),
                 quality=dict(sections=len(radii), spread=spread, gap=gap))
 
@@ -515,6 +595,8 @@ def _sections(mesh, tris, rail, reach, tol):
     V = mesh.vertices
     path = max((V[c] for c in _runs(rail['edges'])), key=lambda p: np.linalg.norm(np.diff(p, axis=0), axis=1).sum())
     run = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(path, axis=0), axis=1))]
+    if run[-1] <= 1e-12:
+        return np.zeros(0), np.zeros((0, 3))
 
     def at(s):
         return np.stack([np.interp(s, run, path[:, k]) for k in range(3)], axis=-1)
@@ -524,22 +606,29 @@ def _sections(mesh, tris, rail, reach, tol):
     t = mesh.triangles[tris]
     edges = np.unique(np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1), axis=0)
     ends = V[edges]
-    direction = (ends[:, 1] - ends[:, 0]) / np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1, keepdims=True)
+    e_vec = ends[:, 1] - ends[:, 0]
+    e_len = np.linalg.norm(e_vec, axis=1, keepdims=True)
+    direction = np.divide(e_vec, e_len, out=np.zeros_like(e_vec), where=e_len > 0)
     radii, centres = [], []
     for p, d in zip(at(s), at(s + step / 2) - at(s - step / 2)):
-        d = d / np.linalg.norm(d)
+        d_len = np.linalg.norm(d)
+        if d_len <= 1e-12:
+            continue
+        d = d / d_len
         x = np.cross(d, [1.0, 0, 0] if abs(d[0]) < 0.9 else [0, 1.0, 0])
         x /= np.linalg.norm(x)
         y = np.cross(d, x)
         h = (ends - p) @ d
         cut = ((h[:, 0] < 0) != (h[:, 1] < 0)) & (np.abs(direction @ d) >= np.cos(np.radians(ALONG)))
+        if not cut.any():
+            continue
         q = ends[cut, 0] + (h[cut, 0] / (h[cut, 0] - h[cut, 1]))[:, None] * (ends[cut, 1] - ends[cut, 0])
         q = q[np.linalg.norm(q - p, axis=1) <= reach]
         if len(q) < SECTION_POINTS:
             continue
         uv = (q - p) @ np.c_[x, y]
         centre, r = _circle(uv)
-        if np.abs(np.linalg.norm(uv - centre, axis=1) - r).max() <= ROUND * r + 2 * tol:
+        if r > 0 and np.abs(np.linalg.norm(uv - centre, axis=1) - r).max() <= ROUND * r + 2 * tol:
             radii.append(r)
             centres.append(p + centre[0] * x + centre[1] * y)
     return np.array(radii), np.array(centres).reshape(-1, 3)
@@ -547,8 +636,11 @@ def _sections(mesh, tris, rail, reach, tol):
 
 def _circle(uv):
     """Centre and radius of the circle through 2D points (algebraic, Kasa)."""
-    sol = np.linalg.lstsq(np.c_[2 * uv, np.ones(len(uv))], (uv ** 2).sum(axis=1), rcond=None)[0]
-    return sol[:2], float(np.sqrt(sol[2] + sol[:2] @ sol[:2]))
+    mean = uv.mean(axis=0)
+    q = uv - mean
+    sol = np.linalg.lstsq(np.c_[2 * q, np.ones(len(q))], (q ** 2).sum(axis=1), rcond=None)[0]
+    r2 = max(float(sol[2] + sol[:2] @ sol[:2]), 0.0)
+    return mean + sol[:2], float(np.sqrt(r2))
 
 
 def _refit_radius(surface, points, r):
@@ -630,10 +722,16 @@ def _verify_chamfer(c, surfaces, tol):
     for a, b in set(zip(oP.tolist(), oQ.tolist())):
         k = (oP == a) & (oQ == b)
         pair = [surfaces[a], surfaces[b]]
-        e = project(pair, np.vstack([P[k], Q[k]]))
+        try:
+            e = project(pair, np.vstack([P[k], Q[k]]))
+        except np.linalg.LinAlgError:
+            continue
+        if not np.isfinite(e).all():
+            continue
         edge[:, k] = e.reshape(2, -1, 3)
-        met[k] = np.all([np.abs(x.signed_distance(e)) <= 1e-6 for x in pair], axis=0).reshape(2, -1).all(axis=0)
-    if met.mean() < MET:
+        limit = tol if any(x.kind not in EXACT for x in pair) else 1e-6
+        met[k] = np.all([np.abs(x.signed_distance(e)) <= limit for x in pair], axis=0).reshape(2, -1).all(axis=0)
+    if met.mean() < MET or met.sum() < 2:
         return None
     edge, P, Q = edge[:, met], P[met], Q[met]
     along = (edge[0] - edge[0].mean(axis=0)) @ np.linalg.eigh(np.cov(edge[0].T))[1][:, -1]
@@ -834,7 +932,9 @@ def _tolerance(radius, noise):
 def _weighted_median(x, w):
     s = np.argsort(x)
     cw = np.cumsum(w[s])
-    return float(x[s][np.searchsorted(cw, 0.5 * cw[-1])])
+    if cw[-1] <= 0:
+        return float(np.median(x))
+    return float(x[s][min(int(np.searchsorted(cw, 0.5 * cw[-1])), len(x) - 1)])
 
 
 def _curvature_radius(mesh, labels, f, normal):

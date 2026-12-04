@@ -113,7 +113,8 @@ def build_topology(mesh, segmentation, tol=None):
     # Late steps (sharpening, refitting) move triangles between faces: each face must
     # still be one connected region.
     surfaces = list(segmentation.surfaces)
-    before = _without_islands(mesh, segmentation.labels, scaled_tolerance(mesh.diagonal, TINY) ** 2)
+    before = _without_islands(mesh, segmentation.labels, surfaces,
+                              scaled_tolerance(mesh.diagonal, TINY) ** 2, max_move)
     labels = _split_disconnected(mesh, before, surfaces)
     origin = np.arange(len(surfaces))
     origin[labels] = before
@@ -152,15 +153,19 @@ def build_topology(mesh, segmentation, tol=None):
             # the corner settles at the least-squares compromise.
             p = mesh.vertices[v]
             around = [surfaces[f] for f in sorted(faces_at[v])]
+            limit = max_move + CORNER * reach[v]
             q = project(around, p, TANGENT)[0]
+            if not np.isfinite(q).all() or np.linalg.norm(q - p) > limit:
+                q = p
             if reach[v] > 0:
                 # From a band, the compromise between two faces meeting tangentially
                 # stays wherever the band put it; plain Gauss-Newton then slides it onto
                 # the line where they touch, if they do.
                 r = project(around, q)[0]
-                if max(s.distance(r[None])[0] for s in around) < max(s.distance(q[None])[0] for s in around):
+                if (np.isfinite(r).all() and np.linalg.norm(r - p) <= limit
+                        and max(s.distance(r[None])[0] for s in around) < max(s.distance(q[None])[0] for s in around)):
                     q = r
-            vertices.append(q if np.linalg.norm(q - p) <= max_move + CORNER * reach[v] else p)
+            vertices.append(q)
         return vertex_of[v]
 
     faces = []
@@ -291,11 +296,12 @@ def _runs(loop, label, across, pinches=()):
     return runs
 
 
-def _without_islands(mesh, labels, tiny):
+def _without_islands(mesh, labels, surfaces, tiny, fit_tol):
     """Labels with each stray piece of a face (not its largest) given to the neighbour it
-    borders most, when it lies wholly inside that one or is smaller than tiny (mm^2):
-    touching the rest only at a vertex, its outline projects onto the edge as nothing, and
-    a sliver of a torus bounded by two edges the kernel can't trim."""
+    borders most, when it is smaller than tiny (mm^2) or lies wholly inside a single
+    neighbour whose surface fits its vertices within fit_tol: touching the rest only at a
+    vertex, its outline projects onto the edge as nothing, and a sliver of a torus bounded
+    by two edges the kernel can't trim."""
     pairs = mesh.adjacent_triangles()
     a, b = labels[pairs[:, 0]], labels[pairs[:, 1]]
     piece = connected_labels(len(labels), pairs[a == b])
@@ -311,8 +317,15 @@ def _without_islands(mesh, labels, tiny):
                            np.r_[b[cross], a[cross]].tolist(), np.r_[length, length]):
         around.setdefault(p, Counter())[other] += l
     for p, others in around.items():
-        if p not in largest and (len(others) == 1 or area[p] < tiny):
+        if p in largest:
+            continue
+        if area[p] < tiny:
             label_of[p] = others.most_common(1)[0][0]
+        elif len(others) == 1:
+            other = next(iter(others))
+            pts = mesh.vertices[np.unique(mesh.triangles[piece == p])]
+            if surfaces[other].distance(pts).max() <= fit_tol:
+                label_of[p] = other
     return label_of[piece]
 
 
@@ -388,14 +401,13 @@ def _samples(points, surfaces, start, end, max_move, reach, most=200):
     out, failed = _projected(surfaces, dense, max_move, _directions(dense), near)
     out[0], out[-1] = start, end
     failed[0] = failed[-1] = False
-    out = out[~failed]
-    out = _forward(out)
+    out, near = out[~failed], near[~failed]
+    out, near = _forward(out, near)
     if len(out) < 3:
         return out
-    even = _even(out)
-    # Evened points lie on chords between those: across a band, as far off as the
-    # band's own points were.
-    out, failed = _projected(surfaces, even, max_move, _directions(even), np.full(len(even), reach.max()))
+    even, even_near = _even(out, near)
+    # Evened points lie on chords between those: interpolate local reach along chord length.
+    out, failed = _projected(surfaces, even, max_move, _directions(even), even_near)
     out[0], out[-1] = start, end
     failed[0] = failed[-1] = False
     return _forward(out[~failed])
@@ -417,28 +429,37 @@ def _sag(mesh, tris, surface, most=300):
     return float(surface.distance(mid).max())
 
 
-def _forward(points):
+def _forward(points, values=None):
     """The points without those that step backwards or past the points ahead: a boundary
     the export rounded to a grid zigzags along the edge. A closed run looks ahead past
     its end into its start."""
+    n = len(points)
+    if n <= 6:
+        return (points, values) if values is not None else points
     closed = np.array_equal(points[0], points[-1])
+    look = min(LOOKAHEAD, max(1, (n - 1) // 4))
     keep = [0]
-    for i in range(1, len(points) - 1):
-        j = i + LOOKAHEAD
-        ahead = points[j % (len(points) - 1) if closed else min(j, len(points) - 1)] - points[keep[-1]]
+    for i in range(1, n - 1):
+        j = i + look
+        ahead = points[j % (n - 1) if closed else min(j, n - 1)] - points[keep[-1]]
         step = (points[i] - points[keep[-1]]) @ ahead
         if 0 < step < ahead @ ahead:
             keep.append(i)
-    keep.append(len(points) - 1)
-    return points[keep]
+    keep.append(n - 1)
+    return (points[keep], values[keep]) if values is not None else points[keep]
 
 
-def _even(points):
+def _even(points, values=None):
     """As many points, evenly spaced along the polyline through them: a cubic through
     unevenly spaced points swings far outside them."""
-    chord = np.r_[0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    chord = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    if chord[-1] <= 0:
+        return (points.copy(), values.copy()) if values is not None else points.copy()
     at = np.linspace(0, chord[-1], len(points))
-    return np.stack([np.interp(at, chord, points[:, k]) for k in range(3)], axis=1)
+    pts = np.stack([np.interp(at, chord, points[:, k]) for k in range(3)], axis=1)
+    if values is not None:
+        return pts, np.interp(at, chord, values)
+    return pts
 
 
 def _curve(samples, closed, tol, line_tol, max_radius):
@@ -450,8 +471,11 @@ def _curve(samples, closed, tol, line_tol, max_radius):
 
 
 def _off_line(points, a, b):
-    d = (b - a) / np.linalg.norm(b - a)
-    return np.linalg.norm(points - a - np.outer((points - a) @ d, d), axis=1).max()
+    length = np.linalg.norm(b - a)
+    if length <= 1e-12:
+        return float(np.linalg.norm(points - a, axis=1).max())
+    d = (b - a) / length
+    return float(np.linalg.norm(points - a - np.outer((points - a) @ d, d), axis=1).max())
 
 
 def _arc(samples, closed, tol, max_radius):
@@ -479,17 +503,23 @@ def _arc(samples, closed, tol, max_radius):
             return None
         radius = np.linalg.norm(samples[0] - c)
         normal = np.cross(samples[len(samples) // 2] - samples[0], samples[-1] - samples[0])
-        normal /= np.linalg.norm(normal)
-    if radius > max_radius or np.abs(np.linalg.norm(samples - c, axis=1) - radius).max() > tol:
+        n_len = np.linalg.norm(normal)
+        if n_len <= 1e-15:
+            return None
+        normal /= n_len
+    if radius <= 1e-12 or radius > max_radius or np.abs(np.linalg.norm(samples - c, axis=1) - radius).max() > tol:
         return None
     # Orient the normal so the samples run counter-clockwise, then measure the sweep.
     r0 = samples[0] - c
-    turn = np.cross(r0, samples[min(1, len(samples) - 1)] - c) @ normal
-    if turn < 0:
-        normal = -normal
     if closed:
+        rel = samples - c
+        if np.cross(rel[:-1], rel[1:]).sum(axis=0) @ normal < 0:
+            normal = -normal
         sweep = 2 * np.pi
     else:
+        turn = np.cross(r0, samples[min(1, len(samples) - 1)] - c) @ normal
+        if turn < 0:
+            normal = -normal
         angles = np.unwrap([np.arctan2(np.cross(r0, p - c) @ normal, r0 @ (p - c)) for p in samples])
         sweep = float(angles[-1] - angles[0])
     # The arc must be about as long as the samples it replaces, or it goes the wrong way.
@@ -512,13 +542,15 @@ def _spline(points, degree=3):
     """Global cubic interpolation through the points (Piegl & Tiller, algorithm A9.1).
     Points closer than a millionth of the curve's length are merged first: coincident
     parameters make the system singular."""
-    chord = np.r_[0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+    chord = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
     if chord[-1] <= 0:
         return Line(points[0], points[-1])
-    keep = np.r_[True, np.diff(chord) > 1e-6 * chord[-1]]
+    eps = 1e-6 * chord[-1]
+    keep = np.r_[True, np.diff(chord) > eps]
+    near_end = not keep[-1]
     keep[-1] = True
-    if keep.sum() < len(points) and not keep[-2]:
-        keep[-2] = False  # the last point stays; drop its near-twin instead
+    if near_end and len(points) >= 3:
+        keep[1:-1] &= (chord[-1] - chord[1:-1]) > eps
     points, chord = points[keep], chord[keep]
     if len(points) < 3:
         return Line(points[0], points[-1])

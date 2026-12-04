@@ -8,9 +8,11 @@ from prismatic import Mesh
 from prismatic.blends import detect_blends
 from prismatic.check import _from_polyline, check
 from prismatic.fixtures import load_mesh
+from prismatic.freeform import FreeformSurface
 from prismatic.primitives import Cone, Cylinder, Plane, Sphere, Torus
 from prismatic.segment import Segmentation
-from prismatic.sharpen import sharp_edges, sharp_topology, sharpen
+from prismatic.sharpen import _meet, _new, _resolve, _spots, sharp_edges, sharp_topology, sharpen
+from prismatic.topology import Edge, Face, Line, Topology
 from test_blends import loft, pipeline
 
 FIXTURES = Path(__file__).resolve().parents[2] / 'fixtures'
@@ -126,3 +128,42 @@ def test_plate_and_boss():
         ('chamfer', True, 0.5), ('chamfer', True, 1.0), ('fillet', False, 2.0)]
     topo, kept = sharp_topology(mesh, seg, blends)
     assert not kept and not check(topo) and len(topo.faces) == 5
+
+
+def test_resolve_handles_cycles_symmetrically():
+    # Mutual dependency between removed faces 10 and 11: both must receive all surviving
+    # faces {1, 2} regardless of dictionary iteration order, with finite setbacks.
+    pieces = {
+        10: (0, [1, 11], 2.0),
+        11: (1, [2, 10], 3.0),
+    }
+    res = _resolve(pieces)
+    assert res[10][1] == {1, 2}
+    assert res[11][1] == {1, 2}
+    assert res[10][2] == pytest.approx(5.0)
+    assert res[11][2] == pytest.approx(5.0)
+
+
+def test_spots_includes_loop_gap_and_new_compares_problem_kind():
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    topo = Topology(
+        vertices=[pts[0], pts[1]],
+        edges=[Edge(0, 1, Line(pts[0], pts[1]), pts)],
+        faces=[Face(Plane(np.zeros(3), np.array([0, 0, 1.0])), False, loops=[[(0, False)]], label=0)],
+    )
+    spots = _spots({'loop gap': [(0, 0.0)], 'vertex off face': [(0, 0.02)]}, topo, np.array([0]))
+    kinds = {s[1] for s in spots}
+    assert kinds == {'loop gap', 'vertex off face'}
+
+    # An existing 'curve swings off its samples' at the same location must NOT suppress a
+    # new 'vertex off face' or 'loop gap'.
+    before = [(False, 'curve swings off its samples', {0}, pts, 0.5)]
+    for s in spots:
+        assert _new(s, before)
+
+
+def test_meet_rejects_fitted_surfaces():
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    ff = FreeformSurface(np.zeros((4, 4, 3)), knots, knots)
+    pl = Plane(np.zeros(3), np.array([0.0, 0.0, 1.0]))
+    assert not _meet([pl, ff], np.zeros(3), 1.0)

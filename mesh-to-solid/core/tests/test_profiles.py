@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 
 from prismatic import Mesh
-from prismatic.primitives import Cylinder, Plane
-from prismatic.profiles import from_sections
+from prismatic.primitives import Cylinder, Plane, Sphere, Torus
+from prismatic.profiles import _fit, _signless, _turned, from_sections
 from prismatic.segment import Segmentation
 
 
@@ -59,3 +59,42 @@ def test_bored_part_in_any_triangle_order():
     kinds = {out.surfaces[f].kind: out.surfaces[f] for f in np.unique(out.labels[side])}
     assert set(kinds) == {'cylinder', 'torus'}
     assert (kinds['torus'].major_radius, kinds['torus'].minor_radius) == pytest.approx((8.0, 2.0), abs=1e-6)
+
+
+def test_turned_rejects_spindle_negative_and_thin_tori():
+    axis_pt, d = np.zeros(3), np.array([0.0, 0.0, 1.0])
+    # Spindle torus (rc <= r) rejected
+    assert _turned(('arc', np.array([1.0, 0.0]), 2.0), axis_pt, d, 1e-4, thinnest=0.1) is None
+    # Negative major radius rejected
+    assert _turned(('arc', np.array([-5.0, 0.0]), 2.0), axis_pt, d, 1e-4, thinnest=0.1) is None
+    # Below thinnest tube rejected
+    assert _turned(('arc', np.array([5.0, 0.0]), 0.05), axis_pt, d, 1e-4, thinnest=0.1) is None
+    # Sphere (|rc| <= tol) accepted
+    assert isinstance(_turned(('arc', np.array([0.0, 3.0]), 2.0), axis_pt, d, 1e-4, thinnest=0.1), Sphere)
+    # Valid ring torus accepted
+    assert isinstance(_turned(('arc', np.array([5.0, 3.0]), 1.0), axis_pt, d, 1e-4, thinnest=0.1), Torus)
+
+
+def test_signless_zero_vector_and_fit_max_radius_and_offset():
+    assert _signless(np.zeros(3), 4) == (0.0, 0.0, 0.0)
+    # Arc far from origin with radius 5.0
+    a = np.linspace(0.0, np.pi / 2, 12)
+    pts = np.c_[1e5 + 5.0 * np.cos(a), -1e5 + 5.0 * np.sin(a)]
+    res = _fit(pts, 1e-4, max_radius=10.0)
+    assert res is not None and res[0] == 'arc' and res[2] == pytest.approx(5.0, abs=1e-4)
+    # Exceeding max_radius rejected
+    assert _fit(pts, 1e-4, max_radius=3.0) is None
+
+
+def test_from_sections_preserves_metadata():
+    angles = np.radians(np.arange(10, 81, 10))
+    profile = [(10.0, 0.0), (10.0, 2.5), (10.0, 5.0)] + [(8 + 2 * np.cos(a), 5 + 2 * np.sin(a)) for a in angles] + [(8.0, 7.0)]
+    mesh, side = turned(profile)
+    z = np.array([0, 0, 1.0])
+    labels = np.r_[np.zeros(side, int), np.ones(48, int), np.full(48, 2)]
+    reach = np.full(len(mesh.vertices), 0.25)
+    seg = Segmentation(labels, [Cylinder(np.zeros(3), z, 9.5), Plane(np.zeros(3), -z), Plane(np.array([0, 0, 7.0]), z)],
+                       reach=reach, left_sharp=(0.2,))
+    out = from_sections(mesh, seg)
+    assert out.reach is reach
+    assert out.left_sharp == (0.2,)

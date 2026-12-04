@@ -315,6 +315,7 @@ def _rings(part, directions):
     """Circular rails: (key, axis point, axis, radius, height, vertex indices); rings of
     one key share an axis and radius."""
     v = part.vertices
+    max_radius = 2 * part.mesh.diagonal
     out = []
     for i, d in enumerate(directions):
         u = np.cross(d, [1.0, 0, 0] if abs(d[0]) < 0.9 else [0, 1.0, 0])
@@ -329,10 +330,12 @@ def _rings(part, directions):
                 if len(c) < 6:
                     continue
                 flat = np.c_[v[c] @ u, v[c] @ w]
-                sol = np.linalg.lstsq(np.c_[2 * flat, np.ones(len(c))], (flat ** 2).sum(1), rcond=None)[0]
-                centre = sol[:2]
-                r = np.sqrt(max(sol[2] + centre @ centre, 0))
-                if not 0.05 < r < 60 or np.sqrt(((np.linalg.norm(flat - centre, axis=1) - r) ** 2).mean()) > RING:
+                mean = flat.mean(axis=0)
+                q = flat - mean
+                sol = np.linalg.lstsq(np.c_[2 * q, np.ones(len(c))], (q ** 2).sum(1), rcond=None)[0]
+                centre = mean + sol[:2]
+                r = float(np.sqrt(max(sol[2] + sol[:2] @ sol[:2], 0.0)))
+                if not 0.05 < r < max_radius or np.sqrt(((np.linalg.norm(flat - centre, axis=1) - r) ** 2).mean()) > RING:
                     continue
                 turn = np.unwrap(np.arctan2(flat[:, 1] - centre[1], flat[:, 0] - centre[0]))
                 if np.ptp(turn) < np.radians(RING_SPAN):
@@ -349,9 +352,22 @@ def _ring_cylinders(part, directions, plane_of):
     ring. Cylinders found twice (rings keyed either side of a rounding step) are one."""
     p = part
     rings = _rings(p, directions)
-    groups = defaultdict(list)
+    buckets = defaultdict(list)
+    ring_pairs = []
     for k, ring in enumerate(rings):
-        groups[ring[0]].append(k)
+        key = ring[0]
+        cyl_k = Cylinder(ring[1], ring[2], ring[3])
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dr in (-1, 0, 1):
+                    for j in buckets.get((key[0], key[1] + dx, key[2] + dy, key[3] + dr), ()):
+                        if _same_cylinder(cyl_k, Cylinder(rings[j][1], rings[j][2], rings[j][3])):
+                            ring_pairs.append((j, k))
+        buckets[key].append(k)
+    group_id = connected_labels(len(rings), ring_pairs)
+    groups = defaultdict(list)
+    for k, g in enumerate(group_id.tolist()):
+        groups[g].append(k)
     on_ring = defaultdict(set)
     for k, ring in enumerate(rings):
         for x in ring[5].tolist():
@@ -486,10 +502,16 @@ def _curved(part, plane_of):
         ok = ~np.isnan(k)
         if ok.sum() < 3:
             return 1.0
+        w_ok = w[ok]
+        w_sum = w_ok.sum()
+        if w_sum <= 0:
+            return 1.0
         o = np.argsort(k[ok])
-        cw = np.cumsum(w[ok][o]) / w[ok].sum()
+        cw = np.cumsum(w_ok[o]) / w_sum
         k = k[ok][o]
-        return k[min(np.searchsorted(cw, 0.9), len(k) - 1)] / max(k[np.searchsorted(cw, 0.1)], 1e-6)
+        hi = min(int(np.searchsorted(cw, 0.9)), len(k) - 1)
+        lo = min(int(np.searchsorted(cw, 0.1)), len(k) - 1)
+        return k[hi] / max(k[lo], 1e-6)
 
     def fits(ts):
         pts = p.points(ts)
@@ -541,6 +563,7 @@ def _join(part, labels):
     p = part
     a = p.areas
     labels = labels.copy()
+    next_label = int(labels.max()) + 1
     surface = {}
     for f, ts in enumerate(_groups(labels)):
         if a[ts].sum() >= 0.3:
@@ -548,9 +571,12 @@ def _join(part, labels):
             if s is not None:
                 surface[f] = s
                 stray = ts[p.off(s, ts) > TOL]
-                labels[stray] = labels.max() + 1 + np.arange(len(stray))
+                if len(stray):
+                    labels[stray] = next_label + np.arange(len(stray))
+                    next_label += len(stray)
     faces = {f: ts for f, ts in enumerate(_groups(labels)) if len(ts)}
     area = {f: a[ts].sum() for f, ts in faces.items()}
+    failed_joint = set()
 
     def beside(f):
         return {labels[y] for t in faces[f].tolist() for y in p.neighbours[t]} - {f}
@@ -580,6 +606,9 @@ def _join(part, labels):
 
     def joint(f, g):
         """One surface holding (almost) all of each face, or None."""
+        key = (f, g) if f < g else (g, f)
+        if key in failed_joint:
+            return None
         ts = np.r_[faces[f], faces[g]]
 
         def holds(c):
@@ -590,21 +619,28 @@ def _join(part, labels):
             if holds(c):
                 return c
         if len(ts) > UNION:
+            failed_joint.add(key)
             return None
         c = p.robust_surface(ts, TOL, share=HOLD)
-        return c if holds(c) else None
+        if holds(c):
+            return c
+        failed_joint.add(key)
+        return None
 
     def split(f, keep):
         """Keep f's triangles `keep`; the rest become faces of their own. Returns those."""
+        nonlocal next_label, failed_joint
         ts = faces[f]
         new = []
         for t in ts[~keep].tolist():
-            k = labels.max() + 1
+            k = next_label
+            next_label += 1
             labels[t] = k
             faces[k], area[k] = np.array([t]), a[t]
             new.append(k)
         faces[f] = ts[keep]
         area[f] = a[faces[f]].sum()
+        failed_joint = {pair for pair in failed_joint if f not in pair}
         return new
 
     dirty = set(faces)
@@ -658,6 +694,7 @@ def _join(part, labels):
             surface.pop(f, None)
             if joined is not None:
                 surface[best] = joined
+            failed_joint = {pair for pair in failed_joint if f not in pair and best not in pair}
             again |= beside(best) | {best}
         dirty = {f for f in again if f in faces}
     return labels
@@ -834,11 +871,13 @@ def _surfaces(part, labels):
     tori it is made of, as the CAD made it, and patches for what is left."""
     p, mesh = part, part.mesh
     labels = labels.copy()
+    next_label = int(labels.max()) + 1
     surface = {}
     fine = {}  # label -> radius, of the rounds left sharp
     for tris in _groups(labels):  # one surface per connected piece: a patch can't span a gap
         for piece in _connected(p, tris)[1:]:
-            labels[piece] = labels.max() + 1
+            labels[piece] = next_label
+            next_label += 1
     for f, tris in enumerate(_groups(labels)):
         s = p.surface_of(tris) if p.areas[tris].sum() > 0.005 else None
         pieces, rest = [], tris
@@ -860,19 +899,25 @@ def _surfaces(part, labels):
         labels[tris] = -1
         fitted = []
         for k, (piece, piece_surface) in enumerate(pieces):
-            label = f if k == 0 else labels.max() + 1
+            if k == 0:
+                label = f
+            else:
+                label = next_label
+                next_label += 1
             labels[piece] = label
             surface[label] = piece_surface
             fitted.append(label)
         _absorb_leftovers(mesh, labels, tris, fitted, surface, FREEFORM)  # scraps between pieces
         left = tris[labels[tris] == -1]
         for piece in _connected_pieces(mesh, left) if len(left) else []:  # each scrap fitted on its own
-            labels[piece] = labels.max() + 1
+            label = next_label
+            next_label += 1
+            labels[piece] = label
             s = p.surface_of(piece) if len(piece) >= 4 else None
             if s is None and len(piece) >= 4:
                 s = _patch(p, piece)
-            surface[labels.max()] = s if s is not None else fit_plane(p.points(piece))
-            fitted.append(labels.max())
+            surface[label] = s if s is not None else fit_plane(p.points(piece))
+            fitted.append(label)
         _corners(p, labels, surface, fitted)
         if radius and radius <= FINE_ROUND:
             fine.update((g, radius) for g in fitted)
@@ -895,14 +940,33 @@ def _surfaces(part, labels):
 
 
 def _arc_radius(part, surface, tris):
-    """The radius of a cylinder or torus face that is a round, not a bore: it turns through
-    less than ARC, going by its area."""
+    """The radius of a cylinder or torus face that is a round, not a bore or O-ring: it
+    turns through less than ARC in angular span (and area, for cylinders)."""
     p = part
     if surface.kind == 'torus':
-        return surface.minor_radius
+        pts = p.points(tris)
+        if len(pts) < 3:
+            return 0.0
+        d = pts - surface.center
+        h = d @ surface.axis
+        rho = np.linalg.norm(d - np.outer(h, surface.axis), axis=1)
+        phi = np.sort(np.arctan2(h, rho - surface.major_radius))
+        gaps = np.diff(np.r_[phi, phi[0] + 2 * np.pi])
+        return surface.minor_radius if 2 * np.pi - gaps.max() < ARC else 0.0
     if surface.kind != 'cylinder':
         return 0.0
-    length = np.ptp(p.points(tris) @ surface.axis)
+    pts = p.points(tris)
+    if len(pts) < 3:
+        return 0.0
+    d = pts - surface.point
+    u = np.cross(surface.axis, [1.0, 0, 0] if abs(surface.axis[0]) < 0.9 else [0, 1.0, 0])
+    u /= np.linalg.norm(u)
+    v = np.cross(surface.axis, u)
+    theta = np.sort(np.arctan2(d @ v, d @ u))
+    gaps = np.diff(np.r_[theta, theta[0] + 2 * np.pi])
+    if 2 * np.pi - gaps.max() >= ARC:
+        return 0.0
+    length = np.ptp(pts @ surface.axis)
     return surface.radius if p.areas[tris].sum() < ARC * surface.radius * length else 0.0
 
 
@@ -937,10 +1001,21 @@ def _leave_sharp(part, labels, surface, fine):
         for v in corners:
             around[v].add(int(labels[t]))
     out = labels.copy()
+    removed = np.zeros(len(labels), dtype=bool)
     left_sharp = []
+    cos_crease = np.cos(np.radians(CREASE))
     for piece in _connected(p, np.flatnonzero(band)):
-        sides = sorted({labels[y] for t in piece.tolist() for y in p.neighbours[t]} - set(fine))
-        if not sides:
+        border_dots = defaultdict(list)
+        for t in piece.tolist():
+            for y in p.neighbours[t]:
+                g = int(labels[y])
+                if g not in fine:
+                    border_dots[g].append(float(p.normals[t] @ p.normals[y]))
+        all_nbrs = sorted(border_dots)
+        if not all_nbrs or any(surface[g].kind in ('freeform', 'ruled', 'torus') for g in all_nbrs):
+            continue
+        sides = [g for g in all_nbrs if np.mean(border_dots[g]) >= cos_crease]
+        if len(sides) < 2:
             continue
         radius = max(fine[f] for f in set(labels[piece].tolist()))
         left_sharp.append(radius)
@@ -964,8 +1039,10 @@ def _leave_sharp(part, labels, surface, fine):
         lost = np.isinf(d).all(axis=1)
         d[lost] = near[lost]
         np.maximum.at(reach, p.triangles[piece].ravel(), setback)
+        removed[piece] = True
         out[piece] = np.asarray(sides)[d.argmin(axis=1)]
-    _reconnect(p.mesh, out, band, surfaces=surface)
+    if removed.any():
+        _reconnect(p.mesh, out, removed, surfaces=surface)
     labels[:] = out
     return reach, tuple(left_sharp)
 

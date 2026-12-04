@@ -17,43 +17,22 @@ that are closed without saving, so no open design is modified.
 import json
 import os
 import re
+import shutil
+import tempfile
 import traceback
 
-import adsk.core
-import adsk.fusion
+try:
+    import adsk.core
+    import adsk.fusion
+except ImportError:  # offline / unit-test environments without Autodesk Fusion
+    adsk = None
 
 FORMAT = 'prismatic-fixture/1'
 CM_TO_MM = 10.0
+STL_SIZE_TOL = 0.05  # allow up to 5% chordal shrinkage on coarse low-refinement STLs
 TITLE = 'Fixture exporter'
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 FIXTURES_DIR = os.path.join(REPO_ROOT, 'fixtures')
-
-REFINEMENTS = [
-    ('low', adsk.fusion.MeshRefinementSettings.MeshRefinementLow),
-    ('medium', adsk.fusion.MeshRefinementSettings.MeshRefinementMedium),
-    ('high', adsk.fusion.MeshRefinementSettings.MeshRefinementHigh),
-]
-
-SURFACE_NAMES = {
-    adsk.core.SurfaceTypes.PlaneSurfaceType: 'plane',
-    adsk.core.SurfaceTypes.CylinderSurfaceType: 'cylinder',
-    adsk.core.SurfaceTypes.ConeSurfaceType: 'cone',
-    adsk.core.SurfaceTypes.SphereSurfaceType: 'sphere',
-    adsk.core.SurfaceTypes.TorusSurfaceType: 'torus',
-    adsk.core.SurfaceTypes.EllipticalCylinderSurfaceType: 'elliptical_cylinder',
-    adsk.core.SurfaceTypes.EllipticalConeSurfaceType: 'elliptical_cone',
-    adsk.core.SurfaceTypes.NurbsSurfaceType: 'nurbs',
-}
-
-SURFACE_CLASSES = {
-    adsk.core.SurfaceTypes.PlaneSurfaceType: adsk.core.Plane,
-    adsk.core.SurfaceTypes.CylinderSurfaceType: adsk.core.Cylinder,
-    adsk.core.SurfaceTypes.ConeSurfaceType: adsk.core.Cone,
-    adsk.core.SurfaceTypes.SphereSurfaceType: adsk.core.Sphere,
-    adsk.core.SurfaceTypes.TorusSurfaceType: adsk.core.Torus,
-    adsk.core.SurfaceTypes.EllipticalCylinderSurfaceType: adsk.core.EllipticalCylinder,
-    adsk.core.SurfaceTypes.EllipticalConeSurfaceType: adsk.core.EllipticalCone,
-}
 
 # Surface attributes to record, by kind: points and lengths are converted to mm,
 # directions and angles are stored as-is.
@@ -63,32 +42,171 @@ LENGTH_ATTRS = ('radius', 'majorRadius', 'minorRadius')
 ANGLE_ATTRS = ('halfAngle',)
 
 
+def _refinements():
+    return [
+        ('low', adsk.fusion.MeshRefinementSettings.MeshRefinementLow),
+        ('medium', adsk.fusion.MeshRefinementSettings.MeshRefinementMedium),
+        ('high', adsk.fusion.MeshRefinementSettings.MeshRefinementHigh),
+    ]
+
+
+def _surface_names():
+    return {
+        adsk.core.SurfaceTypes.PlaneSurfaceType: 'plane',
+        adsk.core.SurfaceTypes.CylinderSurfaceType: 'cylinder',
+        adsk.core.SurfaceTypes.ConeSurfaceType: 'cone',
+        adsk.core.SurfaceTypes.SphereSurfaceType: 'sphere',
+        adsk.core.SurfaceTypes.TorusSurfaceType: 'torus',
+        adsk.core.SurfaceTypes.EllipticalCylinderSurfaceType: 'elliptical_cylinder',
+        adsk.core.SurfaceTypes.EllipticalConeSurfaceType: 'elliptical_cone',
+        adsk.core.SurfaceTypes.NurbsSurfaceType: 'nurbs',
+    }
+
+
+def _surface_classes():
+    return {
+        adsk.core.SurfaceTypes.PlaneSurfaceType: adsk.core.Plane,
+        adsk.core.SurfaceTypes.CylinderSurfaceType: adsk.core.Cylinder,
+        adsk.core.SurfaceTypes.ConeSurfaceType: adsk.core.Cone,
+        adsk.core.SurfaceTypes.SphereSurfaceType: adsk.core.Sphere,
+        adsk.core.SurfaceTypes.TorusSurfaceType: adsk.core.Torus,
+        adsk.core.SurfaceTypes.EllipticalCylinderSurfaceType: adsk.core.EllipticalCylinder,
+        adsk.core.SurfaceTypes.EllipticalConeSurfaceType: adsk.core.EllipticalCone,
+    }
+
+
+def _unit_probes():
+    return (
+        (adsk.fusion.MeshUnits.MillimeterMeshUnit, 'mm'),
+        (adsk.fusion.MeshUnits.CentimeterMeshUnit, 'cm'),
+        (adsk.fusion.MeshUnits.InchMeshUnit, 'in'),
+        (adsk.fusion.MeshUnits.MeterMeshUnit, 'm'),
+    )
+
+
+def _slug(text):
+    return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_') or 'fixture'
+
+
+def detect_slug_collisions(step_files):
+    """Return {slug: [filenames...]} for any slug produced by more than one STEP filename."""
+    groups = {}
+    for filename in step_files:
+        stem = _slug(os.path.splitext(filename)[0])
+        groups.setdefault(stem, []).append(filename)
+    return {slug: files for slug, files in groups.items() if len(files) > 1}
+
+
+def assign_fixture_name(base_slug, body_index, body_count, used_names):
+    """Choose a collision-free fixture directory name and register it in `used_names`."""
+    candidate = base_slug if body_count == 1 else '{}_{}'.format(base_slug, body_index + 1)
+    if candidate not in used_names:
+        used_names.add(candidate)
+        return candidate
+    suffix = 2
+    while '{}_dup{}'.format(candidate, suffix) in used_names:
+        suffix += 1
+    unique = '{}_dup{}'.format(candidate, suffix)
+    used_names.add(unique)
+    return unique
+
+
+def _atomic_replace_dir(stage_dir, out_dir):
+    """Atomically swap `stage_dir` into `out_dir`, restoring any prior `out_dir` on failure."""
+    bak_dir = out_dir + '.bak'
+    shutil.rmtree(bak_dir, ignore_errors=True)
+    had_existing = os.path.exists(out_dir)
+    if had_existing:
+        os.rename(out_dir, bak_dir)
+    try:
+        os.rename(stage_dir, out_dir)
+    except Exception:
+        if had_existing and os.path.exists(bak_dir) and not os.path.exists(out_dir):
+            os.rename(bak_dir, out_dir)
+        raise
+    else:
+        if had_existing:
+            shutil.rmtree(bak_dir, ignore_errors=True)
+
+
 def run(context):
     app = adsk.core.Application.get()
     ui = app.userInterface
+    if not os.path.isdir(FIXTURES_DIR):
+        ui.messageBox('Fixtures directory does not exist:\n' + FIXTURES_DIR, TITLE)
+        return
+
     step_files = sorted(f for f in os.listdir(FIXTURES_DIR) if f.lower().endswith(('.step', '.stp')))
     if not step_files:
         ui.messageBox('No STEP files found in ' + FIXTURES_DIR, TITLE)
         return
 
-    report = []
+    collisions = detect_slug_collisions(step_files)
+    used_names = set()
+    summary_lines = []
+    log_lines = []
+    if collisions:
+        for slug, files in sorted(collisions.items()):
+            msg = 'Warning: slug collision "{}" for {} (disambiguating output folders)'.format(slug, ', '.join(files))
+            summary_lines.append(msg)
+            log_lines.append(msg)
+
+    ok_count = 0
+    skip_count = 0
+    fail_count = 0
+
     for filename in step_files:
         try:
             bodies = _solids_from_step(app, os.path.join(FIXTURES_DIR, filename))
             if not bodies:
-                report.append('{}: no solid bodies, skipped'.format(filename))
+                skip_count += 1
+                msg = '{}: no solid bodies, skipped'.format(filename)
+                summary_lines.append(msg)
+                log_lines.append(msg)
                 continue
             stem = _slug(os.path.splitext(filename)[0])
+            written = []
             for i, temp in enumerate(bodies):
-                name = stem if len(bodies) == 1 else '{}_{}'.format(stem, i + 1)
+                name = assign_fixture_name(stem, i, len(bodies), used_names)
                 out_dir = os.path.join(FIXTURES_DIR, name)
-                os.makedirs(out_dir, exist_ok=True)
-                source = {'step_file': filename, 'body_index': i, 'fusion_version': app.version}
-                _export_in_throwaway_doc(app, temp, out_dir, source)
-                report.append('{}: wrote {}'.format(filename, name))
-        except Exception:
-            report.append('{}: FAILED\n{}'.format(filename, traceback.format_exc()))
-    ui.messageBox('\n'.join(report), TITLE)
+                stage_dir = tempfile.mkdtemp(prefix=name + '.tmp_', dir=FIXTURES_DIR)
+                try:
+                    source = {'step_file': filename, 'body_index': i, 'fusion_version': app.version}
+                    _export_in_throwaway_doc(app, temp, stage_dir, source)
+                    _atomic_replace_dir(stage_dir, out_dir)
+                except Exception:
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    raise
+                written.append(name)
+            ok_count += 1
+            msg = '{}: wrote {}'.format(filename, ', '.join(written))
+            summary_lines.append(msg)
+            log_lines.append(msg)
+        except Exception as exc:
+            fail_count += 1
+            summary_lines.append('{}: FAILED ({})'.format(filename, exc))
+            log_lines.append('{}: FAILED\n{}'.format(filename, traceback.format_exc()))
+
+    log_path = os.path.join(FIXTURES_DIR, 'export.log')
+    try:
+        with open(log_path, 'w') as lf:
+            lf.write('\n'.join(log_lines) + '\n')
+    except OSError:
+        log_path = None
+
+    header = 'Exported {} STEP file(s), {} skipped, {} failed.'.format(ok_count, skip_count, fail_count)
+    shown = summary_lines[:20]
+    if len(summary_lines) > 20:
+        shown.append('... and {} more (see export.log)'.format(len(summary_lines) - 20))
+    footer = '\nFull log: {}'.format(log_path) if log_path else ''
+    ui.messageBox(header + '\n\n' + '\n'.join(shown) + footer, TITLE)
+
+
+def _safe_volume(body):
+    try:
+        return float(body.volume)
+    except RuntimeError:
+        return -1.0
 
 
 def _solids_from_step(app, path):
@@ -103,31 +221,48 @@ def _solids_from_step(app, path):
         raise RuntimeError('STEP import failed')
     try:
         design = adsk.fusion.Design.cast(doc.products.itemByProductType('DesignProductType'))
+        if design is None:
+            raise RuntimeError('Imported STEP document has no Design product')
         bodies = [b for comp in design.allComponents for b in comp.bRepBodies if b.isSolid]
-        bodies.sort(key=lambda b: b.volume, reverse=True)
+        bodies.sort(key=_safe_volume, reverse=True)
         tbm = adsk.fusion.TemporaryBRepManager.get()
         return [tbm.copy(b) for b in bodies]
     finally:
-        doc.close(False)
-
-
-def _slug(text):
-    return re.sub(r'[^a-z0-9]+', '_', text.lower()).strip('_') or 'fixture'
+        try:
+            doc.close(False)
+        except RuntimeError:
+            pass
 
 
 def _export_in_throwaway_doc(app, temp_body, out_dir, source):
     doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
+    if not doc:
+        raise RuntimeError('Failed to create throwaway document')
     try:
-        design = adsk.fusion.Design.cast(app.activeProduct)
+        design = adsk.fusion.Design.cast(doc.products.itemByProductType('DesignProductType'))
+        if design is None:
+            raise RuntimeError('Throwaway document has no Design product')
         design.designType = adsk.fusion.DesignTypes.ParametricDesignType
+        fum = getattr(design, 'fusionUnitsManager', None)
+        if fum is not None:
+            fum.distanceDisplayUnits = adsk.fusion.DistanceUnits.MillimeterDistanceUnits
         root = design.rootComponent
 
         base = root.features.baseFeatures.add()
-        base.startEdit()
+        editing = False
         try:
+            if base.startEdit() is False:
+                raise RuntimeError('Failed to start editing base feature')
+            editing = True
             root.bRepBodies.add(temp_body, base)
         finally:
-            base.finishEdit()
+            if editing:
+                try:
+                    base.finishEdit()
+                except RuntimeError:
+                    pass
+        if base.bodies.count == 0:
+            raise RuntimeError('Base feature produced no bodies')
         body = base.bodies.item(0)
 
         _write_json(os.path.join(out_dir, 'part.json'), {
@@ -137,7 +272,7 @@ def _export_in_throwaway_doc(app, temp_body, out_dir, source):
             'brep': _describe_brep(body),
         })
 
-        for refinement, setting in REFINEMENTS:
+        for refinement, setting in _refinements():
             stl = os.path.join(out_dir, 'mesh_{}.stl'.format(refinement))
             opts = design.exportManager.createSTLExportOptions(body, stl)
             opts.meshRefinement = setting
@@ -146,11 +281,20 @@ def _export_in_throwaway_doc(app, temp_body, out_dir, source):
             mesh, stl_units = _import_stl_matching(root, stl, body.boundingBox)
             mesh = _generate_face_groups(root, mesh)
             data = _describe_mesh(mesh)
-            data.update({'format': FORMAT, 'units': 'mm', 'refinement': refinement,
-                         'stl_units': stl_units, 'face_group_method': 'accurate', 'source': source})
+            data.update({
+                'format': FORMAT,
+                'units': 'mm',
+                'refinement': refinement,
+                'stl_units': stl_units,
+                'face_group_method': 'accurate',
+                'source': source,
+            })
             _write_json(os.path.join(out_dir, 'mesh_{}.json'.format(refinement)), data)
     finally:
-        doc.close(False)
+        try:
+            doc.close(False)
+        except RuntimeError:
+            pass
 
 
 def _generate_face_groups(root, mesh):
@@ -192,30 +336,41 @@ def _describe_mesh(mesh):
     }
 
 
+def build_face_neighbours(face_count, edge_face_lists):
+    """Build sorted neighbour index lists per face, filtering out seam self-loops (a == b)."""
+    neighbours = [set() for _ in range(face_count)]
+    for adj in edge_face_lists:
+        if len(adj) == 2 and adj[0] != adj[1]:
+            neighbours[adj[0]].add(adj[1])
+            neighbours[adj[1]].add(adj[0])
+    return [sorted(n) for n in neighbours]
+
+
 def _describe_brep(body):
     faces = [body.faces.item(i) for i in range(body.faces.count)]
     index_of = {f.tempId: i for i, f in enumerate(faces)}
+    surface_names = _surface_names()
 
     edges = []
-    neighbours = [set() for _ in faces]
+    edge_face_lists = []
     for i in range(body.edges.count):
         e = body.edges.item(i)
         adj = [index_of[e.faces.item(j).tempId] for j in range(e.faces.count)]
-        if len(adj) == 2:
-            neighbours[adj[0]].add(adj[1])
-            neighbours[adj[1]].add(adj[0])
+        edge_face_lists.append(adj)
         edges.append({'faces': adj, 'length_mm': e.length * CM_TO_MM})
+
+    neighbours = build_face_neighbours(len(faces), edge_face_lists)
 
     face_rows = []
     for i, f in enumerate(faces):
         surface = f.geometry
         face_rows.append({
             'index': i,
-            'type': SURFACE_NAMES.get(surface.surfaceType, 'other'),
+            'type': surface_names.get(surface.surfaceType, 'other'),
             'area_mm2': f.area * CM_TO_MM ** 2,
             'centroid_mm': _point_mm(f.centroid),
             'params': _surface_params(surface),
-            'neighbours': sorted(neighbours[i]),
+            'neighbours': neighbours[i],
         })
 
     bbox = body.boundingBox
@@ -230,7 +385,7 @@ def _describe_brep(body):
 
 def _surface_params(surface):
     # face.geometry may come back as the base Surface type; cast to get its attributes.
-    cast = SURFACE_CLASSES.get(surface.surfaceType)
+    cast = _surface_classes().get(surface.surfaceType)
     if cast:
         surface = cast.cast(surface) or surface
     params = {}
@@ -259,23 +414,42 @@ def _write_json(path, data):
         json.dump(data, f, separators=(',', ':'))
 
 
+def select_matching_stl_unit(ref_diag, import_fn, unit_probes, tol=STL_SIZE_TOL):
+    """Try importing an STL with each (unit_enum, name) probe until its bbox diagonal matches ref_diag.
+
+    Deletes rejected mesh bodies so the throwaway document stays clean.
+    import_fn(unit_enum) -> (mesh_obj, mesh_diag)
+    """
+    if ref_diag <= 0.0:
+        raise RuntimeError('Source body has degenerate bounding box diagonal ({})'.format(ref_diag))
+    tried = []
+    for unit_enum, name in unit_probes:
+        mesh, mesh_diag = import_fn(unit_enum)
+        ratio = mesh_diag / ref_diag
+        if abs(ratio - 1.0) <= tol:
+            return mesh, name
+        tried.append('{}: size ratio {:.4f}'.format(name, ratio))
+        if mesh is not None and hasattr(mesh, 'deleteMe'):
+            try:
+                mesh.deleteMe()
+            except RuntimeError:
+                pass
+    raise RuntimeError('imported STL does not match the source body size ({})'.format('; '.join(tried)))
+
+
 def _import_stl_matching(root, path, ref_bbox):
     """Import an STL, choosing the units that make it the same size as ref_bbox.
 
-    STL files carry no units and the exporter's choice isn't exposed in the API, so try mm
-    first and fall back to cm.
+    STL files carry no units and the exporter's choice isn't exposed in the API, so probe
+    mm, cm, in, and m until the bounding-box diagonal matches within STL_SIZE_TOL.
     """
     ref = _diagonal(ref_bbox)
-    tried = []
-    for units, name in ((adsk.fusion.MeshUnits.MillimeterMeshUnit, 'mm'),
-                        (adsk.fusion.MeshUnits.CentimeterMeshUnit, 'cm')):
+
+    def _probe(units):
         mesh = root.meshBodies.add(path, units).item(0)
-        ratio = _diagonal(mesh.boundingBox) / ref
-        if abs(ratio - 1.0) < 1e-3:
-            return mesh, name
-        tried.append('{}: size ratio {:.4f}'.format(name, ratio))
-        mesh.isLightBulbOn = False
-    raise RuntimeError('imported STL does not match the source body size ({})'.format('; '.join(tried)))
+        return mesh, _diagonal(mesh.boundingBox)
+
+    return select_matching_stl_unit(ref, _probe, _unit_probes(), tol=STL_SIZE_TOL)
 
 
 def _diagonal(bbox):

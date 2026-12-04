@@ -29,10 +29,9 @@ from collections import defaultdict
 
 import numpy as np
 
-from .freeform import EXACT
+from .freeform import EXACT, THINNEST_TUBE
 from .primitives import Cone, Cylinder, Plane, Sphere, Torus
 from .regions import connected_labels
-from .segment import Segmentation
 from .units import scaled_tolerance
 
 MIN_POINTS = 5  # section points a line or arc needs to propose a surface
@@ -50,6 +49,7 @@ def from_sections(mesh, segmentation):
     # break into runs too short to); triangles are taken within the faces' own tolerance.
     exact = scaled_tolerance(mesh.diagonal, 1e-5)
     tol = segmentation.fit_tolerance(exact)
+    max_radius = 2 * mesh.diagonal
     t = mesh.triangles
     tris_at = _lists(np.c_[t.ravel(), np.repeat(np.arange(len(t)), 3)], len(mesh.vertices))
     proposals = []  # (surface, vertices of the section run that proposed it, its sections)
@@ -61,19 +61,21 @@ def from_sections(mesh, segmentation):
                 continue
             points = mesh.vertices[chain]
             flat = np.c_[points @ u, points @ v]
-            for start, end, fit in _runs(flat, exact):
+            for start, end, fit in _runs(flat, exact, max_radius):
                 run = chain[start:end]
                 if end - start < MIN_POINTS:
                     continue
-                section = {(di, round(points[start] @ d / exact))}
+                h = float(np.mean(points[start:end] @ d))
+                section = {(di, round(h / exact))}
                 if fit[0] == 'line':
                     direction = fit[2][0] * u + fit[2][1] * v
-                    proposals.append((Plane(points[start], _unit(np.cross(direction, d))), run, section))
+                    origin = fit[1][0] * u + fit[1][1] * v + h * d
+                    proposals.append((Plane(origin, _unit(np.cross(direction, d))), run, section))
                 else:
-                    centre = fit[1][0] * u + fit[1][1] * v + (points[start] @ d) * d
+                    centre = fit[1][0] * u + fit[1][1] * v + h * d
                     proposals.append((Cylinder(centre, d, fit[2]), run, section))
-                    rings.append((fit[1], fit[2], points[start] @ d, run))
-        proposals += _revolved(mesh, d, di, rings, exact, tris_at)
+                    rings.append((fit[1], fit[2], h, run))
+        proposals += _revolved(mesh, d, di, rings, exact, tris_at, max_radius)
     return _onto_exact(mesh, _take(mesh, segmentation, proposals, tol, exact, tris_at), tol)
 
 
@@ -125,25 +127,25 @@ def _sections(mesh, d, tol):
     return chains
 
 
-def _runs(p, tol):
+def _runs(p, tol, max_radius=np.inf):
     """Split an ordered 2D polyline into runs that each fit a line or a circle within
     tol: (start, end, fit) with p[start:end] the run (neighbouring runs share their
     joining point). Each run is grown as far as it fits, by doubling then halving."""
     out, start = [], 0
     while start < len(p) - 1:
         good, step = start + 2, 1
-        while good + step <= len(p) and _fit(p[start:good + step], tol):
+        while good + step <= len(p) and _fit(p[start:good + step], tol, max_radius):
             good, step = good + step, step * 2
         while step > 1:
             step //= 2
-            if good + step <= len(p) and _fit(p[start:good + step], tol):
+            if good + step <= len(p) and _fit(p[start:good + step], tol, max_radius):
                 good += step
-        out.append((start, good, _fit(p[start:good], tol) or _line(p[start:good])))
+        out.append((start, good, _fit(p[start:good], tol, max_radius) or _line(p[start:good])))
         start = good - 1
     return out
 
 
-def _fit(p, tol):
+def _fit(p, tol, max_radius=np.inf):
     """('line', point, direction) or ('arc', centre, radius) through the points within
     tol, the line when both fit; None when neither does. An arc's points step round it
     by MAX_STEP at most, as a tessellated curve's do: the corners of separate faces can
@@ -153,12 +155,19 @@ def _fit(p, tol):
         return line
     if len(p) < 3:
         return None
-    sol = np.linalg.lstsq(np.c_[2 * p, np.ones(len(p))], (p ** 2).sum(axis=1), rcond=None)[0]
-    centre, radius = sol[:2], np.sqrt(sol[2] + sol[:2] @ sol[:2])
+    mean = p.mean(axis=0)
+    q = p - mean
+    sol = np.linalg.lstsq(np.c_[2 * q, np.ones(len(q))], (q ** 2).sum(axis=1), rcond=None)[0]
+    r2 = float(sol[2] + sol[:2] @ sol[:2])
+    if r2 <= 0.0:
+        return None
+    centre, radius = mean + sol[:2], float(np.sqrt(r2))
+    if radius > max_radius:
+        return None
     angle = np.arctan2(p[:, 1] - centre[1], p[:, 0] - centre[0])
     steps = np.abs(np.angle(np.exp(1j * np.diff(angle))))
     if np.abs(np.linalg.norm(p - centre, axis=1) - radius).max() <= tol and steps.max() <= MAX_STEP:
-        return ('arc', centre, float(radius))
+        return ('arc', centre, radius)
     return None
 
 
@@ -168,12 +177,13 @@ def _line(p):
     return ('line', centre, direction)
 
 
-def _revolved(mesh, d, di, rings, tol, tris_at):
+def _revolved(mesh, d, di, rings, tol, tris_at, max_radius=np.inf):
     """Surfaces turned about d: arcs on MIN_RINGS or more parallel sections about one
     centre are rings of them (a ring a section loop started halfway along comes as two
     arcs: they are one). Rings sharing a triangle follow each other along the profile;
     the profile, as (radius, height) per ring, splits into lines and arcs."""
     u, v = _basis(d)
+    thinnest = scaled_tolerance(mesh.diagonal, THINNEST_TUBE)
     groups = []
     for centre, radius, height, run in rings:
         for g in groups:
@@ -206,8 +216,8 @@ def _revolved(mesh, d, di, rings, tol, tris_at):
             order = _along(set(np.flatnonzero(profile == p).tolist()), touching, points)
             if len(order) < MIN_RINGS:
                 continue
-            for start, end, fit in _runs(points[order], tol):
-                surface = _turned(fit, axis_point, d, tol)
+            for start, end, fit in _runs(points[order], tol, max_radius):
+                surface = _turned(fit, axis_point, d, tol, thinnest)
                 # Any two points make a line and any three an arc: evidence needs one more.
                 if end - start >= (4 if fit[0] == 'arc' else 3) and surface is not None:
                     proposals.append((surface, np.concatenate([members[i][2] for i in order[start:end]]),
@@ -239,12 +249,16 @@ def _along(rings, touching, points):
         placed.add(nxt[0])
 
 
-def _turned(fit, axis_point, d, tol):
+def _turned(fit, axis_point, d, tol, thinnest=0.0):
     """The surface a profile line or arc (in radius, height about the axis) sweeps."""
     if fit[0] == 'arc':
         (rc, hc), r = fit[1], fit[2]
         centre = axis_point + hc * d
-        return Sphere(centre, r) if abs(rc) <= tol else Torus(centre, d, float(rc), r)
+        if abs(rc) <= tol:
+            return Sphere(centre, r)
+        if not rc > r >= thinnest:
+            return None
+        return Torus(centre, d, float(rc), r)
     point, direction = fit[1], fit[2]
     if abs(direction[1]) <= 1e-9:
         return None  # a flat ring lies in a face square to the axis: no ring sections
@@ -324,7 +338,7 @@ def _take(mesh, segmentation, proposals, tol, exact, tris_at):
             continue
         missed = tris[(own > tol) & covered[tris]]
         moved[missed] = chosen[missed]
-    return _moved(mesh, Segmentation(labels, surfaces, segmentation.noise, segmentation.reach),
+    return _moved(mesh, segmentation.with_faces(labels, surfaces),
                   moved, [surface for surface, _ in pooled], pairs)
 
 
@@ -373,7 +387,7 @@ def _moved(mesh, segmentation, moved, targets, pairs=None):
                 labels[mine] = len(surfaces)
                 surfaces.append(targets[moved[mine[0]]])
     used, labels = np.unique(labels, return_inverse=True)
-    return Segmentation(labels, [surfaces[u] for u in used], segmentation.noise, segmentation.reach)
+    return segmentation.with_faces(labels, [surfaces[u] for u in used])
 
 
 def _off(mesh, surface, tris):
@@ -416,14 +430,19 @@ def _basis(d):
 
 
 def _unit(x):
-    return x / np.linalg.norm(x)
+    x = np.asarray(x, dtype=float)
+    length = np.linalg.norm(x)
+    return np.divide(x, length, out=np.zeros_like(x), where=length > 0)
 
 
 def _signless(a, decimals):
     """A direction rounded, with the sign of its first non-zero component made positive
     (after rounding: a 45° normal's two equal components mustn't let noise choose)."""
     n = np.round(np.asarray(a, float), decimals) + 0.0
-    return tuple(n * np.sign(n[np.flatnonzero(n)[0]]))
+    nz = np.flatnonzero(n)
+    if len(nz) == 0:
+        return tuple(n)
+    return tuple(n * np.sign(n[nz[0]]))
 
 
 def _lists(pairs, n):

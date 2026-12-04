@@ -4,7 +4,9 @@ import pytest
 from prismatic import Mesh
 from prismatic.chamfers import rule_strips
 from prismatic.fixtures import load_mesh
-from prismatic.freeform import absorb_tiny_faces, fit_freeform, merge_freeform
+from prismatic.freeform import (FreeformSurface, _absorb_islands, _coordinates, _fit_grid, _unpinched,
+                                absorb_tiny_faces, fit_freeform, folds, merge_freeform)
+from prismatic.primitives import Plane, Sphere
 from prismatic.regularize import regularize
 from prismatic.segment import segment
 from prismatic.topology import build_topology
@@ -81,3 +83,71 @@ def test_clean_parts_are_left_alone(name):
     seg = rule_strips(mesh, regularize(mesh, segment(mesh)))
     out = absorb_tiny_faces(mesh, merge_freeform(mesh, seg))
     assert len(out.surfaces) == len(seg.surfaces)
+
+
+def test_folds_and_normal_and_sphere_pole_degenerate_guards():
+    # Collapsed surface (all control points identical) -> folds() returns True, _normal() finite zero.
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    flat = FreeformSurface(np.zeros((4, 4, 3)), knots, knots)
+    assert folds(flat)
+    n = flat.normal_at(np.array([[0.0, 0.0, 0.0]]))
+    assert np.allclose(n, 0.0)
+
+    # Symmetric antipodal points on a sphere -> d.mean() == 0; _coordinates() must not NaN.
+    s = Sphere(np.zeros(3), 5.0)
+    pts = np.array([[5.0, 0, 0], [-5.0, 0, 0], [0, 5.0, 0], [0, -5.0, 0], [0, 0, 5.0], [0, 0, -5.0]])
+    uv = _coordinates(s, pts)
+    assert np.isfinite(uv).all()
+
+
+def test_unpinched_splits_fans_and_keeps_largest_fan():
+    # 6 triangles meeting at central vertex 0; label 0 owns a large 3-tri fan and a tiny 1-tri
+    # pinched fan on the opposite side; label 1 owns the 2 triangles separating them.
+    ang = np.array([0.0, 0.8, 1.6, 2.4, 3.1, 3.2, 4.7])
+    verts = np.vstack([[0.0, 0.0, 0.0], np.c_[np.cos(ang), np.sin(ang), np.zeros(len(ang))]])
+    tris = np.array([[0, 1 + i, 1 + (i + 1) % len(ang)] for i in range(len(ang))])
+    # Label 0: tris 0, 1, 2 (big fan) and tri 4 (tiny pinched fan). Label 1: tris 3, 5, 6.
+    labels = np.array([0, 0, 0, 1, 0, 1, 1])
+    surfaces = [Plane(np.zeros(3), np.array([0, 0, 1.0])), Plane(np.zeros(3), np.array([0, 0, 1.0]))]
+    out = _unpinched(Mesh(verts, tris), labels, surfaces)
+    # Only the tiny pinched fan (tri 4) is reassigned; the large fan (0, 1, 2) stays label 0!
+    assert (out[:3] == 0).all()
+    assert out[4] == 1
+
+
+def test_absorb_islands_skips_non_exact_faces():
+    knots = np.array([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    ff = FreeformSurface(np.zeros((4, 4, 3)), knots, knots)
+    pl = Plane(np.zeros(3), np.array([0.0, 0.0, 1.0]))
+    surfaces = [pl, pl, ff]
+    group = np.array([0, 0, 2])
+    angle = {(0, 2): 2.0, (1, 2): 2.0}
+    _absorb_islands(group, angle, surfaces)
+    assert group[2] == 2  # Freeform face must NOT be absorbed into exact slice group
+
+
+def test_fit_grid_normal_equations_matches_smooth_patch():
+    g = np.linspace(0, 1, 15)
+    uu, vv = np.meshgrid(g, g, indexing='ij')
+    uv = np.c_[uu.ravel(), vv.ravel()]
+    pts = np.c_[10 * uv[:, 0], 10 * uv[:, 1], np.sin(np.pi * uv[:, 0]) * np.sin(np.pi * uv[:, 1])]
+    surf = _fit_grid(pts, uv, 6, 6, 1e-3)
+    assert surf.distance(pts).max() < 5e-3
+
+
+def test_fit_grid_far_from_origin_and_sparse_l_shaped_domain():
+    # Far-from-origin translation must not lose precision in normal equations.
+    g = np.linspace(0, 1, 15)
+    uu, vv = np.meshgrid(g, g, indexing='ij')
+    uv = np.c_[uu.ravel(), vv.ravel()]
+    offset = np.array([1e5, 1e5, 1e5])
+    pts = offset + np.c_[10 * uv[:, 0], 10 * uv[:, 1], np.sin(np.pi * uv[:, 0]) * np.sin(np.pi * uv[:, 1])]
+    surf = _fit_grid(pts, uv, 6, 6, 1e-3)
+    assert np.isfinite(surf.control).all()
+    assert surf.distance(pts).max() < 5e-3
+
+    # L-shaped domain with tiny smoothing triggers Cholesky conditioning fallback to centered lstsq.
+    mask = (uv[:, 0] < 0.5) | (uv[:, 1] < 0.5)
+    surf_l = _fit_grid(pts[mask], uv[mask], 8, 8, 1e-7)
+    assert np.isfinite(surf_l.control).all()
+    assert surf_l.distance(pts[mask]).max() < 5e-3

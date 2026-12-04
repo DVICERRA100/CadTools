@@ -3,8 +3,10 @@ import pytest
 
 from prismatic.check import check
 from prismatic.fixtures import fixture_dirs, load_mesh
+from prismatic.primitives import Plane
 from prismatic.segment import segment
-from prismatic.topology import Arc, Line, boundary_loops, build_topology
+from prismatic.topology import (Arc, Line, _arc, _forward, _off_line, _spline, _without_islands,
+                                boundary_loops, build_topology)
 from test_mesh import cube
 from test_segment import REPO_FIXTURES, prism
 
@@ -79,3 +81,54 @@ def test_fixture_topology_is_closed_and_exact(fixture):
     assert not set(problems) & {'loop gap', 'edge not used once each way'}
     swing = max((size for _, size in problems.get('curve swings off its samples', [])), default=0.0)
     assert swing < MAX_EDGE_ERROR.get(fixture.name, 2e-4) * mesh.diagonal
+
+
+def test_forward_preserves_small_loops_and_wide_open_arcs():
+    # 5-point closed loop (4 edges): must not be wiped out.
+    a = np.linspace(0, 2 * np.pi, 5)
+    loop5 = np.c_[np.cos(a), np.sin(a), np.zeros(5)]
+    loop5[-1] = loop5[0]
+    assert len(_forward(loop5)) == 5
+
+    # 270-degree open arc with 9 points: must keep interior points.
+    b = np.linspace(0, 1.5 * np.pi, 9)
+    arc270 = np.c_[5 * np.cos(b), 5 * np.sin(b), np.zeros(9)]
+    out = _forward(arc270)
+    assert len(out) == 9
+
+
+def test_spline_drops_near_duplicate_trailing_points_and_off_line_zero_span():
+    # Near-duplicate right before last point must be dropped without singular fit.
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [2.0, 1.0, 0.0],
+                    [3.0 - 1e-9, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    sp = _spline(pts)
+    assert np.allclose(sp.at(0.0)[0], pts[0], atol=1e-6)
+    assert np.allclose(sp.at(1.0)[0], pts[-1], atol=1e-6)
+
+    # Identical endpoints in _off_line must not produce NaN.
+    d = _off_line(pts, pts[0], pts[0])
+    assert np.isfinite(d) and d > 2.5
+
+
+def test_arc_full_circle_orientation_from_total_swept_area():
+    # CCW circle in XY plane, with sample[1] perturbed slightly backward along the circle so
+    # single-step samples[0] -> samples[1] points CW while total swept area stays CCW.
+    a = np.linspace(0, 2 * np.pi, 25)
+    pts = np.c_[5 * np.cos(a), 5 * np.sin(a), np.zeros_like(a)]
+    pts[1] = np.array([5 * np.cos(-0.01), 5 * np.sin(-0.01), 0.0])
+    pts[-1] = pts[0]
+    arc = _arc(pts, closed=True, tol=1e-3, max_radius=100.0)
+    assert arc is not None and arc.normal[2] > 0.99
+
+
+def test_without_islands_preserves_large_non_coplanar_island():
+    # A 10x10 cube where face 0 has two disconnected pieces: one at z=0 (large) and one
+    # on a raised boss at z=10 (large, surrounded only by another label). The raised piece
+    # does NOT lie on the surrounding plane and must NOT be swallowed.
+    m = cube()
+    # Suppose tris 0,1 (z=0) and tris 2,3 (z=10) share label 0, while all side walls are label 1.
+    labels = np.array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1])
+    surfaces = [Plane(np.zeros(3), np.array([0, 0, -1.0])),
+                Plane(np.zeros(3), np.array([0, -1.0, 0]))]
+    out = _without_islands(m, labels, surfaces, tiny=1.0, fit_tol=0.05)
+    assert (out[2:4] == 0).all()

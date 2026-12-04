@@ -55,13 +55,23 @@ class Mesh:
         points just either side of a cell boundary may stay separate; pick a tolerance well
         above the expected jitter and well below the smallest feature.
         """
+        if not np.isfinite(tolerance_mm) or tolerance_mm <= 0:
+            raise ValueError('tolerance_mm must be positive and finite')
         keys = np.round(self.vertices / tolerance_mm).astype(np.int64)
         _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
         inverse = inverse.reshape(-1)
         tris = inverse[self.triangles]
         keep = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
+        tris = tris[keep]
         groups = self.face_groups[keep] if self.face_groups is not None else None
-        return Mesh(self.vertices[first], tris[keep], groups)
+        verts = self.vertices[first]
+        if len(tris):
+            used, remap = np.unique(tris, return_inverse=True)
+            verts = verts[used]
+            tris = remap.reshape(-1, 3)
+        else:
+            verts = verts[:0]
+        return Mesh(verts, tris, groups)
 
     def volume(self):
         """Enclosed volume in mm³, for a closed mesh with outward-facing triangles."""
@@ -71,12 +81,34 @@ class Mesh:
     def adjacent_triangles(self):
         """(K, 2) pairs of triangles that share an edge."""
         t = self.triangles
+        if len(t) == 0:
+            return np.zeros((0, 2), dtype=np.int64)
         edges = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1)
         owner = np.tile(np.arange(len(t)), 3)
         order = np.lexsort((edges[:, 1], edges[:, 0]))
         edges, owner = edges[order], owner[order]
         same = np.all(edges[1:] == edges[:-1], axis=1)
-        return np.stack([owner[:-1][same], owner[1:][same]], axis=1)
+        if not (len(same) >= 2 and (same[:-1] & same[1:]).any()):
+            a, b = owner[:-1][same], owner[1:][same]
+            diff = a != b
+            return np.stack([a[diff], b[diff]], axis=1)
+        starts = np.r_[0, np.flatnonzero(~same) + 1]
+        ends = np.r_[starts[1:], len(edges)]
+        counts = ends - starts
+        twos = starts[counts == 2]
+        a2, b2 = owner[twos], owner[twos + 1]
+        diff2 = a2 != b2
+        extra = []
+        for s, e in zip(starts[counts > 2].tolist(), ends[counts > 2].tolist()):
+            grp = owner[s:e]
+            for i in range(len(grp)):
+                for j in range(i + 1, len(grp)):
+                    if grp[i] != grp[j]:
+                        extra.append((grp[i], grp[j]))
+        base = np.stack([a2[diff2], b2[diff2]], axis=1)
+        if not extra:
+            return base
+        return np.vstack([base, np.array(extra, dtype=np.int64)])
 
     def group_triangles(self, label):
         """Indices of the triangles carrying a face-group label."""

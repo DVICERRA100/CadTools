@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .primitives import fit_curved, fit_plane, refine
+from .primitives import fit_curved, fit_plane, fit_sphere, refine
 from .units import scaled_tolerance
 
 MIN_CURVED_PATCHES = 3
@@ -45,6 +45,10 @@ class Segmentation:
     def fit_tolerance(self, tol):
         """tol, or the export's scatter allowance where that is larger."""
         return max(tol, NOISE_FACTOR * self.noise)
+
+    def with_faces(self, labels, surfaces):
+        """Copy with new face labels and surfaces, preserving noise/reach/left_sharp."""
+        return Segmentation(labels, surfaces, self.noise, self.reach, self.left_sharp)
 
 
 def segment(mesh, tol=None, max_facet_angle=30.0):
@@ -87,6 +91,8 @@ def segment(mesh, tol=None, max_facet_angle=30.0):
         points = mesh.vertices[np.unique(mesh.triangles[labels == label])]
         if s.kind == 'plane':
             s = fit_plane(points)
+        elif s.kind == 'sphere':
+            s = fit_sphere(points)
         elif s.kind in ('cylinder', 'cone'):
             s = refine(s, points, iterations=50)
         final.append(s)
@@ -118,7 +124,8 @@ def _merge_neighbours(mesh, labels, surfaces, areas, normals, centres, tol, roun
     cos_max = np.cos(np.radians(MERGE_ANGLE))
     for _ in range(rounds):
         area = np.bincount(labels, weights=areas, minlength=len(surfaces))
-        touching = Counter(tuple(sorted(ab)) for ab in labels[pairs].tolist() if ab[0] != ab[1])
+        cross = labels[pairs[:, 0]] != labels[pairs[:, 1]]
+        touching = Counter(tuple(sorted(ab)) for ab in labels[pairs[cross]].tolist())
         merged = set()
         for a, b in sorted(touching, key=lambda ab: min(area[ab[0]], area[ab[1]])):
             if a in merged or b in merged:
@@ -135,6 +142,8 @@ def _merge_neighbours(mesh, labels, surfaces, areas, normals, centres, tol, roun
             if area[small] > within ** 2 * 100 and (facing * areas[tris]).sum() / areas[tris].sum() < cos_max:
                 continue
             labels[tris] = big
+            area[big] += area[small]
+            area[small] = 0.0
             merged.add(small)
         if not merged:
             break
@@ -147,22 +156,33 @@ def _merge_regions(vertices, patches, neighbours, region_of, surfaces, tol, max_
     Growth is greedy: a short arc gives a shaky first fit, so one cylinder can end up as
     several regions, each started before the others claimed their patches.
     """
+    members_of = {}
+    for p in range(len(patches)):
+        members_of.setdefault(int(region_of[p]), []).append(p)
+    failed = set()
     merged = True
     while merged:
         merged = False
-        pairs = {tuple(sorted((region_of[p], region_of[q])))
+        pairs = {tuple(sorted((int(region_of[p]), int(region_of[q]))))
                  for p in range(len(patches)) for q in neighbours[p]}
         for a, b in sorted(pairs):
-            if a == b or not (region_of == a).any() or not (region_of == b).any():
+            if a == b or (a, b) in failed or a not in members_of or b not in members_of:
                 continue
-            members = np.flatnonzero((region_of == a) | (region_of == b)).tolist()
+            members = members_of[a] + members_of[b]
             if len(members) < MIN_CURVED_PATCHES:
+                failed.add((a, b))
                 continue
             surface = _fit(vertices, patches, members, tol, max_radius)
             if surface is not None:
-                region_of[region_of == b] = a
+                for p in members_of[b]:
+                    region_of[p] = a
+                members_of[a] = members
+                del members_of[b]
                 surfaces[a] = surface
+                failed = {pair for pair in failed if a not in pair and b not in pair}
                 merged = True
+            else:
+                failed.add((a, b))
 
 
 def _flat_patches(mesh, normals, tol, drift=3.0):

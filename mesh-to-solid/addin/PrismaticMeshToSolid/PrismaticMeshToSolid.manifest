@@ -4,7 +4,7 @@
     "id": "2a442f29-9783-4d37-9a4a-4ac50f2cac27",
     "author": "Dean Vicerra",
     "description": {
-        "": "Converts a mesh of a CAD part into an exact solid: planes, cylinders, cones and spheres."
+        "": "Converts a mesh of a CAD part into an exact solid: planes, cylinders, cones, spheres, tori, ruled and freeform faces, with parametric fillets and chamfers."
     },
     "version": "0.0.1",
     "runOnStartup": false,

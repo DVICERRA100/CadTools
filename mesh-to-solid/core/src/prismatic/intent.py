@@ -21,7 +21,6 @@ import numpy as np
 from .freeform import SLICE, THINNEST_TUBE, FreeformSurface, _refit, _split_disconnected, absorb_tiny_faces, intent_tolerance, scatter
 from .primitives import Cone, Cylinder, Plane, Sphere, Torus, fit_plane, fit_sphere, fit_torus
 from .ruled import RuledSurface
-from .segment import Segmentation
 from .units import scaled_tolerance
 
 MIRROR_SHARE = 0.85  # share of the surface that must mirror onto the part for a mirror plane
@@ -89,7 +88,7 @@ def merge_neighbours(mesh, segmentation):
                     grown = True
                     break
     used, labels = np.unique(labels, return_inverse=True)
-    return Segmentation(labels, [surfaces[u] for u in used], segmentation.noise)
+    return segmentation.with_faces(labels, [surfaces[u] for u in used])
 
 
 def prefer_planes(mesh, segmentation):
@@ -101,7 +100,7 @@ def prefer_planes(mesh, segmentation):
         if s.kind in CURVED:
             points = mesh.vertices[np.unique(mesh.triangles[segmentation.labels == i])]
             surfaces[i] = _simplest(s, points, margin)
-    return Segmentation(segmentation.labels, surfaces, segmentation.noise)
+    return segmentation.with_faces(segmentation.labels, surfaces)
 
 
 def _simplest(surface, points, margin):
@@ -165,7 +164,7 @@ def symmetrize(mesh, segmentation):
     used, out = np.unique(out, return_inverse=True)
     every = [every[u] for u in used]
     out = _split_disconnected(mesh, out, every)
-    return absorb_tiny_faces(mesh, Segmentation(out, every, segmentation.noise))
+    return absorb_tiny_faces(mesh, segmentation.with_faces(out, every))
 
 
 def mirror_plane(mesh, segmentation):
