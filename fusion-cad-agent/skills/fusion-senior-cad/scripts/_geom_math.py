@@ -136,8 +136,12 @@ def is_cots_occ(occ) -> bool:
         try:
             comp = getattr(cur, "component", None)
             attrs = getattr(comp, "attributes", None)
-            if attrs is not None and attrs.itemByName("fusion_senior_cad", "local_cots_fallback") is not None:
-                return True
+            if attrs is not None:
+                if attrs.itemByName("senior_cad", "local_cots_fallback") is not None:
+                    return True
+                role = attrs.itemByName("senior_cad", "component_role")
+                if role is not None and str(getattr(role, "value", "")).strip() == "local_cots_fallback":
+                    return True
         except Exception:
             pass
         try:
@@ -282,8 +286,11 @@ def compute_clean_fingerprint_from_records(
             continue
         if r.get("is_visible") is False:
             continue
-        bname = str(r.get("name") or r.get("body_name") or "").upper()
-        if bname.startswith("REF_") or bname.startswith("KEEP_OUT_"):
+        raw_name = r.get("name") or r.get("body_name")
+        if not raw_name and r.get("path"):
+            raw_name = str(r["path"]).rsplit("/", 1)[-1]
+        bname = str(raw_name or "").upper()
+        if bname.startswith(("REF_", "KEEP_OUT_", "ENV_", "SRF_")):
             continue
         filtered.append(r)
         v = r.get("volume_mm3")

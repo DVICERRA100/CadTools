@@ -36,7 +36,7 @@ def run(_context: str):
 
 ## 2. Exact `cad_sdk` & `shape2d` Typed Signature & Return-Contract Card
 
-*(Auto-verified against `cad_sdk.py` in `tests/test_cad_toolchain.py` — **do NOT `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds**; this card is the authoritative API contract.)*
+*(Auto-verified against `cad_sdk.py` in `tests/test_contracts.py` — **do NOT `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds**; this card is the authoritative API contract.)*
 
 ```python
 # Session, Checkpoints, Brief, Parameters, Lookups, Components & Materials
@@ -140,13 +140,15 @@ audit_design.forensic_triage(design, report=None) -> dict   # CLEAN | SURGICAL_R
 ```
 
 ### Composite Verb Return Contracts (Zero Source-File Grep Needed)
-- **`compile_part()` returns:** `{verdict, part, elapsed_s, material, grouped, ops_completed, ops_total, failed_op: {name, error, rolled_back_count}|None, bbox_error, gate}`
-- **`verify_part_gate()` returns:** `{verdict, elapsed_s, part_names, missing_vol_mm3, extra_vol_mm3, hausdorff_mm, material_mismatches, missing_threads, neighbor_interferences, dfm_findings, coaxial_misalignments, unconstrained_sketches, unhealthy_features, reasons, defects: [{..., blueprint_hint}]}`
+- **`compile_part()` returns:** `{verdict, part, elapsed_s, material, grouped, group_error, ops_completed, ops_total, failed_op: {name, error, rolled_back_count}|None, bbox_error, gate}`
+- **`verify_part_gate()` returns:**
+  - *Cleanup (`packet_or_path` supplied, delegates to `verify_part_parity()`):* `{verdict, elapsed_s, part_names, missing_vol_mm3, extra_vol_mm3, hausdorff_mm, material_mismatches, missing_threads, neighbor_interferences, dfm_findings, coaxial_misalignments, unconstrained_sketches, unhealthy_features, reasons, warnings, defects: [{..., blueprint_hint}]}`
+  - *Greenfield (`packet_or_path=None`):* `{verdict, mode: "greenfield", elapsed_s, part_names, unconstrained_sketches, unhealthy_features, material_mismatches, neighbor_interferences, dfm_findings, coaxial_misalignments, reasons}`
 - **`full_signoff_bundle()` returns:** `{verdict, elapsed_s, clean_fingerprint, fail_reasons, failures, stress_test, kinematic_sweep: {status, joint, worst_clearance_mm, poses: [...]}, audit_counts, clearance_checks, dfm_findings, verified_hardware_fits_count, suspicious_fit_candidates, brief_material_mismatches, coaxial_alignment, custom_materials_mass, parity_summary, artifacts: {composite_sheet_path, triptych_path, full_json_path}}`
 
 ## 3. Native Fusion MCP Tools (Call Directly — Don't Script in Python!)
 
-- **One-call Stage 5 sign-off bundle (default):** Call `res = sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path="/tmp/cad_parity_baseline/forensic_packet.json", triptych_path="/tmp/parity_triptych.jpg", stress_deltas={...}); print(json.dumps(res, indent=2))` — runs **1 unified body/interference collection**, stress test, moving-only 5-pose kinematic sweep, `audit_design.audit`, `cad_parity.verify_cad_parity` (when `parity_packet_path` given), 2×2 composite sheet + C-speed pixel-locked parity triptych, and caches the full JSON bundle with a matching `clean_fingerprint` for zero-rework review handoff (**1 Fusion call + 1–2 `Read` calls**).
+- **One-call Stage 5 sign-off bundle (default):** Call `res = sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path="/tmp/cad_parity_baseline/spec_packet.json", triptych_path="/tmp/parity_triptych.jpg", stress_deltas={...}); print(json.dumps(res, indent=2))` — runs **1 unified body/interference collection**, stress test, moving-only 5-pose kinematic sweep, `audit_design.audit`, `cad_parity.verify_cad_parity` (when `parity_packet_path` given), 2×2 composite sheet + C-speed pixel-locked parity triptych, and caches the full JSON bundle with a matching `clean_fingerprint` for zero-rework review handoff (**1 Fusion call + 1–2 `Read` calls**).
 - **Mid-build visual check (when needed):** Call `sdk.capture_contact_sheet("/tmp/stage_sheet.jpg", up_axis=..., views=("iso", "top"))` (~50 ms in-process via macOS CoreGraphics), or `fusion_mcp_read(queryType="screenshot", direction="iso-top-right"|"iso-bottom-left"|"front"|"top"|"right", width=640, height=640)` for a single quick angle with zero temp files.
 - **Exact Fusion SDK docs:** Call `fusion_mcp_read(queryType="apiDocumentation", filter="adsk.fusion.<Class>", searchPattern="...")` before calling any unfamiliar API—local, instant, and version-exact.
 - **Open-dialog diagnostics & COTS search:** Call `fusion_mcp_read(queryType="activeCommand")` if a mutating script fails due to an open dialog, and `fusion_mcp_read(queryType="document", operation="open"|"search")` for tab/COTS discovery.

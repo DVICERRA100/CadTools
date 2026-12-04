@@ -16,7 +16,7 @@ import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from _geom_math import bboxes_overlap, is_cots_occ
+from _geom_math import is_cots_occ
 
 try:
     import adsk.core
@@ -41,9 +41,23 @@ class CheckpointResult:
 def _rollback_timeline_range(design, target_count: int) -> int:
     """
     Roll back ONLY timeline items added after `target_count` (preserving all earlier features!).
+    Prefers Fusion's atomic `markerPosition` + `deleteAllAfterMarker()` when available,
+    falling back to tail deletion for lightweight test doubles.
     Returns the number of deleted timeline items.
     """
     tl = design.timeline
+    start_count = int(tl.count)
+    if start_count <= target_count:
+        return 0
+    if hasattr(tl, "deleteAllAfterMarker") and hasattr(tl, "markerPosition"):
+        try:
+            tl.markerPosition = int(target_count)
+            tl.deleteAllAfterMarker()
+            after = int(tl.count)
+            if after < start_count:
+                return start_count - after
+        except Exception:
+            pass
     cur = int(tl.count)
     deleted = 0
     while cur > target_count:
@@ -125,10 +139,24 @@ def match_cots_to_hosts(
     host_names = {h["name"] for h in host_records}
     host_by_comp = {str(h.get("component") or h["name"]).lower(): h["name"] for h in host_records}
 
-    # Pre-index coaxial partners
+    # Pre-index coaxial partners (supports both string names and dict member records from cad_parity)
     coax_partners: Dict[str, List[str]] = {}
     for st in (coaxial_stacks or []):
-        members = [str(m) for m in (st.get("parts") or st.get("members") or [])]
+        raw_members = st.get("parts") or st.get("members") or []
+        members: List[str] = []
+        for m in raw_members:
+            if isinstance(m, dict):
+                tok = str(m.get("body") or m.get("component") or m.get("name") or "").strip()
+                if tok:
+                    members.append(tok)
+                    # Also include leaf segment if path-like ("Top/Comp/Body")
+                    if "/" in tok:
+                        members.append(tok.split("/")[0])
+                        members.append(tok.rsplit("/", 1)[0].rsplit("/", 1)[-1])
+            elif m is not None:
+                tok = str(m).strip()
+                if tok:
+                    members.append(tok)
         for m in members:
             coax_partners.setdefault(m.lower(), []).extend(members)
 
@@ -217,9 +245,19 @@ def partition_moving_occurrences(
                 queue.append(v)
 
     moving_set = all_set - static_set
-    # If nothing was grounded, conservatively treat all endpoints of non-rigid edges as moving
+    # If nothing was grounded, BFS from non-rigid endpoints across rigid edges so rigidly attached
+    # hardware/fasteners on moving links stay in `moving_set`!
     if not static_set and non_rigid_edges:
         moving_set = {x for pair in non_rigid_edges for x in pair if x in all_set}
+        m_queue = list(moving_set)
+        m_qi = 0
+        while m_qi < len(m_queue):
+            u = m_queue[m_qi]
+            m_qi += 1
+            for v in adj.get(u, ()):
+                if v not in moving_set:
+                    moving_set.add(v)
+                    m_queue.append(v)
         static_set = all_set - moving_set
     return static_set, moving_set
 
@@ -268,6 +306,7 @@ def compile_part(
     tl_start = int(design.timeline.count)
 
     occ = spec.get("existing_occ")
+    created_new_occ = occ is None
     if occ is None:
         occ = sdk.create_component(root, name)
     comp = occ.component
@@ -307,11 +346,19 @@ def compile_part(
                             plane = comp.xYConstructionPlane
                     sk = sdk.sketch_on_face(comp, plane, f"SK_{op_name}")
                     prof = sdk.compose_sketch_profiles(sk, op_spec["shape"], design=design)
+                    b_cur = _primary_body()
+                    op_kind = op_spec.get("operation", "new" if b_cur is None else "join")
+                    p_bodies = op_spec.get("participant_bodies")
+                    if p_bodies is None and str(op_kind).lower() == "cut":
+                        if b_cur is None:
+                            raise RuntimeError(f"compile_part op '{op_name}': cut extrude requires an existing solid body.")
+                        p_bodies = [b_cur]
                     feat = sdk.extrude_distance(
                         comp,
                         prof,
                         op_spec["distance"],
-                        operation=op_spec.get("operation", "new" if _primary_body() is None else "join"),
+                        operation=op_kind,
+                        participant_bodies=p_bodies,
                         name=op_name,
                         direction=op_spec.get("direction"),
                         start_offset_expr=op_spec.get("start_offset_expr"),
@@ -320,6 +367,8 @@ def compile_part(
                     ctx["features"][op_name] = feat
                 elif kind in ("holes", "counterbored_holes", "tapped_holes"):
                     b = _primary_body()
+                    if b is None and op_spec.get("participant_bodies") is None:
+                        raise RuntimeError(f"compile_part op '{op_name}': '{kind}' requires an existing solid body.")
                     face = op_spec.get("face")
                     if face is None and b is not None:
                         face = sdk.find_planar_face(
@@ -331,9 +380,15 @@ def compile_part(
                     sk = sdk.sketch_on_face(comp, face, f"SK_{op_name}")
                     pts = sdk.add_hole_points(sk, op_spec["points"], design=design)
                     sdk.finish_sketch(sk)
+                    p_bodies = op_spec.get("participant_bodies") or ([b] if b is not None else None)
                     if kind == "holes":
                         feat = sdk.add_simple_holes(
-                            comp, pts, op_spec["dia"], depth_expr=op_spec.get("depth"), name=op_name
+                            comp,
+                            pts,
+                            op_spec["dia"],
+                            depth_expr=op_spec.get("depth"),
+                            participant_bodies=p_bodies,
+                            name=op_name,
                         )
                     elif kind == "counterbored_holes":
                         feat = sdk.add_counterbored_holes(
@@ -343,6 +398,7 @@ def compile_part(
                             op_spec["cb_dia"],
                             op_spec["cb_depth"],
                             depth_expr=op_spec.get("depth"),
+                            participant_bodies=p_bodies,
                             name=op_name,
                         )
                     else:
@@ -353,6 +409,7 @@ def compile_part(
                             depth_expr=op_spec.get("depth"),
                             thread_class=op_spec.get("thread_class", "6H"),
                             is_modeled=bool(op_spec.get("is_modeled", False)),
+                            participant_bodies=p_bodies,
                             name=op_name,
                         )
                     ctx["features"][op_name] = feat
@@ -393,10 +450,14 @@ def compile_part(
             failed_op = op_results[-1]
             break
 
-    # Assign calibrated material immediately (even on partial commit if specified)
+    # If 0 ops succeeded on a newly created component, roll back the empty component so no orphan shell lingers
+    if failed_op is not None and created_new_occ and not any(r["ok"] for r in op_results):
+        _rollback_timeline_range(design, tl_start)
+
+    # Assign calibrated material immediately (only if at least one op succeeded or existing_occ had geometry)
     mat_assigned = None
     mat_spec = spec.get("material")
-    if mat_spec:
+    if mat_spec and (any(r["ok"] for r in op_results) or not created_new_occ):
         if isinstance(mat_spec, dict):
             mat_assigned = sdk.assign_material(
                 comp,
@@ -412,7 +473,9 @@ def compile_part(
     bbox_err = None
     if failed_op is None and spec.get("assert_bbox") is not None:
         b = _primary_body()
-        if b is not None:
+        if b is None:
+            bbox_err = f"assert_bbox failed: component '{name}' produced 0 visible solid bodies."
+        else:
             mn, mx = spec["assert_bbox"][0], spec["assert_bbox"][1]
             tol = spec["assert_bbox"][2] if len(spec["assert_bbox"]) > 2 else 0.25
             try:
@@ -423,12 +486,14 @@ def compile_part(
     # Collapse timeline group whenever >= 2 timeline items were created
     tl_end = int(design.timeline.count) - 1
     grouped = False
+    group_error = None
     if tl_end - tl_start >= 1:
         try:
             sdk.safe_group_timeline(design, tl_start, tl_end, group_name, collapse=True)
             grouped = True
-        except Exception:
+        except Exception as exc:
             grouped = False
+            group_error = str(exc)
 
     # Inline shift-left per-part micro-gate when all ops succeeded
     gate_res = None
@@ -447,6 +512,7 @@ def compile_part(
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "material": mat_assigned,
         "grouped": grouped,
+        "group_error": group_error,
         "ops_completed": sum(1 for r in op_results if r["ok"]),
         "ops_total": len(spec.get("ops", [])),
         "failed_op": failed_op,
@@ -473,6 +539,9 @@ def anchor_rehydrated_cots(
     """
     import cad_sdk as sdk
 
+    if mode != "as_built_rigid":
+        raise ValueError(f"anchor_rehydrated_cots(): unsupported mode={mode!r}; only 'as_built_rigid' is supported.")
+
     design = root.parentDesign
     tl_start = int(design.timeline.count)
 
@@ -482,6 +551,7 @@ def anchor_rehydrated_cots(
     for i in range(root.occurrences.count):
         o = root.occurrences.item(i)
         occ_by_name[o.name] = o
+        occ_by_name.setdefault(o.component.name, o)
         if not o.isVisible or not o.isLightBulbOn:
             continue
         if not is_cots_occ(o):
@@ -551,12 +621,14 @@ def rig_joints_from_packet(
     *,
     occ_name_map: Optional[Dict[str, str]] = None,
     group_name: str = "Assembly Joints",
+    max_bore_dist_mm: float = 1.0,
 ) -> dict:
     """
     1-Call Packet-Driven Kinematic Joint Rigger:
-    Reads `packet["kinematic_joints"]`, resolves circular bore `BRepEdge`s near each baseline
-    joint's `origin_mm` and `axis`, automatically converts closed 4-bar loops to
-    `3x Revolute + 1x Cylindrical`, applies exact motion limits, and collapses `group_name`.
+    Reads `packet["kinematic_joints"]` (canonical `cad_parity` schema: `motion`/`motion_type`,
+    `occ_one`/`occ1`, `occ_two`/`occ2`, `limits_deg["min"]`/`["max"]` or `min_deg`/`max_deg`),
+    resolves circular bore `BRepEdge`s within `max_bore_dist_mm` of each baseline joint's
+    `origin_mm` and `axis`, applies exact motion limits, and collapses `group_name`.
     """
     import cad_sdk as sdk
 
@@ -571,14 +643,33 @@ def rig_joints_from_packet(
     nmap = dict(occ_name_map or {})
 
     occ_lookup = {}
+    all_occs = getattr(root, "allOccurrences", None)
+    if all_occs is not None:
+        for i in range(all_occs.count):
+            o = all_occs.item(i)
+            fp = getattr(o, "fullPathName", None)
+            if fp:
+                occ_lookup[fp] = o
+            occ_lookup.setdefault(o.name, o)
+            occ_lookup.setdefault(o.component.name, o)
     for i in range(root.occurrences.count):
         o = root.occurrences.item(i)
         occ_lookup[o.name] = o
         occ_lookup[o.component.name] = o
+        fp = getattr(o, "fullPathName", None)
+        if fp:
+            occ_lookup[fp] = o
 
     def _resolve_occ(raw_name: str):
+        if not raw_name:
+            return None
         mapped = nmap.get(raw_name, raw_name)
-        return occ_lookup.get(mapped) or occ_lookup.get(str(mapped).split(":")[0])
+        return (
+            occ_lookup.get(mapped)
+            or occ_lookup.get(str(mapped).split(":")[0])
+            or occ_lookup.get(str(mapped).rsplit("+", 1)[-1])
+            or occ_lookup.get(str(mapped).rsplit("+", 1)[-1].split(":")[0])
+        )
 
     def _find_bore_edge(occ, origin_mm: Sequence[float], axis_xyz: Sequence[float]):
         ax = (float(axis_xyz[0]), float(axis_xyz[1]), float(axis_xyz[2]))
@@ -607,12 +698,14 @@ def rig_joints_from_packet(
                 if d < best_d:
                     best_d = d
                     best_e = e
+        if best_d > float(max_bore_dist_mm):
+            return None, best_d
         return best_e, best_d
 
     created = []
     skipped = []
     for jspec in packet.get("kinematic_joints", []):
-        mtype_raw = str(jspec.get("motion_type") or "").lower()
+        mtype_raw = str(jspec.get("motion") or jspec.get("motion_type") or "").lower()
         if "revolute" in mtype_raw:
             motion = "revolute"
         elif "cylindrical" in mtype_raw:
@@ -621,16 +714,28 @@ def rig_joints_from_packet(
             motion = "slider"
         else:
             motion = "rigid"
-        o1 = _resolve_occ(jspec.get("occ1") or "")
-        o2 = _resolve_occ(jspec.get("occ2") or "")
+        raw_o1 = jspec.get("occ_one") or jspec.get("occ1") or ""
+        raw_o2 = jspec.get("occ_two") or jspec.get("occ2") or ""
+        o1 = _resolve_occ(raw_o1)
+        o2 = _resolve_occ(raw_o2)
         if o1 is None or o2 is None:
-            skipped.append({"joint": jspec.get("name"), "reason": "unresolved_occurrence"})
+            skipped.append({"joint": jspec.get("name"), "reason": "unresolved_occurrence", "occ_one": raw_o1, "occ_two": raw_o2})
             continue
         pivot_edge = None
-        if motion in ("revolute", "cylindrical") and jspec.get("origin_mm") and jspec.get("axis"):
-            pivot_edge, _ = _find_bore_edge(o1, jspec["origin_mm"], jspec["axis"])
+        if motion in ("revolute", "cylindrical"):
+            if jspec.get("origin_mm") and jspec.get("axis"):
+                e1, d1 = _find_bore_edge(o1, jspec["origin_mm"], jspec["axis"])
+                e2, d2 = _find_bore_edge(o2, jspec["origin_mm"], jspec["axis"])
+                pivot_edge = e1 if (e1 is not None and (e2 is None or d1 <= d2)) else e2
             if pivot_edge is None:
-                pivot_edge, _ = _find_bore_edge(o2, jspec["origin_mm"], jspec["axis"])
+                skipped.append({
+                    "joint": jspec.get("name"),
+                    "reason": f"no_matching_bore_edge_within_{max_bore_dist_mm}mm",
+                })
+                continue
+        lims = jspec.get("limits_deg") if isinstance(jspec.get("limits_deg"), dict) else {}
+        min_deg = jspec.get("min_deg") if jspec.get("min_deg") is not None else lims.get("min")
+        max_deg = jspec.get("max_deg") if jspec.get("max_deg") is not None else lims.get("max")
         j = sdk.add_as_built_joint(
             root,
             o1,
@@ -638,8 +743,8 @@ def rig_joints_from_packet(
             motion,
             str(jspec.get("name") or f"JNT_{o1.component.name}_{o2.component.name}"),
             pivot_edge=pivot_edge,
-            min_deg=jspec.get("min_deg"),
-            max_deg=jspec.get("max_deg"),
+            min_deg=min_deg,
+            max_deg=max_deg,
         )
         created.append({"name": j.name, "motion": motion, "occ1": o1.name, "occ2": o2.name})
 

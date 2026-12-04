@@ -96,11 +96,18 @@ def chain_edges_to_2d_loops(
             su, sv = _project_pt_uv(e["s"], frame)
             eu, ev = _project_pt_uv(e["e"], frame)
             cu, cv = _project_pt_uv(e["c"], frame)
+            r = round(float(e.get("r", math.hypot(su - cu, sv - cv))), 4)
             if e.get("m") is not None:
                 mu, mv = _project_pt_uv(e["m"], frame)
             else:
-                mu, mv = round(0.5 * (su + eu), 4), round(0.5 * (sv + ev), 4)
-            r = round(float(e.get("r", math.hypot(su - cu, sv - cv))), 4)
+                chx, chy = 0.5 * (su + eu) - cu, 0.5 * (sv + ev) - cv
+                chl = math.hypot(chx, chy)
+                if chl > 1e-6:
+                    mu, mv = round(cu + r * chx / chl, 4), round(cv + r * chy / chl, 4)
+                else:
+                    dx, dy = eu - su, ev - sv
+                    dl = math.hypot(dx, dy) or 1.0
+                    mu, mv = round(cu + r * (dy / dl), 4), round(cv - r * (dx / dl), 4)
             open_segs.append(["A", su, sv, mu, mv, eu, ev, cu, cv, r])
         elif t == "N" and e.get("pts"):
             pts2 = [_project_pt_uv(p, frame) for p in e["pts"]]
@@ -120,30 +127,58 @@ def chain_edges_to_2d_loops(
             if len(chain) >= 2 and math.hypot(cur_end[0] - chain_start[0], cur_end[1] - chain_start[1]) <= tol_mm:
                 break
             best_j = -1
-            best_rev = False
+            best_mode = None
             best_d = tol_mm + 1e-9
             for j in range(len(open_segs)):
                 if used[j]:
                     continue
                 js, je = _seg_endpoints(open_segs[j])
-                ds = math.hypot(js[0] - cur_end[0], js[1] - cur_end[1])
-                if ds < best_d:
-                    best_d = ds
-                    best_j = j
-                    best_rev = False
-                de = math.hypot(je[0] - cur_end[0], je[1] - cur_end[1])
-                if de < best_d:
-                    best_d = de
-                    best_j = j
-                    best_rev = True
+                d_fs = math.hypot(js[0] - cur_end[0], js[1] - cur_end[1])
+                if d_fs < best_d:
+                    best_d, best_j, best_mode = d_fs, j, ("fwd", False)
+                d_fe = math.hypot(je[0] - cur_end[0], je[1] - cur_end[1])
+                if d_fe < best_d:
+                    best_d, best_j, best_mode = d_fe, j, ("fwd", True)
+                d_bs = math.hypot(je[0] - chain_start[0], je[1] - chain_start[1])
+                if d_bs < best_d:
+                    best_d, best_j, best_mode = d_bs, j, ("bwd", False)
+                d_be = math.hypot(js[0] - chain_start[0], js[1] - chain_start[1])
+                if d_be < best_d:
+                    best_d, best_j, best_mode = d_be, j, ("bwd", True)
             if best_j < 0:
                 break
             used[best_j] = True
-            seg = _reverse_seg_2d(open_segs[best_j]) if best_rev else open_segs[best_j]
-            chain.append(seg)
+            seg = _reverse_seg_2d(open_segs[best_j]) if best_mode[1] else open_segs[best_j]
+            if best_mode[0] == "fwd":
+                chain.append(seg)
+            else:
+                chain.insert(0, seg)
         loops.append(chain)
 
     return loops
+
+
+def _cyl_span_along_axis(cyl: dict, ori: Tuple[float, float, float], u: Tuple[float, float, float]) -> Optional[Tuple[float, float]]:
+    sp = cyl.get("span") or cyl.get("axial_span_mm")
+    if isinstance(sp, (list, tuple)) and len(sp) >= 2:
+        a, b = float(sp[0]), float(sp[1])
+        return (min(a, b), max(a, b))
+    bb = cyl.get("bbox_mm")
+    if isinstance(bb, (list, tuple)) and len(bb) >= 6:
+        pts = [(bb[ix], bb[iy], bb[iz]) for ix in (0, 3) for iy in (1, 4) for iz in (2, 5)]
+        projs = [p[0] * u[0] + p[1] * u[1] + p[2] * u[2] for p in pts]
+        return (min(projs), max(projs))
+    s0 = ori[0] * u[0] + ori[1] * u[1] + ori[2] * u[2]
+    depth = cyl.get("depth_mm")
+    if depth is not None:
+        return (s0 - abs(float(depth)), s0 + abs(float(depth)))
+    return None
+
+
+def _spans_gap_mm(s1: Optional[Tuple[float, float]], s2: Optional[Tuple[float, float]]) -> float:
+    if s1 is None or s2 is None:
+        return 0.0
+    return max(0.0, max(s1[0] - s2[1], s2[0] - s1[1]))
 
 
 def group_coaxial_hole_stacks(
@@ -153,55 +188,65 @@ def group_coaxial_hole_stacks(
     threads: Optional[Sequence[dict]] = None,
     cots_manifest: Optional[Sequence[dict]] = None,
     radial_tol_mm: float = 0.12,
+    max_axial_gap_mm: float = 25.0,
 ) -> List[dict]:
     """
     Group coaxial cylindrical features (e.g. through-bore + counterbore) into unified hole stacks
     and join matching baseline `threads` and `cots_manifest` fastener entries.
+    Accepts both compact `extract_part_blueprint()` keys (`o_mm`, `ax`, `d_mm`, `r_mm`, `span`)
+    and verbose keys (`origin_mm`/`center_mm`, `axis`, `dia_mm`/`radius_mm`, `axial_span_mm`).
     """
     stacks: List[dict] = []
     for cyl in cylinders:
-        ori = cyl.get("origin_mm") or cyl.get("center_mm")
-        ax = cyl.get("axis")
-        dia = cyl.get("dia_mm")
-        if dia is None and cyl.get("radius_mm") is not None:
-            dia = 2.0 * float(cyl["radius_mm"])
+        ori = cyl.get("o_mm") or cyl.get("origin_mm") or cyl.get("center_mm")
+        ax = cyl.get("ax") or cyl.get("axis")
+        dia = cyl.get("d_mm")
+        if dia is None:
+            dia = cyl.get("dia_mm")
+        if dia is None:
+            rad = cyl.get("r_mm") if cyl.get("r_mm") is not None else cyl.get("radius_mm")
+            if rad is not None:
+                dia = 2.0 * float(rad)
         if ori is None or ax is None or dia is None:
             continue
         alen = math.sqrt(sum(float(v) ** 2 for v in ax))
         if alen < 1e-9:
             continue
         u = (float(ax[0]) / alen, float(ax[1]) / alen, float(ax[2]) / alen)
+        ori_t = (float(ori[0]), float(ori[1]), float(ori[2]))
+        c_span = _cyl_span_along_axis(cyl, ori_t, u)
+        cyl_norm = dict(cyl, _dia_mm=float(dia), _span=c_span)
         placed = False
         for st in stacks:
             su = st["_u"]
             if abs(_dot3(u, su)) < 0.995:
                 continue
             so = st["_ori"]
-            dx, dy, dz = float(ori[0]) - so[0], float(ori[1]) - so[1], float(ori[2]) - so[2]
+            dx, dy, dz = ori_t[0] - so[0], ori_t[1] - so[1], ori_t[2] - so[2]
             proj = dx * su[0] + dy * su[1] + dz * su[2]
             perp = math.sqrt((dx - proj * su[0]) ** 2 + (dy - proj * su[1]) ** 2 + (dz - proj * su[2]) ** 2)
-            if perp <= radial_tol_mm:
-                st["_members"].append(cyl)
+            if perp <= radial_tol_mm and _spans_gap_mm(st["_span"], c_span) <= max_axial_gap_mm:
+                st["_members"].append(cyl_norm)
+                if st["_span"] is not None and c_span is not None:
+                    st["_span"] = (min(st["_span"][0], c_span[0]), max(st["_span"][1], c_span[1]))
+                elif c_span is not None:
+                    st["_span"] = c_span
                 placed = True
                 break
         if not placed:
-            stacks.append({"_u": u, "_ori": tuple(float(v) for v in ori), "_members": [cyl]})
+            stacks.append({"_u": u, "_ori": ori_t, "_span": c_span, "_members": [cyl_norm]})
 
     out: List[dict] = []
     for idx, st in enumerate(stacks):
         members = st["_members"]
-        dias = sorted(
-            set(
-                round(float(m.get("dia_mm") if m.get("dia_mm") is not None else 2.0 * float(m.get("radius_mm", 0.0))), 3)
-                for m in members
-            )
-        )
+        dias = sorted({round(float(m["_dia_mm"]), 3) for m in members})
         thru_d = dias[0] if dias else 0.0
         cb_d = dias[-1] if len(dias) >= 2 else None
         ori = st["_ori"]
         u = st["_u"]
+        st_span = st["_span"]
 
-        # Match baseline thread metadata within 1.5 mm perpendicular to axis
+        # Match baseline thread metadata within 1.5 mm perpendicular AND axial proximity
         matched_thread = None
         for th in (threads or []):
             tloc = th.get("location_mm")
@@ -210,7 +255,8 @@ def group_coaxial_hole_stacks(
             dx, dy, dz = float(tloc[0]) - ori[0], float(tloc[1]) - ori[1], float(tloc[2]) - ori[2]
             proj = dx * u[0] + dy * u[1] + dz * u[2]
             perp = math.sqrt((dx - proj * u[0]) ** 2 + (dy - proj * u[1]) ** 2 + (dz - proj * u[2]) ** 2)
-            if perp <= 1.5:
+            t_s = float(tloc[0]) * u[0] + float(tloc[1]) * u[1] + float(tloc[2]) * u[2]
+            if perp <= 1.5 and (st_span is None or (st_span[0] - max_axial_gap_mm <= t_s <= st_span[1] + max_axial_gap_mm)):
                 matched_thread = {
                     "designation": th.get("designation"),
                     "thread_class": th.get("thread_class"),
@@ -219,7 +265,7 @@ def group_coaxial_hole_stacks(
                 }
                 break
 
-        # Match COTS fasteners whose bbox center lies within 1.5 mm of the hole axis
+        # Match COTS fasteners whose bbox center lies within 1.5 mm of the hole axis AND overlaps axially
         mating_cots = []
         for cm in (cots_manifest or []):
             bb = cm.get("bbox_mm")
@@ -229,8 +275,14 @@ def group_coaxial_hole_stacks(
             dx, dy, dz = cc[0] - ori[0], cc[1] - ori[1], cc[2] - ori[2]
             proj = dx * u[0] + dy * u[1] + dz * u[2]
             perp = math.sqrt((dx - proj * u[0]) ** 2 + (dy - proj * u[1]) ** 2 + (dz - proj * u[2]) ** 2)
-            if perp <= 1.5:
-                mating_cots.append(cm.get("occurrence") or cm.get("component"))
+            if perp > 1.5:
+                continue
+            if st_span is not None:
+                c_pts = [(bb[ix], bb[iy], bb[iz]) for ix in (0, 3) for iy in (1, 4) for iz in (2, 5)]
+                c_projs = [p[0] * u[0] + p[1] * u[1] + p[2] * u[2] for p in c_pts]
+                if _spans_gap_mm(st_span, (min(c_projs), max(c_projs))) > 12.0:
+                    continue
+            mating_cots.append(cm.get("occurrence") or cm.get("component"))
 
         entry = {
             "id": f"H{idx + 1}",
@@ -242,6 +294,8 @@ def group_coaxial_hole_stacks(
             "thread": matched_thread,
             "mating_cots": mating_cots[:4],
         }
+        if st_span is not None:
+            entry["axial_span_mm"] = [round(st_span[0], 3), round(st_span[1], 3)]
         if frame is not None:
             uvz = _project_pt_uvz(ori, frame)
             entry["uvz_mm"] = list(uvz)
@@ -258,9 +312,11 @@ def join_part_interfaces(part_rec: dict, packet: dict) -> dict:
     key = str(part_rec.get("key") or "").strip().lower()
     bb = part_rec.get("bbox_mm") or [0, 0, 0, 0, 0, 0]
 
-    def _mentions(text: str) -> bool:
-        t = str(text or "").lower()
-        return bool(comp and (comp in t or t in comp)) or bool(key and key in t)
+    def _mentions(text: Optional[str]) -> bool:
+        t = str(text or "").strip().lower()
+        if not t:
+            return False
+        return bool(comp and (comp in t or t in comp)) or bool(key and (key in t or t in key))
 
     def _pt_in_bb(pt: Sequence[float], pad: float = 2.0) -> bool:
         if not pt or len(pt) < 3 or len(bb) < 6:
@@ -277,7 +333,13 @@ def join_part_interfaces(part_rec: dict, packet: dict) -> dict:
     ]
     joints = [
         j for j in packet.get("kinematic_joints", [])
-        if _mentions(j.get("occ1")) or _mentions(j.get("occ2")) or _mentions(j.get("name"))
+        if (
+            _mentions(j.get("occ_one"))
+            or _mentions(j.get("occ_two"))
+            or _mentions(j.get("occ1"))
+            or _mentions(j.get("occ2"))
+            or _mentions(j.get("name"))
+        )
     ]
     threads = [
         th for th in packet.get("threads", [])
@@ -285,12 +347,21 @@ def join_part_interfaces(part_rec: dict, packet: dict) -> dict:
     ]
     coaxial = [
         cs for cs in packet.get("coaxial_stacks", [])
-        if any(_mentions(m) for m in (cs.get("parts") or cs.get("members") or []))
+        if any(
+            _mentions(m.get("body") if isinstance(m, dict) else m)
+            for m in (cs.get("parts") or cs.get("members") or [])
+        )
     ]
-    hard_bugs = [
-        b for b in packet.get("bucket1_hard_bugs", [])
-        if _mentions(str(b))
-    ]
+    raw_bugs = packet.get("bucket1_hard_bugs")
+    bug_items: List[Any] = []
+    if isinstance(raw_bugs, dict):
+        for b_key, b_val in raw_bugs.items():
+            if isinstance(b_val, list):
+                for item in b_val:
+                    bug_items.append({"category": b_key, "item": item})
+    elif isinstance(raw_bugs, list):
+        bug_items = list(raw_bugs)
+    hard_bugs = [b for b in bug_items if _mentions(str(b))]
     return {
         "neighbor_clearances": clearances[:16],
         "kinematic_joints": joints[:8],
@@ -300,16 +371,31 @@ def join_part_interfaces(part_rec: dict, packet: dict) -> dict:
     }
 
 
+def _resolve_frame_primary_vec(frame: dict) -> Optional[Tuple[float, float, float]]:
+    """Resolve unit primary axis vector from `frame['u3']` or `frame['primary_axis']` (string or 3-vector)."""
+    u3 = frame.get("u3")
+    if isinstance(u3, (list, tuple)) and len(u3) >= 3:
+        return (float(u3[0]), float(u3[1]), float(u3[2]))
+    pa = frame.get("primary_axis")
+    if isinstance(pa, (list, tuple)) and len(pa) >= 3:
+        return (float(pa[0]), float(pa[1]), float(pa[2]))
+    if isinstance(pa, str):
+        canon = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
+        return canon.get(pa.strip().upper().lstrip("+-"))
+    return None
+
+
 def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dict]) -> List[dict]:
     """
-    Enrich failing XOR defect lumps with nearest blueprint hole / planar-level / sloped-plane
-    context so the agent immediately knows WHICH feature is missing/extra without extra MCP calls.
+    Enrich failing XOR defect lumps with nearest blueprint hole (perpendicular axis distance)
+    and planar-level context so the agent immediately knows WHICH feature is missing/extra.
     """
     if not bp:
         return [dict(d) for d in defects]
     holes = bp.get("hole_stacks") or []
     levels = bp.get("planar_levels") or []
     frame = bp.get("frame") or {}
+    pa_vec = _resolve_frame_primary_vec(frame)
     out = []
     for d in defects:
         item = dict(d)
@@ -317,15 +403,31 @@ def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dic
         if not ctr or len(ctr) < 3:
             out.append(item)
             continue
+        cx, cy, cz = float(ctr[0]), float(ctr[1]), float(ctr[2])
         hints = []
-        # Check nearest hole stack
         best_h = None
         best_hd = 5.0
         for h in holes:
             ho = h.get("origin_mm")
-            if not ho:
+            if not ho or len(ho) < 3:
                 continue
-            dist = math.sqrt(sum((float(ctr[k]) - float(ho[k])) ** 2 for k in range(3)))
+            hax = h.get("axis")
+            if hax and len(hax) >= 3:
+                al = math.sqrt(sum(float(v) ** 2 for v in hax))
+                if al > 1e-9:
+                    ux, uy, uz = float(hax[0]) / al, float(hax[1]) / al, float(hax[2]) / al
+                    dx, dy, dz = cx - float(ho[0]), cy - float(ho[1]), cz - float(ho[2])
+                    proj = dx * ux + dy * uy + dz * uz
+                    dist = math.sqrt((dx - proj * ux) ** 2 + (dy - proj * uy) ** 2 + (dz - proj * uz) ** 2)
+                    span = h.get("axial_span_mm")
+                    if span and len(span) >= 2:
+                        s_pt = cx * ux + cy * uy + cz * uz
+                        if s_pt < float(span[0]) - 8.0 or s_pt > float(span[1]) + 8.0:
+                            continue
+                else:
+                    dist = math.sqrt((cx - float(ho[0])) ** 2 + (cy - float(ho[1])) ** 2 + (cz - float(ho[2])) ** 2)
+            else:
+                dist = math.sqrt((cx - float(ho[0])) ** 2 + (cy - float(ho[1])) ** 2 + (cz - float(ho[2])) ** 2)
             if dist < best_hd:
                 best_hd = dist
                 best_h = h
@@ -334,10 +436,8 @@ def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dic
             cb_s = f"/CB Ø{best_h['cb_d_mm']}" if best_h.get("cb_d_mm") else ""
             hints.append(f"near hole {best_h['id']} (Ø{best_h['thru_d_mm']}{cb_s}{th_s}, d={best_hd:.2f} mm)")
 
-        # Check nearest planar level along primary axis
-        if levels and frame.get("primary_axis"):
-            pa = frame["primary_axis"]
-            z_pt = float(ctr[0]) * float(pa[0]) + float(ctr[1]) * float(pa[1]) + float(ctr[2]) * float(pa[2])
+        if levels and pa_vec is not None:
+            z_pt = cx * pa_vec[0] + cy * pa_vec[1] + cz * pa_vec[2]
             best_lv = min(levels, key=lambda lv: abs(float(lv.get("coord_mm", 0.0)) - z_pt))
             dz = abs(float(best_lv.get("coord_mm", 0.0)) - z_pt)
             if dz <= 2.5:

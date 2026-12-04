@@ -202,9 +202,10 @@ def _stitch_images_cg(
         if not is_png:
             q_val = ctypes.c_double(max(0.1, min(1.0, float(jpeg_quality) / 100.0)))
             q_num = cf.CFNumberCreate(None, 13, ctypes.byref(q_val))
-            keys = (ctypes.c_void_p * 1)(qual_key)
-            vals = (ctypes.c_void_p * 1)(q_num)
-            props = cf.CFDictionaryCreate(None, keys, vals, 1, key_cbs_ptr, val_cbs_ptr)
+            if q_num:
+                keys = (ctypes.c_void_p * 1)(qual_key)
+                vals = (ctypes.c_void_p * 1)(q_num)
+                props = cf.CFDictionaryCreate(None, keys, vals, 1, key_cbs_ptr, val_cbs_ptr)
 
         iio.CGImageDestinationAddImage(dst, out_img, props)
         return bool(iio.CGImageDestinationFinalize(dst))
@@ -238,10 +239,14 @@ def _stitch_tiles(
     keep_tiles: bool = False,
 ) -> str:
     """Stitch equal-sized tile images into `out_path` (in-process macOS CoreGraphics -> PIL -> sips fallback)."""
+    if not tile_paths:
+        raise ValueError("tile_paths must be non-empty")
     if len(tile_paths) == 1:
         src = tile_paths[0]
         same_ext = os.path.splitext(src)[1].lower() == os.path.splitext(out_path)[1].lower()
         if same_ext:
+            if os.path.abspath(src) == os.path.abspath(out_path):
+                return out_path
             if keep_tiles:
                 import shutil
                 shutil.copy2(src, out_path)
@@ -291,15 +296,16 @@ def _stitch_tiles(
                 if fmt_out == "jpeg":
                     cmd += ["-s", "formatOptions", str(jpeg_quality)]
                 cmd += [sheet_bmp, "--out", out_path]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                stitched = True
+                r_sips = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                stitched = (r_sips.returncode == 0 and os.path.exists(out_path))
     finally:
+        out_abs = os.path.abspath(out_path)
         for p in tmp_files:
-            if os.path.exists(p):
+            if os.path.exists(p) and os.path.abspath(p) != out_abs:
                 os.remove(p)
         if stitched and not keep_tiles:
             for p in tile_paths:
-                if os.path.exists(p):
+                if os.path.exists(p) and os.path.abspath(p) != out_abs:
                     os.remove(p)
     return out_path if stitched else tile_paths[0]
 

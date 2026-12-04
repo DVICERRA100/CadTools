@@ -68,7 +68,7 @@ Assembly Stage Checklist (multi-part / mechanism builds):
 - [ ] Stage 5 — 1-Call Unified Sign-Off: run **1** `sdk.full_signoff_bundle(...)` call (clean viewport + `stress_test_params_batch` + moving-only 5-pose `run_kinematic_sweep` + single-pass `audit_design.audit()` + optional 7-layer `cad_parity` + 2×2 composite JPEG with auto mid-plane section) -> `Read(sheet)` -> hand the JSON bundle + JPEG to `fusion-cad-review` in a fresh subagent (fast 1-round, 0–2 spot-check cap).
 ```
 
-**Speed Hygiene:** `sdk.capture_contact_sheet()` and `sdk.capture_composite_sheet()` stitch `480×480` tiles in-process (~75 ms = 1 `Read` call). Never run full-assembly `analyzeInterference` or `stress_test_params_batch` mid-build—run them **once** inside `sdk.verify_and_capture()` at Stage 5 (use fast targeted `sdk.measure_min_distance` mid-build).
+**Speed Hygiene:** `sdk.capture_contact_sheet()` and `sdk.capture_composite_sheet()` stitch `480×480` tiles in-process (~75 ms = 1 `Read` call). Never run full-assembly `analyzeInterference` or `stress_test_params_batch` mid-build—run them **once** inside `sdk.full_signoff_bundle()` at Stage 5 (use fast targeted `sdk.measure_min_distance` or `sdk.verify_part_gate()` mid-build).
 
 ## Additional Resources
 

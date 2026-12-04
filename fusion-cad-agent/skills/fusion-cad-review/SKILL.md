@@ -34,14 +34,14 @@ Severities are strictly harmonized with `fusion-senior-cad`—**any `fail_reason
   - `fastener_crash_interferences` (buried screws `> 25%` fastener volume or `> 25 mm³` on small fasteners—never wave off as "thread overlap")
   - `brief_clearances` violations (`clearance_checks` measured `< min_mm` or `> max_mm`, or `UNRESOLVED`/`ERROR` pairs) or zero-clearance welds on moving/slip/CB/hex-pocket interfaces
   - Banned direct edits (`DeleteFaceFeature` on custom geometry, unparameterized or `> 1.0 mm` `OffsetFacesFeature`), `snapshots` (`Capture Position`), or `isFixed = True` sketch cheats
-  - Unverified `intended_fit_candidates`: confirm every entry (using `overlap_frac` & `hw_bbox_mm`) is a genuine thread/heat-set/press fit (not a clearance-hole crash or buried head)
+  - Unverified `suspicious_fit_candidates`: confirm any entry flagged in `suspicious_fit_candidates` (do **not** manually re-check `verified_hardware_fits_count` unless a specific fastener is suspected of crashing or missing a thread)
   - Circular COTS/custom driver dependencies or late `Body → Component` promotion breaking fastener/joint refs
 - **MAJOR (Blocks `PASS`):**
-  - `unconstrained_sketches` (non-spline/non-text), `floating_occurrences`, `unseated_hardware_occurrences` (fasteners/hardware disconnected `> 0.5 mm` from the structural contact graph), `hidden_occurrences` / `hidden_custom_bodies`, `rule1_root_bodies` on finished multi-part assemblies, `sliver_or_surface_bodies` (`< 10 mm³` or open surfaces)
+  - `unconstrained_sketches` (non-spline/non-text), `floating_occurrences`, `unseated_hardware_occurrences` (fasteners/hardware disconnected `> 0.5 mm` from the structural contact graph), `hidden_occurrences` / `hidden_custom_bodies`, `rule1_root_bodies` on finished multi-part assemblies, `sliver_or_surface_bodies` (`< 10 mm³` or open surfaces), and unwaived `dfm_findings` with `severity == "FAIL"` (e.g. elevated FDM air-bridged ceilings or extreme overhangs not waived in `strict_1to1_overrides`)
   - Missing `DesignBrief` / uncalibrated default `Steel` material on plastic or aluminum parts when mass/CG matters; missing `stress_test` (`status: "SKIPPED"`) on parametric designs with dimensional `fx` knobs when signing off for manufacturing
   - Fits sized from generic tables instead of measured COTS geometry
 - **MINOR (Warn / Polish — Does Not Block `PASS` Alone):**
-  - `default_named` custom items, `offset_planes_per_comp > 3`, `unused_user_parameters`, `imported_history_groups` / `imported_unhealthy_features`, `parameterized_offset_faces` (verify each follows `Combine Cut` / `SplitBody`), `move_or_copy_features` (prefer Component instancing), static `dfm_findings` (distinguish real defects from user-approved print-proven geometry).
+  - `default_named` custom items, `offset_planes_per_comp > 3`, `unused_user_parameters`, `imported_history_groups` / `imported_unhealthy_features`, `parameterized_offset_faces` (verify each follows `Combine Cut` / `SplitBody`), `move_or_copy_features` (prefer Component instancing), and `dfm_findings` with `severity == "ADVISORY"` (or `waived_1to1 == True` on print-proven geometry).
 
 ## 2. Mechanical Physics, Kinematics & DFM Audit
 

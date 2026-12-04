@@ -634,8 +634,8 @@ def _rounded_poly_segments(verts: Sequence[Tuple[float, float, float]]) -> List[
         if abs(tan_half) < 1e-9:
             trims.append(((vx, vy), (vx, vy), None))
             continue
-        t_dist = min(r / tan_half, 0.48 * l1, 0.48 * l2)
-        eff_r = t_dist * tan_half
+        t_dist = min(r / tan_half, 0.5 * l1 - 1e-5, 0.5 * l2 - 1e-5)
+        eff_r = max(0.0, t_dist * tan_half)
         p_in = (vx + u1x * t_dist, vy + u1y * t_dist)
         p_out = (vx + u2x * t_dist, vy + u2y * t_dist)
         bx, by = u1x + u2x, u1y + u2y
@@ -746,7 +746,8 @@ class Loop2D(Shape2D):
     Declarative 2D closed profile built directly from compact chained blueprint segments:
       - `["L", u0, v0, u1, v1]`
       - `["A", su, sv, mu, mv, eu, ev, cu, cv, r]`
-    Compiles directly into native Fusion lines + arcs with coincident endpoints and origin anchoring.
+      - `["C", cu, cv, r]` (single-segment full circle loop)
+    Compiles directly into native Fusion lines/arcs/circles with coincident endpoints and origin anchoring.
     """
 
     def __init__(self, segments: Sequence[Sequence], anchor_params: Optional[Dict[str, Val]] = None):
@@ -764,13 +765,24 @@ class Loop2D(Shape2D):
             out.append([kind] + vals)
         return out
 
+    def _circle_spec(self, params=None, design=None) -> Optional[Tuple[float, float, float]]:
+        if len(self.segments) == 1 and str(self.segments[0][0]).upper() == "C":
+            s = self._eval_segments(params, design)[0]
+            return (s[1], s[2], abs(s[3]))
+        return None
+
     def _ring(self, params=None, design=None) -> List[Tuple[float, float]]:
         if params is None and design is None and self._cached_ring is not None:
             return self._cached_ring
         segs = self._eval_segments(params, design)
         ring: List[Tuple[float, float]] = []
         for s in segs:
-            if s[0] == "L":
+            if s[0] == "C":
+                cx, cy, r = s[1], s[2], abs(s[3])
+                n_steps = 36
+                ring = [(cx + r * math.cos(2.0 * math.pi * k / n_steps), cy + r * math.sin(2.0 * math.pi * k / n_steps)) for k in range(n_steps)]
+                break
+            elif s[0] == "L":
                 p0, p1 = (s[1], s[2]), (s[3], s[4])
                 if not ring or math.hypot(p0[0] - ring[-1][0], p0[1] - ring[-1][1]) > 1e-4:
                     ring.append(p0)
@@ -790,16 +802,30 @@ class Loop2D(Shape2D):
         return Loop2D(self._eval_segments(params, design), self.anchor_params)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
+        cspec = self._circle_spec(params, design)
+        if cspec is not None:
+            cx, cy, r = cspec
+            return math.hypot(x - cx, y - cy) <= r + 1e-6
         ring = self._ring(params, design)
         return len(ring) >= 3 and point_in_polygon(x, y, ring)
 
     def bounds(self, params=None, design=None) -> Tuple[float, float, float, float]:
+        cspec = self._circle_spec(params, design)
+        if cspec is not None:
+            cx, cy, r = cspec
+            return (cx - r, cy - r, cx + r, cy + r)
         ring = self._ring(params, design)
+        if not ring:
+            raise ValueError("Loop2D contains no drawable geometry segments.")
         xs = [p[0] for p in ring]
         ys = [p[1] for p in ring]
         return (min(xs), min(ys), max(xs), max(ys))
 
     def svg_outline(self, params=None, design=None) -> List[str]:
+        cspec = self._circle_spec(params, design)
+        if cspec is not None:
+            cx, cy, r = cspec
+            return [f'<circle cx="{cx:.3f}" cy="{-cy:.3f}" r="{r:.3f}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>']
         ring = self._ring(params, design)
         s = " ".join(f"{x:.3f},{-y:.3f}" for x, y in ring)
         return [f'<polygon points="{s}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>']
@@ -881,15 +907,15 @@ def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: floa
     gc = sk.geometricConstraints
     dims = sk.sketchDimensions
     orig = sk.originPoint
-    if abs(x_mm) < 1e-4 and abs(y_mm) < 1e-4:
+    if abs(x_mm) < 1e-4 and abs(y_mm) < 1e-4 and not isinstance(x_val, str) and not isinstance(y_val, str):
         gc.addCoincident(pt, orig)
         return
-    if abs(x_mm) < 1e-4:
+    if abs(x_mm) < 1e-4 and not isinstance(x_val, str):
         try:
             gc.addVerticalPoints(pt, orig)
         except RuntimeError:
             pass
-    else:
+    elif abs(x_mm) >= 1e-4:
         try:
             d = dims.addDistanceDimension(
                 orig, pt,
@@ -900,12 +926,12 @@ def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: floa
         except RuntimeError as exc:
             if "OVER_CONSTRAINTS" not in str(exc):
                 raise
-    if abs(y_mm) < 1e-4:
+    if abs(y_mm) < 1e-4 and not isinstance(y_val, str):
         try:
             gc.addHorizontalPoints(pt, orig)
         except RuntimeError:
             pass
-    else:
+    elif abs(y_mm) >= 1e-4:
         try:
             d = dims.addDistanceDimension(
                 orig, pt,
@@ -1021,19 +1047,69 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
         for (xv, yv), (xm, ym), sp in zip(leaf.points, pts_mm, sk_pts):
             _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
 
-    elif isinstance(leaf, (RoundedRect, RoundedPoly, Loop2D)):
+    elif isinstance(leaf, RoundedRect):
+        # Compile natively with 4 H/V lines + 4 tangent quarter arcs preserving fx expressions!
+        cx_mm, cy_mm, w_mm, h_mm, r_mm = leaf._eval(design=design)
+        if r_mm <= 1e-4:
+            _draw_leaf_into_sketch(sk, Rect(leaf.cx, leaf.cy, leaf.w, leaf.h), design, circle_cache)
+            return
         arcs = sk.sketchCurves.sketchArcs
-        if isinstance(leaf, RoundedRect):
-            segs = leaf.to_segments(design=design)
-        elif isinstance(leaf, RoundedPoly):
-            segs = leaf.to_loop2d(design=design)._eval_segments()
-        else:
-            segs = leaf._eval_segments(design=design)
+        x0, x1 = cx_mm - 0.5 * w_mm, cx_mm + 0.5 * w_mm
+        y0, y1 = cy_mm - 0.5 * h_mm, cy_mm + 0.5 * h_mm
+        p_bl_x = adsk.core.Point3D.create((x0 + r_mm) * MM, y0 * MM, 0)
+        p_br_x = adsk.core.Point3D.create((x1 - r_mm) * MM, y0 * MM, 0)
+        p_br_y = adsk.core.Point3D.create(x1 * MM, (y0 + r_mm) * MM, 0)
+        p_tr_y = adsk.core.Point3D.create(x1 * MM, (y1 - r_mm) * MM, 0)
+        p_tr_x = adsk.core.Point3D.create((x1 - r_mm) * MM, y1 * MM, 0)
+        p_tl_x = adsk.core.Point3D.create((x0 + r_mm) * MM, y1 * MM, 0)
+        p_tl_y = adsk.core.Point3D.create(x0 * MM, (y1 - r_mm) * MM, 0)
+        p_bl_y = adsk.core.Point3D.create(x0 * MM, (y0 + r_mm) * MM, 0)
+        l_bot = lines.addByTwoPoints(p_bl_x, p_br_x)
+        a_br = arcs.addByCenterStartSweep(adsk.core.Point3D.create((x1 - r_mm) * MM, (y0 + r_mm) * MM, 0), l_bot.endSketchPoint, 0.5 * math.pi)
+        l_rgt = lines.addByTwoPoints(a_br.endSketchPoint, p_tr_y)
+        a_tr = arcs.addByCenterStartSweep(adsk.core.Point3D.create((x1 - r_mm) * MM, (y1 - r_mm) * MM, 0), l_rgt.endSketchPoint, 0.5 * math.pi)
+        l_top = lines.addByTwoPoints(a_tr.endSketchPoint, p_tl_x)
+        a_tl = arcs.addByCenterStartSweep(adsk.core.Point3D.create((x0 + r_mm) * MM, (y1 - r_mm) * MM, 0), l_top.endSketchPoint, 0.5 * math.pi)
+        l_lft = lines.addByTwoPoints(a_tl.endSketchPoint, p_bl_y)
+        a_bl = arcs.addByThreePoints(l_lft.endSketchPoint, adsk.core.Point3D.create((x0 + r_mm * (1 - 0.7071)) * MM, (y0 + r_mm * (1 - 0.7071)) * MM, 0), l_bot.startSketchPoint)
+        gc.addHorizontal(l_bot); gc.addHorizontal(l_top)
+        gc.addVertical(l_rgt); gc.addVertical(l_lft)
+        for ln_a, ar, ln_b in ((l_bot, a_br, l_rgt), (l_rgt, a_tr, l_top), (l_top, a_tl, l_lft), (l_lft, a_bl, l_bot)):
+            gc.addTangent(ln_a, ar)
+            gc.addTangent(ar, ln_b)
+        for ar in (a_tr, a_tl, a_bl):
+            gc.addEqual(a_br, ar)
+        dr = dims.addRadialDimension(a_br, adsk.core.Point3D.create((x1 + 2.0) * MM, (y0 - 2.0) * MM, 0))
+        dr.parameter.expression = to_expr(leaf.r)
+        dw = dims.addDistanceDimension(l_lft, l_rgt, adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation, adsk.core.Point3D.create(cx_mm * MM, (y1 + 5.0) * MM, 0))
+        dw.parameter.expression = to_expr(leaf.w)
+        dh = dims.addDistanceDimension(l_bot, l_top, adsk.fusion.DimensionOrientations.VerticalDimensionOrientation, adsk.core.Point3D.create((x1 + 5.0) * MM, cy_mm * MM, 0))
+        dh.parameter.expression = to_expr(leaf.h)
+        # Anchor center via midpoint construction line
+        c_diag = lines.addByTwoPoints(a_bl.centerSketchPoint, a_tr.centerSketchPoint)
+        c_diag.isConstruction = True
+        mid_pt = sk.sketchPoints.add(adsk.core.Point3D.create(cx_mm * MM, cy_mm * MM, 0))
+        gc.addMidPoint(mid_pt, c_diag)
+        _dim_point_to_origin(sk, mid_pt, leaf.cx, leaf.cy, cx_mm, cy_mm)
+
+    elif isinstance(leaf, (RoundedPoly, Loop2D)):
+        arcs = sk.sketchCurves.sketchArcs
+        segs = leaf.to_loop2d(design=design)._eval_segments() if isinstance(leaf, RoundedPoly) else leaf._eval_segments(design=design)
         if not segs:
             return
+        if len(segs) == 1 and segs[0][0] == "C":
+            _draw_circle_constrained(sk, segs[0][1], segs[0][2], segs[0][3], design, circle_cache)
+            return
+
+        def _pick_endpoint(sk_arc, target_x_mm: float, target_y_mm: float):
+            sp = sk_arc.startSketchPoint
+            ep = sk_arc.endSketchPoint
+            ds = math.hypot(sp.geometry.x / MM - target_x_mm, sp.geometry.y / MM - target_y_mm)
+            de = math.hypot(ep.geometry.x / MM - target_x_mm, ep.geometry.y / MM - target_y_mm)
+            return sp if ds <= de else ep
+
         first_sk_pt = None
         prev_sk_pt = None
-        created_curves = []
         for idx, seg in enumerate(segs):
             is_last = (idx == len(segs) - 1)
             kind = seg[0]
@@ -1048,58 +1124,69 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
                 if not is_last:
                     _dim_point_to_origin(sk, ln.endSketchPoint, ex, ey, ex, ey)
                 prev_sk_pt = ln.endSketchPoint
-                created_curves.append(("L", ln, seg))
             elif kind == "A":
                 sx, sy, mx, my, ex, ey, cx, cy, r = seg[1:10]
                 p_start = prev_sk_pt if prev_sk_pt is not None else adsk.core.Point3D.create(sx * MM, sy * MM, 0)
                 p_mid = adsk.core.Point3D.create(mx * MM, my * MM, 0)
                 p_end = first_sk_pt if is_last else adsk.core.Point3D.create(ex * MM, ey * MM, 0)
                 arc = arcs.addByThreePoints(p_start, p_mid, p_end)
+                # Fusion normalizes SketchArc to CCW, swapping startSketchPoint/endSketchPoint on CW arcs!
+                arc_start_pt = _pick_endpoint(arc, sx, sy)
+                arc_end_pt = _pick_endpoint(arc, ex, ey)
                 if first_sk_pt is None:
-                    first_sk_pt = arc.startSketchPoint
-                    _dim_point_to_origin(sk, arc.startSketchPoint, sx, sy, sx, sy)
+                    first_sk_pt = arc_start_pt
+                    _dim_point_to_origin(sk, arc_start_pt, sx, sy, sx, sy)
                 if not is_last:
-                    _dim_point_to_origin(sk, arc.endSketchPoint, ex, ey, ex, ey)
-                try:
-                    dr = dims.addRadialDimension(
-                        arc, adsk.core.Point3D.create((cx + r * 0.7) * MM, (cy + r * 0.7) * MM, 0)
-                    )
-                    dr.parameter.expression = f"{r:.6g} mm"
-                except RuntimeError:
-                    pass
-                prev_sk_pt = arc.endSketchPoint
-                created_curves.append(("A", arc, seg))
+                    _dim_point_to_origin(sk, arc_end_pt, ex, ey, ex, ey)
+                # Pin arc center explicitly so arc has zero reflection ambiguity
+                _dim_point_to_origin(sk, arc.centerSketchPoint, cx, cy, cx, cy)
+                prev_sk_pt = arc_end_pt
 
 
 def _profile_rings_mm(prof) -> Tuple[List[Tuple[float, float]], List[List[Tuple[float, float]]]]:
-    """Tessellate a Fusion Profile's outer and inner loops into 2D sketch-space mm rings."""
+    """Tessellate a Fusion Profile's outer and inner loops into consistently oriented 2D sketch-space mm rings."""
     outer: List[Tuple[float, float]] = []
     inners: List[List[Tuple[float, float]]] = []
     line_type = adsk.core.Curve3DTypes.Line3DCurveType
     loops = prof.profileLoops
     for li in range(loops.count):
         lp = loops.item(li)
-        ring: List[Tuple[float, float]] = []
+        curve_polylines: List[List[Tuple[float, float]]] = []
         curves = lp.profileCurves
         for ci in range(curves.count):
             pc = curves.item(ci)
             geom = pc.geometry
+            pts_c: List[Tuple[float, float]] = []
             if geom.curveType == line_type:
                 ln = adsk.core.Line3D.cast(geom)
-                for pt in (ln.startPoint, ln.endPoint):
-                    xy = (pt.x * 10.0, pt.y * 10.0)
-                    if not ring or math.hypot(xy[0] - ring[-1][0], xy[1] - ring[-1][1]) > 1e-3:
-                        ring.append(xy)
-                continue
-            ev = geom.evaluator
-            ok, p0, p1 = ev.getParameterExtents()
-            if not ok:
-                continue
-            ok2, strokes = ev.getStrokes(p0, p1, 0.01)  # 0.1 mm chord tolerance
-            if not ok2 or not strokes:
-                continue
-            for pt in strokes:
-                xy = (pt.x * 10.0, pt.y * 10.0)
+                pts_c = [(ln.startPoint.x * 10.0, ln.startPoint.y * 10.0), (ln.endPoint.x * 10.0, ln.endPoint.y * 10.0)]
+            else:
+                ev = geom.evaluator
+                ok, p0, p1 = ev.getParameterExtents()
+                if not ok:
+                    continue
+                ok2, strokes = ev.getStrokes(p0, p1, 0.01)  # 0.1 mm chord tolerance
+                if not ok2 or not strokes:
+                    continue
+                pts_c = [(pt.x * 10.0, pt.y * 10.0) for pt in strokes]
+            if len(pts_c) >= 2:
+                curve_polylines.append(pts_c)
+
+        # Orient first curve to meet second curve, then chain every subsequent curve continuously
+        ring: List[Tuple[float, float]] = []
+        if len(curve_polylines) >= 2:
+            c0, c1 = curve_polylines[0], curve_polylines[1]
+            d_end = min(math.hypot(c0[-1][0] - c1[0][0], c0[-1][1] - c1[0][1]), math.hypot(c0[-1][0] - c1[-1][0], c0[-1][1] - c1[-1][1]))
+            d_start = min(math.hypot(c0[0][0] - c1[0][0], c0[0][1] - c1[0][1]), math.hypot(c0[0][0] - c1[-1][0], c0[0][1] - c1[-1][1]))
+            if d_start < d_end:
+                curve_polylines[0] = list(reversed(c0))
+        for pts_c in curve_polylines:
+            if ring:
+                ds = math.hypot(pts_c[0][0] - ring[-1][0], pts_c[0][1] - ring[-1][1])
+                de = math.hypot(pts_c[-1][0] - ring[-1][0], pts_c[-1][1] - ring[-1][1])
+                if de < ds:
+                    pts_c = list(reversed(pts_c))
+            for xy in pts_c:
                 if not ring or math.hypot(xy[0] - ring[-1][0], xy[1] - ring[-1][1]) > 1e-3:
                     ring.append(xy)
         if lp.isOuter:

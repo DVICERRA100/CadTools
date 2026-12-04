@@ -25,9 +25,7 @@ from contextlib import contextmanager
 import json
 import math
 import os
-import struct
-import sys
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from _cg_render import (
     _load_macos_cg,
@@ -36,7 +34,6 @@ from _cg_render import (
     _stitch_tiles,
 )
 from _geom_math import (
-    is_cots_occ as _is_cots_occ,
     iter_timeline_leaves as _gm_iter_timeline_leaves,
     matrix_pose_delta as _matrix_pose_delta,
     orthonormalize_rigid_4x4 as _orthonormalize_rigid_4x4,
@@ -461,15 +458,8 @@ def edit_sketch(
 
 
 def iter_timeline_leaves(tl: adsk.fusion.Timeline):
-    """Yield (location, TimelineObject) for every non-group item, descending into groups."""
-    for i in range(tl.count):
-        item = tl.item(i)
-        if item.isGroup:
-            grp = adsk.fusion.TimelineGroup.cast(item)
-            for k in range(grp.count):
-                yield f"{i}.{k}", grp.item(k)
-        else:
-            yield str(i), item
+    """Yield (location, TimelineObject) for every non-group item, descending into groups cleanly (deduping expanded groups)."""
+    yield from _gm_iter_timeline_leaves(tl)
 
 
 def unhealthy_timeline_items(design: adsk.fusion.Design) -> list:
@@ -736,13 +726,28 @@ def assign_material(
                 cloned = doc_mats.addByCopy(base_mat, primary_target)
                 if density_g_cm3 is not None:
                     prop = cloned.materialProperties.itemById("structural_Density")
-                    if prop is not None:
-                        # Fusion stores density in kg/mm^3 or g/cm^3 depending on property; kg/cm^3 = g/cm^3 * 1e-3
-                        prop.value = float(density_g_cm3) * 1e-6  # kg/mm^3
+                    if prop is None:
+                        if strict:
+                            raise CADRuleError(
+                                f"assign_material(): cloned material '{primary_target}' has no 'structural_Density' property."
+                            )
+                    else:
+                        fprop = (
+                            adsk.core.FloatProperty.cast(prop)
+                            if (adsk is not None and hasattr(adsk, "core") and hasattr(adsk.core, "FloatProperty"))
+                            else None
+                        ) or prop
+                        # Fusion FloatProperty 'structural_Density' uses SI kg/m^3 (1 g/cm^3 = 1000.0 kg/m^3)!
+                        fprop.value = float(density_g_cm3) * 1000.0
                 comp.material = cloned
                 return cloned.name
-            except Exception:
-                pass
+            except CADRuleError:
+                raise
+            except Exception as exc:
+                if strict:
+                    raise CADRuleError(
+                        f"assign_material(): failed cloning/calibrating material '{primary_target}' from '{base_mat.name}': {exc}"
+                    ) from exc
         comp.material = base_mat
         return base_mat.name
 
@@ -1640,7 +1645,7 @@ def project_and_offset(
             f"project_and_offset requires an expression string (e.g. 'wall_t' or 'clr_slip'), got {offset_expr!r}."
         )
     design = sketch.parentComponent.parentDesign
-    eval_cm = design.unitsManager.evaluateExpression(offset_expr, "cm")
+    eval_cm = design.unitsManager.evaluateExpression(offset_expr, "mm") * MM
     if abs(eval_cm) < 1e-6:
         raise CADRuleError(f"offset_expr='{offset_expr}' evaluated to 0 mm; provide a non-zero expression.")
 
@@ -1662,14 +1667,13 @@ def project_and_offset(
 
         dims_before = sketch.sketchDimensions.count
         offset_curves = sketch.offset(curves, dir_pt, abs(eval_cm))
-        mag_expr = offset_expr.strip()
-        if mag_expr.startswith("-"):
-            mag_expr = mag_expr[1:].strip()
+        raw_expr = offset_expr.strip()
+        mag_expr = f"-({raw_expr})" if eval_cm < 0 else raw_expr
         sk_dims = sketch.sketchDimensions
         for di in range(dims_before, sk_dims.count):
             dim = sk_dims.item(di)
             if dim.parameter is not None:
-                # Preserve the exact sign Fusion chose toward `dir_pt` while binding the magnitude expression
+                # Preserve the exact sign Fusion chose toward `dir_pt` while binding the positive magnitude expression
                 sign_prefix = "-" if dim.parameter.value < 0 else ""
                 dim.parameter.expression = f"{sign_prefix}({mag_expr})"
     return offset_curves
@@ -2222,7 +2226,7 @@ def _check_fillet_dfm(comp: adsk.fusion.Component, edge_list: list, radius_expr:
         return
     up = adsk.core.Vector3D.create(*[float(v) for v in ax_raw])
     up.normalize()
-    r_mm = design.unitsManager.evaluateExpression(radius_expr, "cm") / MM
+    r_mm = design.unitsManager.evaluateExpression(radius_expr, "mm")
 
     if proc == "fdm":
         # Ban filleting ANY down-facing horizontal edge (build-plate OR internal bridge underside!)
@@ -2593,7 +2597,7 @@ def add_counterbored_holes(
     """
     design = comp.parentDesign
     if screw_head_od_mm is not None:
-        cb_mm = design.unitsManager.evaluateExpression(cb_dia_expr, "cm") / MM
+        cb_mm = design.unitsManager.evaluateExpression(cb_dia_expr, "mm")
         spec = _part_spec(design, comp)
         min_clr = 0.30 if (spec and spec.get("process") == "fdm") else 0.15
         if cb_mm - screw_head_od_mm < min_clr - 1e-4:
@@ -2626,30 +2630,33 @@ def add_counterbored_holes(
 
 
 _ISO_TAP_DRILL_MM = {
-    "M2": 1.6,
-    "M2.5": 2.05,
-    "M3": 2.5,
-    "M4": 3.3,
-    "M5": 4.2,
-    "M6": 5.0,
+    "M2x0.4": 1.6,
+    "M2.5x0.45": 2.05,
+    "M3x0.5": 2.5,
+    "M4x0.7": 3.3,
+    "M5x0.8": 4.2,
+    "M6x1.0": 5.0,
+    "M6x1": 5.0,
+    "M8x1.25": 6.8,
 }
 
 
 def _parse_iso_metric_designation(designation: str) -> Tuple[str, str, str]:
     """
     Normalize e.g. `'M3×0.5'` / `'M3x0.5'` / `'M3'` -> `(size_str, designation_str, tap_drill_expr)`.
+    Keyed by full `(size, pitch)` designation so fine pitches (e.g. `M6x0.5`) use `nominal - pitch`!
     """
     s = str(designation or "").strip().replace("×", "x").replace("X", "x").replace(" ", "")
     if "x" in s:
         head, pitch = s.split("x", 1)
     else:
         head = s
-        defaults = {"M2": "0.4", "M2.5": "0.45", "M3": "0.5", "M4": "0.7", "M5": "0.8", "M6": "1.0"}
+        defaults = {"M2": "0.4", "M2.5": "0.45", "M3": "0.5", "M4": "0.7", "M5": "0.8", "M6": "1.0", "M8": "1.25"}
         pitch = defaults.get(head.upper(), "0.5")
     head_u = head.upper()
     size_str = head_u[1:] if head_u.startswith("M") else head_u
     desig = f"M{size_str}x{pitch}"
-    tap_d = _ISO_TAP_DRILL_MM.get(head_u, max(1.0, float(size_str) - float(pitch)))
+    tap_d = _ISO_TAP_DRILL_MM.get(desig, max(1.0, float(size_str) - float(pitch)))
     return size_str, desig, f"{tap_d:.3g} mm"
 
 
@@ -2675,7 +2682,8 @@ def add_thread(
     tf = comp.features.threadFeatures
     tq = tf.threadDataQuery
     t_type = tq.defaultMetricThreadType
-    t_info = tf.createThreadInfo(is_internal, t_type, size_str, desig, thread_class)
+    # Fusion ThreadFeatures.createThreadInfo(isInternal, threadType, threadDesignation, threadClass) takes 4 args!
+    t_info = tf.createThreadInfo(bool(is_internal), t_type, desig, thread_class)
     if t_info is None:
         raise CADRuleError(
             f"add_thread() could not resolve ThreadInfo for type={t_type!r}, size={size_str!r}, "
@@ -2892,8 +2900,12 @@ def add_as_built_joint(
         raise ValueError(f"Unsupported motion={motion!r}. Use 'rigid', 'revolute', 'cylindrical', or 'slider'.")
     j = root.asBuiltJoints.add(ab_in)
     j.name = name
-    if motion == "revolute" and (min_deg is not None or max_deg is not None):
-        rm = adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
+    if motion in ("revolute", "cylindrical") and (min_deg is not None or max_deg is not None):
+        rm = (
+            adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
+            if motion == "revolute"
+            else adsk.fusion.CylindricalJointMotion.cast(j.jointMotion)
+        )
         if rm:
             if min_deg is not None:
                 rm.rotationLimits.isMinimumValueEnabled = True
@@ -3205,9 +3217,11 @@ def stress_test_params_batch(
         if checks:
             checks()
     finally:
-        design.modifyParameters(params, orig_vals)
+        restore_ok = bool(design.modifyParameters(params, orig_vals))
         if refresh_ui:
             adsk.doEvents()
+    if not restore_ok:
+        raise CADRuleError(f"Failed to restore original parameter values after batch {list(deltas_by_name.keys())}.")
     remaining = unhealthy_timeline_items(design)
     if remaining:
         raise CADRuleError(f"Timeline unhealthy after restoring batch {list(deltas_by_name.keys())}: {remaining}")
@@ -3297,47 +3311,49 @@ def capture_views(
     des = adsk.fusion.Design.cast(app.activeProduct)
 
     saved_vis = []
-    if hide_occs:
-        for o in hide_occs:
-            saved_vis.append((o, o.isLightBulbOn))
-            o.isLightBulbOn = False
-
     saved_secs = []
-    if disable_sections and des is not None:
-        for sa in des.analyses.sectionAnalyses:
-            saved_secs.append((sa, sa.isLightBulbOn))
-            sa.isLightBulbOn = False
-
-    saved_glyphs = _suppress_ui_glyphs(des) if (hide_ui_glyphs and des is not None) else []
-
-    ux, uy, uz = up_axis
-    up = adsk.core.Vector3D.create(ux, uy, uz)
-    ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
-    h1 = up.crossProduct(ref)
-    h1.normalize()
-    h2 = up.crossProduct(h1)
-    h2.normalize()
-
-    def _dir(a, b, c):
-        v = adsk.core.Vector3D.create(
-            h1.x * a + h2.x * b + up.x * c,
-            h1.y * a + h2.y * b + up.y * c,
-            h1.z * a + h2.z * b + up.z * c,
-        )
-        v.normalize()
-        return v
-
-    all_dirs = {
-        "iso": _dir(1, 1, 1),
-        "iso_rear_bottom": _dir(-1, -1, -1),
-        "front": _dir(0, 1, 0),
-        "side": _dir(1, 0, 0),
-        "top": _dir(0, 0, 1),
-    }
-    ext = fmt.lstrip(".").lower()
-    origin_pt = adsk.core.Point3D.create(0, 0, 0)
-    paths = []
+    saved_glyphs = []
     try:
+        if hide_occs:
+            for o in hide_occs:
+                saved_vis.append((o, o.isLightBulbOn))
+                o.isLightBulbOn = False
+
+        if disable_sections and des is not None:
+            for sa in des.analyses.sectionAnalyses:
+                saved_secs.append((sa, sa.isLightBulbOn))
+                sa.isLightBulbOn = False
+
+        if hide_ui_glyphs and des is not None:
+            saved_glyphs = _suppress_ui_glyphs(des)
+
+        ux, uy, uz = up_axis
+        up = adsk.core.Vector3D.create(ux, uy, uz)
+        ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
+        h1 = up.crossProduct(ref)
+        h1.normalize()
+        h2 = up.crossProduct(h1)
+        h2.normalize()
+
+        def _dir(a, b, c):
+            v = adsk.core.Vector3D.create(
+                h1.x * a + h2.x * b + up.x * c,
+                h1.y * a + h2.y * b + up.y * c,
+                h1.z * a + h2.z * b + up.z * c,
+            )
+            v.normalize()
+            return v
+
+        all_dirs = {
+            "iso": _dir(1, 1, 1),
+            "iso_rear_bottom": _dir(-1, -1, -1),
+            "front": _dir(0, 1, 0),
+            "side": _dir(1, 0, 0),
+            "top": _dir(0, 0, 1),
+        }
+        ext = fmt.lstrip(".").lower()
+        origin_pt = adsk.core.Point3D.create(0, 0, 0)
+        paths = []
         for label in views:
             if label not in all_dirs:
                 raise ValueError(f"Unknown view '{label}'. Valid: {sorted(all_dirs.keys())}")
@@ -3578,6 +3594,8 @@ def run_kinematic_sweep(
     for coll in (root.joints, root.asBuiltJoints):
         for ji in range(coll.count):
             j = coll.item(ji)
+            if getattr(j, "isSuppressed", False):
+                continue
             jm = getattr(j, "jointMotion", None)
             mtype = jm.objectType.split("::")[-1] if jm else "Unknown"
             o1 = _top_name(getattr(j, "occurrenceOne", None))
@@ -3585,12 +3603,18 @@ def run_kinematic_sweep(
             if "Rigid" in mtype:
                 if o1 and o2:
                     rigid_edges.append((o1, o2))
+                elif o1 and not o2 and o1 not in grounded_names:
+                    grounded_names.append(o1)
+                elif o2 and not o1 and o2 not in grounded_names:
+                    grounded_names.append(o2)
             else:
                 non_rigid_joints.append(j)
                 if o1 and o2:
                     non_rigid_edges.append((o1, o2))
     for rgi in range(root.rigidGroups.count):
         rg = root.rigidGroups.item(rgi)
+        if getattr(rg, "isSuppressed", False):
+            continue
         members = [_top_name(rg.occurrences.item(k)) for k in range(rg.occurrences.count)]
         for k in range(len(members) - 1):
             if members[k] and members[k + 1]:
@@ -3599,21 +3623,26 @@ def run_kinematic_sweep(
     if joint is None:
         if not non_rigid_joints:
             return {"status": "SKIPPED", "reason": "no_moving_joints", "poses": []}
-        # Prefer a Revolute joint with both limits enabled
+        # Prefer a Revolute joint with both limits enabled, else any Revolute joint
         for j in non_rigid_joints:
-            rm = adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
-            if rm is not None and rm.rotationLimits.isMinimumValueEnabled and rm.rotationLimits.isMaximumValueEnabled:
+            rm_cand = adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
+            if rm_cand is not None and rm_cand.rotationLimits.isMinimumValueEnabled and rm_cand.rotationLimits.isMaximumValueEnabled:
                 joint = j
                 break
+        if joint is None:
+            for j in non_rigid_joints:
+                if adsk.fusion.RevoluteJointMotion.cast(j.jointMotion) is not None:
+                    joint = j
+                    break
         if joint is None:
             joint = non_rigid_joints[0]
 
     rm = adsk.fusion.RevoluteJointMotion.cast(joint.jointMotion)
     if rm is None:
         return {
-            "status": "SKIPPED",
+            "status": "FAIL",
             "joint": getattr(joint, "name", "joint"),
-            "reason": "non_revolute_driver",
+            "reason": "UNSUPPORTED_MOVING_JOINT_DRIVER: moving non-revolute joint requires explicit kinematic verification.",
             "poses": [],
         }
 
@@ -3833,9 +3862,13 @@ def verify_part_gate(
                     exempt = (sk.sketchCurves.sketchFittedSplines.count > 0 or sk.sketchTexts.count > 0)
                     if not exempt:
                         unconstrained.append(f"{comp.name}::{sk.name}")
+        healthy_states = {
+            adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState,
+            getattr(adsk.fusion.FeatureHealthStates, "SuppressedFeatureHealthState", 3),
+        }
         for fi in range(comp.features.count):
             ft = comp.features.item(fi)
-            if ft.healthState != adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState:
+            if ft.healthState not in healthy_states:
                 unhealthy.append({"name": f"{comp.name}::{ft.name}", "msg": ft.errorOrWarningMessage})
         if check_material and brief.get("parts"):
             pspec = brief["parts"].get(comp.name) or brief["parts"].get(pname)
@@ -3978,8 +4011,13 @@ def full_signoff_bundle(
             tile_size=tile_size,
         )
 
-    # 5. Composite 2x2 sheet (always with a hatched section plane unless explicitly disabled)
-    eff_section = section_plane if section_plane is not None else auto_section_plane(design, up_axis=up_axis)
+    # 5. Composite 2x2 sheet (section_plane=False disables section; None auto-picks)
+    if section_plane is False:
+        eff_section = None
+    elif section_plane is not None:
+        eff_section = section_plane
+    else:
+        eff_section = auto_section_plane(design, up_axis=up_axis)
     sheet_out = capture_composite_sheet(
         design,
         sheet_path,
@@ -3997,10 +4035,26 @@ def full_signoff_bundle(
         fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
     if sweep_result.get("status") == "FAIL":
         fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
-    if parity_report is not None and parity_report.get("verdict") != "PASS":
-        fail_reasons.append(f"cad_parity FAIL: {parity_report.get('failed_layers', [])}")
+    parity_failed_layers: List[str] = []
+    if parity_report is not None:
+        parity_failed_layers = list(
+            parity_report.get("failed_layers")
+            or [
+                lname for lname, linfo in (parity_report.get("layers") or {}).items()
+                if isinstance(linfo, dict) and linfo.get("status") != "PASS"
+            ]
+        )
+        if parity_report.get("verdict") != "PASS":
+            fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
 
     verdict = "PASS" if not fail_reasons else "FAIL"
+    resolved_triptych = (
+        (parity_report or {}).get("triptych_path")
+        or ((parity_report or {}).get("triptych") or {}).get("triptych_path")
+    )
+    if resolved_triptych and not os.path.exists(str(resolved_triptych)):
+        resolved_triptych = None
+    full_json_written: Optional[str] = json_path
     full_payload = {
         "verdict": verdict,
         "elapsed_s": round(_time.perf_counter() - t0, 3),
@@ -4012,8 +4066,8 @@ def full_signoff_bundle(
         "parity": parity_report,
         "artifacts": {
             "composite_sheet_path": sheet_out,
-            "triptych_path": (parity_report or {}).get("triptych_path") or triptych_path,
-            "full_json_path": json_path,
+            "triptych_path": resolved_triptych,
+            "full_json_path": full_json_written,
         },
         "fail_reasons": fail_reasons,
     }
@@ -4021,8 +4075,10 @@ def full_signoff_bundle(
         os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
         with open(json_path, "w", encoding="utf-8") as fh:
             json.dump(full_payload, fh, indent=2)
-    except Exception:
-        pass
+    except Exception as exc:
+        full_json_written = None
+        full_payload["artifacts"]["full_json_path"] = None
+        full_payload["warnings"] = [f"Failed writing signoff JSON '{json_path}': {exc}"]
 
     # Compact < 6 KB inline summary for the LLM & independent reviewer
     parity_layers_compact = None
@@ -4030,13 +4086,13 @@ def full_signoff_bundle(
         parity_layers_compact = {
             "verdict": parity_report.get("verdict"),
             "clean_fingerprint": parity_report.get("clean_fingerprint"),
-            "failed_layers": parity_report.get("failed_layers", []),
+            "failed_layers": parity_failed_layers,
             "layer_statuses": {
                 k: (v.get("status") if isinstance(v, dict) else v)
                 for k, v in (parity_report.get("layers") or {}).items()
             },
             "waived_regions_count": len(waived_regions or []),
-            "visual_diff": parity_report.get("visual_diff"),
+            "visual_diff": parity_report.get("visual_diff") or parity_report.get("triptych"),
         }
 
     return {

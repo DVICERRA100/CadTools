@@ -2369,6 +2369,15 @@ def inspect_part_blueprint(
             raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={loaded.count})")
         tb = loaded.item(smt_idx)
         bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices, emit_svg_path=emit_svg_path)
+        bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
+        all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
+        bp["hole_stacks"] = _group_coaxial_hole_stacks(
+            all_cyls,
+            frame=bp.get("frame"),
+            threads=packet.get("threads"),
+            cots_manifest=packet.get("cots_manifest"),
+        )
+        bp["interfaces"] = _join_part_interfaces(rec, packet)
         bp["blueprint_path"] = cache_path
         bp["cache_hit"] = False
         os.makedirs(cache_dir, exist_ok=True)
@@ -2456,14 +2465,21 @@ def extract_forensic_packet(
     else:
         smt_path = None
 
+    bucket1_hard_bugs = {
+        "interferences": audit_full.get("interferences", []),
+        "fastener_crashes": audit_full.get("fastener_crash_interferences", []),
+        "unhealthy_features": audit_full.get("unhealthy_features", []),
+        "sliver_or_surface_bodies": audit_full.get("sliver_or_surface_bodies", []),
+    }
+
     part_blueprints = []
     triage_verdict = str((triage or {}).get("verdict") or (triage or {}).get("mode") or "").upper()
     if include_part_blueprints and export_bodies and triage_verdict != "CLEAN":
         bp_dir = os.path.join(out_dir, "part_blueprints")
         os.makedirs(bp_dir, exist_ok=True)
         temp_packet_for_join = {
-            "neighbor_clearances": neighbor_clearances,
-            "kinematic_joints": kinematic_joints,
+            "neighbor_clearances": clearances,
+            "kinematic_joints": joints,
             "threads": threads,
             "coaxial_stacks": coaxial_stacks,
             "bucket1_hard_bugs": bucket1_hard_bugs,
@@ -2543,12 +2559,7 @@ def extract_forensic_packet(
         "neighbor_clearances": clearances,
         "coaxial_stacks": coaxial_stacks,
         "special_features": special_features,
-        "bucket1_hard_bugs": {
-            "interferences": audit_full.get("interferences", []),
-            "fastener_crashes": audit_full.get("fastener_crash_interferences", []),
-            "unhealthy_features": audit_full.get("unhealthy_features", []),
-            "sliver_or_surface_bodies": audit_full.get("sliver_or_surface_bodies", []),
-        },
+        "bucket1_hard_bugs": bucket1_hard_bugs,
         "bucket2_dfm_advisories": audit_full.get("dfm_findings", []),
         "user_parameters": audit_full.get("user_parameters", []),
     }
@@ -3356,42 +3367,50 @@ def verify_cad_parity(
     )
     verdict = "PASS" if hard_fails == 0 else "FAIL"
 
+    layers = {
+        "1_brep_xor_hausdorff": {
+            "status": "PASS" if not layer1_failures else "FAIL",
+            "matched_groups": len(groups),
+            "failures": layer1_failures,
+            "groups": layer1_results,
+            "defects": [d for d in all_defects if d["severity"] == "FAIL"][:30],
+        },
+        "2_cots_linkage_pose": {"status": "PASS" if not cots_issues else "FAIL", "issues": cots_issues},
+        "3_body_conservation": {
+            "status": "PASS" if not conservation_issues else "FAIL",
+            "issues": conservation_issues,
+            "retained_orphans_as_ref": sorted(retained_orphan_keys),
+            "unapproved_baseline_orphans_dropped": unaccounted_orphans,
+        },
+        "4_materials_and_threads": {
+            "status": "PASS" if (not thread_issues and not material_issues) else "FAIL",
+            "thread_issues": thread_issues,
+            "material_deltas": material_issues,
+        },
+        "5_neighbor_clearances": {"status": "PASS" if not clearance_issues else "FAIL", "issues": clearance_issues, "waived": waived_clearances},
+        "6_coaxial_stacks": {
+            "status": "PASS" if not coaxial_issues else "FAIL",
+            "old_count": len(old_stacks),
+            "new_count": len(new_stacks),
+            "issues": coaxial_issues,
+        },
+        "7_kinematic_joints": {"status": "PASS" if not kinematic_issues else "FAIL", "issues": kinematic_issues},
+    }
+    failed_layers = [name for name, info in layers.items() if info.get("status") != "PASS"]
+    triptych_path_raw = (triptych_report or {}).get("triptych_path")
+    triptych_path = triptych_path_raw if (triptych_path_raw and os.path.exists(str(triptych_path_raw))) else None
+
     return {
         "verdict": verdict,
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "baseline_doc": meta.get("document_name"),
         "clean_doc": clean_doc.name,
         "clean_fingerprint": clean_fingerprint,
+        "failed_layers": failed_layers,
+        "triptych_path": triptych_path,
+        "visual_diff": triptych_report,
         "visual_diff_caveat": visual_diff_caveat,
-        "layers": {
-            "1_brep_xor_hausdorff": {
-                "status": "PASS" if not layer1_failures else "FAIL",
-                "matched_groups": len(groups),
-                "failures": layer1_failures,
-                "groups": layer1_results,
-                "defects": [d for d in all_defects if d["severity"] == "FAIL"][:30],
-            },
-            "2_cots_linkage_pose": {"status": "PASS" if not cots_issues else "FAIL", "issues": cots_issues},
-            "3_body_conservation": {
-                "status": "PASS" if not conservation_issues else "FAIL",
-                "issues": conservation_issues,
-                "retained_orphans_as_ref": sorted(retained_orphan_keys),
-                "unapproved_baseline_orphans_dropped": unaccounted_orphans,
-            },
-            "4_materials_and_threads": {
-                "status": "PASS" if (not thread_issues and not material_issues) else "FAIL",
-                "thread_issues": thread_issues,
-                "material_deltas": material_issues,
-            },
-            "5_neighbor_clearances": {"status": "PASS" if not clearance_issues else "FAIL", "issues": clearance_issues, "waived": waived_clearances},
-            "6_coaxial_stacks": {
-                "status": "PASS" if not coaxial_issues else "FAIL",
-                "old_count": len(old_stacks),
-                "new_count": len(new_stacks),
-                "issues": coaxial_issues,
-            },
-            "7_kinematic_joints": {"status": "PASS" if not kinematic_issues else "FAIL", "issues": kinematic_issues},
-        },
+        "layers": layers,
         "triptych": triptych_report,
     }
 
@@ -3491,7 +3510,7 @@ def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
         matches.append((b, rec))
 
     for bi in range(root.bRepBodies.count):
-        _try_body(root.bRepBodies.item(bi), root.name, root.name, True)
+        _try_body(root.bRepBodies.item(bi), root.name, "Root", True)
 
     def _walk(occ):
         if _is_cots_occ(occ):
@@ -3685,28 +3704,33 @@ def verify_part_parity(
                     unconstrained_sketches.append(f"{comp.name}::{sk.name}")
                 elif is_exempt:
                     spline_or_text_exempt.append(f"{comp.name}::{sk.name}")
+        healthy_states = {adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState}
+        sup_state = getattr(adsk.fusion.FeatureHealthStates, "SuppressedFeatureHealthState", 3)
+        healthy_states.add(sup_state)
         for fi in range(comp.features.count):
             ft = comp.features.item(fi)
-            if ft.healthState != adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState:
+            if ft.healthState not in healthy_states:
                 unhealthy_features.append({"name": f"{comp.name}::{ft.name}", "msg": ft.errorOrWarningMessage})
 
     reasons = list(cmp_res["reasons"])
+    warnings: List[str] = []
     if require_fully_constrained_sketches and unconstrained_sketches:
         reasons.append(f"{len(unconstrained_sketches)} unconstrained sketch(es): {unconstrained_sketches[:5]}")
     if unhealthy_features:
         reasons.append(f"{len(unhealthy_features)} unhealthy feature(s)")
 
-    # 3. Material parity vs baseline
+    # 3. Material parity vs baseline (strict case-insensitive equality matching verify_cad_parity)
     material_mismatches = []
     if check_material:
         approved_mc = {str(x).lower() for x in (approved_material_changes or [])}
         old_mats = {str(old_recs[i].get("material") or "None").strip() for i in old_idxs}
+        old_mats_l = {m.lower() for m in old_mats}
         for _, nrec in new_matches:
             cname = str(nrec.get("component") or "")
             nmat = str(nrec.get("material") or "None").strip()
             if cname.lower() in approved_mc:
                 continue
-            if old_mats and nmat not in old_mats and not any(om.lower() in nmat.lower() for om in old_mats):
+            if old_mats_l and nmat.lower() not in old_mats_l:
                 material_mismatches.append({
                     "component": cname,
                     "expected": sorted(old_mats),
@@ -3715,7 +3739,7 @@ def verify_part_parity(
         if material_mismatches:
             reasons.append(f"Material mismatch on {len(material_mismatches)} body(ies): {material_mismatches[:3]}")
 
-    # 4. Thread parity vs baseline packet["threads"] inside part bbox
+    # 4. Thread parity vs baseline packet["threads"] inside part bbox (with t_global transform!)
     missing_threads = []
     if check_threads and packet.get("threads"):
         part_bb = [
@@ -3743,26 +3767,38 @@ def verify_part_parity(
             live_threads = _extract_thread_metadata(clean_design)
             for eth in expected_threads:
                 eloc = eth.get("location_mm")
+                eloc_clean = eloc
+                if eloc and len(eloc) >= 3 and t_global is not None:
+                    pt = adsk.core.Point3D.create(float(eloc[0]) / 10.0, float(eloc[1]) / 10.0, float(eloc[2]) / 10.0)
+                    pt.transformBy(t_global)
+                    eloc_clean = [pt.x * 10.0, pt.y * 10.0, pt.z * 10.0]
                 edes = str(eth.get("designation") or "").lower().replace("×", "x")
+                ecls = str(eth.get("thread_class") or "").strip().lower()
+                eint = eth.get("is_internal")
                 matched = False
                 for lth in live_threads:
                     ldes = str(lth.get("designation") or "").lower().replace("×", "x")
                     if edes and ldes and edes != ldes:
                         continue
+                    lcls = str(lth.get("thread_class") or "").strip().lower()
+                    if ecls and lcls and ecls != lcls:
+                        continue
+                    if eint is not None and lth.get("is_internal") is not None and bool(eint) != bool(lth.get("is_internal")):
+                        continue
                     lloc = lth.get("location_mm")
-                    if eloc and lloc and len(eloc) >= 3 and len(lloc) >= 3:
-                        d = math.sqrt(sum((float(eloc[k]) - float(lloc[k])) ** 2 for k in range(3)))
+                    if eloc_clean and lloc and len(eloc_clean) >= 3 and len(lloc) >= 3:
+                        d = math.sqrt(sum((float(eloc_clean[k]) - float(lloc[k])) ** 2 for k in range(3)))
                         if d <= 0.5:
                             matched = True
                             break
-                    elif not eloc:
+                    elif not eloc_clean:
                         matched = True
                         break
                 if not matched:
                     missing_threads.append({
                         "designation": eth.get("designation"),
                         "thread_class": eth.get("thread_class"),
-                        "location_mm": eloc,
+                        "location_mm": eloc_clean,
                     })
             if missing_threads:
                 reasons.append(f"{len(missing_threads)} missing baseline thread(s) on part: {missing_threads[:4]}")
@@ -3775,8 +3811,8 @@ def verify_part_parity(
             neighbor_interferences = inter.get("interferences", []) + inter.get("fastener_crash_interferences", [])
             if neighbor_interferences:
                 reasons.append(f"{len(neighbor_interferences)} local neighbor interference(s)/fastener crash(es)")
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.append(f"check_neighbors failed: {exc}")
 
     # 6. Per-part DFM scan (FDM air-bridged cavities / steep overhangs + CNC tool-R)
     dfm_findings = []
@@ -3791,8 +3827,8 @@ def verify_part_parity(
                 hard_dfm = [f for f in dfm_findings if f.get("severity") == "FAIL"]
                 if hard_dfm:
                     reasons.append(f"{len(hard_dfm)} hard FDM/DFM failure(s): {[f.get('kind') for f in hard_dfm[:3]]}")
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.append(f"check_dfm failed: {exc}")
 
     # 7. Local coaxial hole alignment check vs already-placed mating parts & fasteners
     coaxial_misalignments = []
@@ -3805,8 +3841,8 @@ def verify_part_parity(
                     coaxial_misalignments.append(pair)
             if coaxial_misalignments:
                 reasons.append(f"{len(coaxial_misalignments)} local coaxial hole misalignment(s)")
-        except Exception:
-            pass
+        except Exception as exc:
+            warnings.append(f"check_coaxial failed: {exc}")
 
     return {
         "verdict": "PASS" if not reasons else "FAIL",
@@ -3838,6 +3874,7 @@ def verify_part_parity(
         "dfm_findings": dfm_findings[:10],
         "coaxial_misalignments": coaxial_misalignments[:10],
         "reasons": reasons,
+        "warnings": warnings,
         "defects": failing_defects,
         "shifted_pairs": cmp_res["shifted_pairs"],
     }
