@@ -18,7 +18,7 @@ import numpy as np
 
 from .freeform import EXACT, _refit, _split_disconnected
 from .primitives import NICE, Cone, Cylinder, Plane, Sphere, Torus, fit_curved, fit_plane
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .units import scaled_tolerance
 
 WRONG = 3.0  # a face whose vertices lie this x the tolerance off its surface (median) has the wrong kind
@@ -32,7 +32,8 @@ def regularize(mesh, segmentation, tol=None):
     tol = segmentation.fit_tolerance(scaled_tolerance(mesh.diagonal, 1e-5)) if tol is None else tol
     labels = segmentation.labels
     n_faces = len(segmentation.surfaces)
-    points = [mesh.vertices[np.unique(mesh.triangles[labels == i])] for i in range(n_faces)]
+    face_tris = group_indices(labels, n_faces)
+    points = [mesh.vertices[np.unique(mesh.triangles[ts])] for ts in face_tris]
     areas = mesh.triangle_areas()
     valid = (labels >= 0) & (labels < n_faces)
     weights = np.bincount(labels[valid], weights=areas[valid], minlength=n_faces)
@@ -65,9 +66,9 @@ def refit(mesh, segmentation, rounds=8):
     one face: two faces on one surface share no proper edge."""
     labels, surfaces = segmentation.labels, list(segmentation.surfaces)
     areas = mesh.triangle_areas()
-    faces = [np.flatnonzero(labels == f) for f in range(len(surfaces))]
+    faces = group_indices(labels, len(surfaces))
 
-    centres = mesh.vertices[mesh.triangles].mean(axis=1)
+    centres = mesh.triangle_centres()
     normals = mesh.triangle_normals()
 
     def off(s, tris, facets=True):
@@ -143,7 +144,8 @@ def refit(mesh, segmentation, rounds=8):
             break
         for tri, (d, other) in best.items():
             labels[tri], own[tri], corners[tri] = other, d, d
-    points = [mesh.vertices[np.unique(mesh.triangles[(labels == f) & (corners <= tol)])] for f in range(len(surfaces))]
+    inlier_tris = group_indices(np.where(corners <= tol, labels, -1), len(surfaces))
+    points = [mesh.vertices[np.unique(mesh.triangles[ts])] for ts in inlier_tris]
 
     def same(f, g):
         return (surfaces[f].kind == surfaces[g].kind and surfaces[f].kind in EXACT and len(points[f]) and len(points[g])

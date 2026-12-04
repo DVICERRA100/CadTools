@@ -12,9 +12,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .bspline import basis_many
+from .bspline import basis_and_deriv_many, basis_many
 from .primitives import ALIGNED, fit_axial, fit_curved, fit_plane, fit_sphere, fit_torus, refine
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .units import scaled_tolerance
 
 KINK = (0.1, 10.0)  # degrees: joins in this range are between slices of one smooth area
@@ -43,58 +43,113 @@ class FreeformSurface:
         nu, nv, _ = self.control.shape
         bu = basis_many(self.knots_u, self.degree, np.atleast_1d(u), nu)
         bv = basis_many(self.knots_v, self.degree, np.atleast_1d(v), nv)
-        return np.einsum('ki,kj,ijd->kd', bu, bv, self.control)
+        tmp_v = np.einsum('kj,ijd->kid', bv, self.control)
+        return np.einsum('ki,kid->kd', bu, tmp_v)
+
+    def evaluate_and_derivs(self, u, v):
+        """Return (S, dS/du, dS/dv) each of shape (K, 3) using exact B-spline derivatives."""
+        nu, nv, _ = self.control.shape
+        bu, dbu = basis_and_deriv_many(self.knots_u, self.degree, np.atleast_1d(u), nu)
+        bv, dbv = basis_and_deriv_many(self.knots_v, self.degree, np.atleast_1d(v), nv)
+        tmp_v = np.einsum('kj,ijd->kid', bv, self.control)
+        tmp_dv = np.einsum('kj,ijd->kid', dbv, self.control)
+        s = np.einsum('ki,kid->kd', bu, tmp_v)
+        su = np.einsum('ki,kid->kd', dbu, tmp_v)
+        sv = np.einsum('ki,kid->kd', bu, tmp_dv)
+        return s, su, sv
+
+    def _closest_with_point(self, points, iterations=8):
+        """(u, v, S(u, v)) of the nearest surface point using a 2-level coarse-to-fine grid
+        followed by Gauss-Newton with analytic B-spline derivatives."""
+        if not hasattr(self, '_coarse_grid'):
+            fine_n = int(np.clip(6 * max(self.control.shape[:2]), 40, 240))
+            coarse_n = min(fine_n, max(16, int(np.ceil(np.sqrt(fine_n) * 2.5))))
+            g = np.linspace(0.0, 1.0, coarse_n)
+            uu, vv = np.meshgrid(g, g, indexing='ij')
+            gu, gv = uu.ravel(), vv.ravel()
+            gp = self.evaluate(gu, gv)
+            step = 1.0 / max(coarse_n - 1, 1)
+            object.__setattr__(self, '_coarse_grid', (gu, gv, gp, step))
+        gu, gv, gp, coarse_step = self._coarse_grid
+        points = np.atleast_2d(np.asarray(points, dtype=np.float64))
+        n_pts = len(points)
+        if n_pts == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+        # Level 1: coarse grid search (squared distance, no sqrt)
+        start = np.empty(n_pts, dtype=np.int64)
+        for k in range(0, n_pts, 64):
+            diff = points[k:k + 64, None, :] - gp[None, :, :]
+            start[k:k + 64] = np.argmin(np.einsum('ijk,ijk->ij', diff, diff), axis=1)
+
+        # Level 2: 5x5 local fine refinement around each point's winning coarse cell
+        u0 = gu[start]
+        v0 = gv[start]
+        offs = np.linspace(-coarse_step, coarse_step, 5)
+        ou, ov = np.meshgrid(offs, offs, indexing='ij')
+        ou, ov = ou.ravel(), ov.ravel()  # (25,)
+        cand_u = np.clip(u0[:, None] + ou[None, :], 0.0, 1.0)
+        cand_v = np.clip(v0[:, None] + ov[None, :], 0.0, 1.0)
+        cand_s = self.evaluate(cand_u.ravel(), cand_v.ravel()).reshape(n_pts, 25, 3)
+        diff2 = points[:, None, :] - cand_s
+        best_local = np.argmin(np.einsum('ijk,ijk->ij', diff2, diff2), axis=1)
+        row_idx = np.arange(n_pts)
+        u = cand_u[row_idx, best_local].copy()
+        v = cand_v[row_idx, best_local].copy()
+        s = cand_s[row_idx, best_local].copy()
+        r = points - s
+        r_sq = np.einsum('ij,ij->i', r, r)
+
+        # Level 3: Gauss-Newton polish with analytic B-spline derivatives
+        for _ in range(iterations):
+            s_cur, su, sv = self.evaluate_and_derivs(u, v)
+            r = points - s_cur
+            a11 = np.einsum('ij,ij->i', su, su)
+            a12 = np.einsum('ij,ij->i', su, sv)
+            a22 = np.einsum('ij,ij->i', sv, sv)
+            b1 = np.einsum('ij,ij->i', su, r)
+            b2 = np.einsum('ij,ij->i', sv, r)
+            det = a11 * a22 - a12 * a12
+            ok = np.abs(det) > 1e-30
+            safe_det = np.where(ok, det, 1.0)
+            du = np.where(ok, (a22 * b1 - a12 * b2) / safe_det, 0.0)
+            dv = np.where(ok, (a11 * b2 - a12 * b1) / safe_det, 0.0)
+            nu_p = np.clip(u + du, 0.0, 1.0)
+            nv_p = np.clip(v + dv, 0.0, 1.0)
+            ns = self.evaluate(nu_p, nv_p)
+            nr = points - ns
+            nr_sq = np.einsum('ij,ij->i', nr, nr)
+            better = nr_sq < r_sq
+            if not better.any():
+                break
+            u = np.where(better, nu_p, u)
+            v = np.where(better, nv_p, v)
+            s = np.where(better[:, None], ns, s_cur)
+            r_sq = np.where(better, nr_sq, r_sq)
+            if max(float(np.abs(du[better]).max()), float(np.abs(dv[better]).max())) < 1e-10:
+                break
+        return u, v, s
 
     def closest(self, points, iterations=8):
-        """(u, v) of the nearest surface point for each point: start at the nearest of a
-        grid of samples (several per control-point span), then Gauss-Newton on (u, v),
-        taking a step only where it brings the surface point nearer."""
-        if not hasattr(self, '_grid'):
-            g = np.linspace(0, 1, int(np.clip(6 * max(self.control.shape[:2]), 40, 240)))
-            uu, vv = np.meshgrid(g, g, indexing='ij')
-            object.__setattr__(self, '_grid', (uu.ravel(), vv.ravel(), self.evaluate(uu.ravel(), vv.ravel())))
-        gu, gv, gp = self._grid
-        points = np.atleast_2d(points)
-        start = np.empty(len(points), dtype=int)
-        for k in range(0, len(points), 32):  # in chunks: points x grid x 3 floats
-            start[k:k + 32] = np.argmin(((points[k:k + 32, None] - gp[None]) ** 2).sum(-1), axis=1)
-        u, v = gu[start].copy(), gv[start].copy()
-        s = self.evaluate(u, v)
-        h = 1e-6
-        for _ in range(iterations):
-            su = (self.evaluate(np.minimum(u + h, 1), v) - self.evaluate(np.maximum(u - h, 0), v)) / (np.minimum(u + h, 1) - np.maximum(u - h, 0))[:, None]
-            sv = (self.evaluate(u, np.minimum(v + h, 1)) - self.evaluate(u, np.maximum(v - h, 0))) / (np.minimum(v + h, 1) - np.maximum(v - h, 0))[:, None]
-            r = points - s
-            a11, a12, a22 = (su * su).sum(1), (su * sv).sum(1), (sv * sv).sum(1)
-            b1, b2 = (su * r).sum(1), (sv * r).sum(1)
-            det = a11 * a22 - a12 ** 2
-            ok = np.abs(det) > 1e-30
-            du = np.where(ok, (a22 * b1 - a12 * b2) / np.where(ok, det, 1), 0)
-            dv = np.where(ok, (a11 * b2 - a12 * b1) / np.where(ok, det, 1), 0)
-            nu, nv = np.clip(u + du, 0, 1), np.clip(v + dv, 0, 1)
-            ns = self.evaluate(nu, nv)
-            better = np.linalg.norm(points - ns, axis=1) < np.linalg.norm(r, axis=1)
-            u, v, s = np.where(better, nu, u), np.where(better, nv, v), np.where(better[:, None], ns, s)
-            if not better.any() or max(np.abs(du[better]).max(), np.abs(dv[better]).max()) < 1e-10:
-                break
+        """(u, v) of the nearest surface point for each point."""
+        u, v, _ = self._closest_with_point(points, iterations=iterations)
         return u, v
 
     def distance(self, points):
-        u, v = self.closest(points)
-        return np.linalg.norm(np.atleast_2d(points) - self.evaluate(u, v), axis=1)
+        _, _, s = self._closest_with_point(points)
+        return np.linalg.norm(np.atleast_2d(points) - s, axis=1)
 
     def signed_distance(self, points):
-        u, v = self.closest(points)
-        return np.einsum('ij,ij->i', np.atleast_2d(points) - self.evaluate(u, v), self._normal(u, v))
+        u, v, s = self._closest_with_point(points)
+        return np.einsum('ij,ij->i', np.atleast_2d(points) - s, self._normal(u, v))
 
     def normal_at(self, points):
-        return self._normal(*self.closest(points))
+        u, v, _ = self._closest_with_point(points)
+        return self._normal(u, v)
 
     def _normal(self, u, v):
-        """dS/du x dS/dv (the NURBS's own normal)."""
-        h = 1e-6
-        su = self.evaluate(np.minimum(u + h, 1), v) - self.evaluate(np.maximum(u - h, 0), v)
-        sv = self.evaluate(u, np.minimum(v + h, 1)) - self.evaluate(u, np.maximum(v - h, 0))
+        """dS/du x dS/dv (the NURBS's own analytic normal)."""
+        _, su, sv = self.evaluate_and_derivs(u, v)
         n = np.cross(su, sv)
         length = np.linalg.norm(n, axis=1, keepdims=True)
         return np.divide(n, length, out=np.zeros_like(n), where=length > 0)
@@ -123,11 +178,12 @@ def fit_freeform(points, normals, centres, weights, tol):
             nu, nv = (int(np.clip(np.ceil(span[k] / spacing) + 3, 4, MAX_GRID)) for k in (0, 1))
             if nu * nv > len(pick):
                 break  # the smoothing term settles what the points leave open
+            prep = _prepare_grid(points[pick], uv[pick], nu, nv)
             for smoothing in SMOOTHINGS:
-                surface = _fit_grid(points[pick], uv[pick], nu, nv, smoothing)
+                surface = _solve_grid(prep, nu, nv, smoothing)
                 # The surface point at each point's own parameter is at least as far as
                 # the nearest one, so this check is conservative and needs no search.
-                at = _design(surface.knots_u, surface.knots_v, nu, nv, uv) @ surface.control.reshape(-1, 3)
+                at = surface.evaluate(uv[:, 0], uv[:, 1])
                 if np.linalg.norm(at - points, axis=1).max() > tol:
                     break  # more smoothing only fits worse
                 if not folds(surface):
@@ -143,10 +199,7 @@ def folds(surface, samples=41):
     count too."""
     g = np.linspace(0, 1, samples)
     uu, vv = np.meshgrid(g, g, indexing='ij')
-    u, v = uu.ravel(), vv.ravel()
-    h = 1e-4
-    su = surface.evaluate(np.minimum(u + h, 1), v) - surface.evaluate(np.maximum(u - h, 0), v)
-    sv = surface.evaluate(u, np.minimum(v + h, 1)) - surface.evaluate(u, np.maximum(v - h, 0))
+    _, su, sv = surface.evaluate_and_derivs(uu.ravel(), vv.ravel())
     n = np.cross(su, sv)
     length = np.linalg.norm(n, axis=1)
     med = float(np.median(length))
@@ -219,15 +272,11 @@ def _unwrap(angles):
     return (angles - seam) % (2 * np.pi)
 
 
-def _fit_grid(points, uv, nu, nv, smoothing):
-    ku = np.r_[np.zeros(4), np.linspace(0, 1, nu - 2)[1:-1], np.ones(4)]
-    kv = np.r_[np.zeros(4), np.linspace(0, 1, nv - 2)[1:-1], np.ones(4)]
-    a = _design(ku, kv, nu, nv, uv)
-    # Smoothing: each control point near the average of its grid neighbours, so parts of
-    # the grid the points don't pin down stay calm instead of flying off.
+def _laplacian_matrix(nu, nv):
+    """4-neighbor graph Laplacian L on a (nu, nv) control grid (only used on lstsq fallback)."""
     m = nu * nv
     idx = np.arange(m).reshape(nu, nv)
-    L = np.zeros((m, m))
+    L = np.zeros((m, m), dtype=np.float64)
     if nu > 1:
         ai, bi = idx[:-1, :].ravel(), idx[1:, :].ravel()
         L[ai, bi] = -1.0
@@ -240,11 +289,70 @@ def _fit_grid(points, uv, nu, nv, smoothing):
         L[bj, aj] = -1.0
         np.add.at(L, (aj, aj), 1.0)
         np.add.at(L, (bj, bj), 1.0)
+    return L
+
+
+def _laplacian_gram(nu, nv):
+    """Exact L.T @ L assembled directly in O(m) via 2D grid stencil indexing."""
+    m = nu * nv
+    idx = np.arange(m).reshape(nu, nv)
+    deg = np.zeros((nu, nv), dtype=np.float64)
+    if nu > 1:
+        deg[:-1, :] += 1.0
+        deg[1:, :] += 1.0
+    if nv > 1:
+        deg[:, :-1] += 1.0
+        deg[:, 1:] += 1.0
+    deg_flat = deg.ravel()
+    ltl = np.zeros((m, m), dtype=np.float64)
+    flat = np.arange(m)
+    ltl[flat, flat] = deg_flat * (deg_flat + 1.0)
+    if nu > 1:
+        a, b = idx[:-1, :].ravel(), idx[1:, :].ravel()
+        w = -(deg_flat[a] + deg_flat[b])
+        ltl[a, b] = w
+        ltl[b, a] = w
+    if nv > 1:
+        a, b = idx[:, :-1].ravel(), idx[:, 1:].ravel()
+        w = -(deg_flat[a] + deg_flat[b])
+        ltl[a, b] = w
+        ltl[b, a] = w
+    if nu > 1 and nv > 1:
+        a, b = idx[:-1, :-1].ravel(), idx[1:, 1:].ravel()
+        ltl[a, b] = 2.0
+        ltl[b, a] = 2.0
+        a, b = idx[1:, :-1].ravel(), idx[:-1, 1:].ravel()
+        ltl[a, b] = 2.0
+        ltl[b, a] = 2.0
+    if nu > 2:
+        a, b = idx[:-2, :].ravel(), idx[2:, :].ravel()
+        ltl[a, b] = 1.0
+        ltl[b, a] = 1.0
+    if nv > 2:
+        a, b = idx[:, :-2].ravel(), idx[:, 2:].ravel()
+        ltl[a, b] = 1.0
+        ltl[b, a] = 1.0
+    return ltl
+
+
+def _prepare_grid(points, uv, nu, nv):
+    """Precompute knot vectors, normal-equation Gram matrices, and stencil L^T L once per (nu, nv)."""
+    ku = np.r_[np.zeros(4), np.linspace(0, 1, nu - 2)[1:-1], np.ones(4)]
+    kv = np.r_[np.zeros(4), np.linspace(0, 1, nv - 2)[1:-1], np.ones(4)]
+    a = _design(ku, kv, nu, nv, uv)
     mean = points.mean(axis=0)
     q = points - mean
-    weight = smoothing * np.sqrt(len(points) / m)
-    ata = a.T @ a + (weight * weight) * (L.T @ L)
+    ata_base = a.T @ a
     atq = a.T @ q
+    ltl = _laplacian_gram(nu, nv)
+    return ku, kv, a, mean, q, ata_base, atq, ltl
+
+
+def _solve_grid(prep, nu, nv, smoothing):
+    ku, kv, a, mean, q, ata_base, atq, ltl = prep
+    m = nu * nv
+    weight = smoothing * np.sqrt(len(q) / m)
+    ata = ata_base + (weight * weight) * ltl
     try:
         chol = np.linalg.cholesky(ata)
         diag = np.diag(chol)
@@ -255,10 +363,15 @@ def _fit_grid(points, uv, nu, nv, smoothing):
         if not np.isfinite(control).all():
             raise np.linalg.LinAlgError
     except np.linalg.LinAlgError:
+        L = _laplacian_matrix(nu, nv)
         system = np.vstack([a, weight * L])
         rhs = np.vstack([q, np.zeros((m, 3))])
         control = mean + np.linalg.lstsq(system, rhs, rcond=None)[0]
     return FreeformSurface(control.reshape(nu, nv, 3), ku, kv)
+
+
+def _fit_grid(points, uv, nu, nv, smoothing):
+    return _solve_grid(_prepare_grid(points, uv, nu, nv), nu, nv, smoothing)
 
 
 def _design(ku, kv, nu, nv, uv):
@@ -292,30 +405,31 @@ def merge_freeform(mesh, segmentation, tol=None):
     _, angle = _face_borders(mesh, segmentation)
     lo, hi = KINK
     areas = mesh.triangle_areas()
-    slice_ = [_is_slice(mesh, labels, i, s, SLICE * fit_tol) for i, s in enumerate(surfaces)]
+    face_tris = group_indices(labels, len(surfaces))
+    slice_ = [_is_slice(mesh, face_tris[i], s, SLICE * fit_tol) for i, s in enumerate(surfaces)]
     normals = mesh.triangle_normals()
-    centres = mesh.vertices[mesh.triangles].mean(axis=1)
+    centres = mesh.triangle_centres()
     # Segmentation already joined whatever one surface fits within fit_tol; on a noisy
     # export, slices may still join within the larger allowance its scatter calls for.
     if intent_tolerance(mesh, segmentation) > fit_tol:
         labels, surfaces, slice_, angle = _merge_into_standard(
             mesh, labels, surfaces, slice_, angle, normals, centres, areas,
             intent_tolerance(mesh, segmentation))
+        face_tris = group_indices(labels, len(surfaces))
     joins = [k for k, a in angle.items() if lo < a < hi and slice_[k[0]] and slice_[k[1]]]
     group = connected_labels(len(surfaces), joins)
     _absorb_islands(group, angle, surfaces)
     out = labels.copy()
-    for g in np.unique(group):
-        faces = np.flatnonzero(group == g)
+    for faces in group_indices(group):
         if len(faces) < 2:
             continue
-        tris = np.flatnonzero(np.isin(labels, faces))
+        tris = np.concatenate([face_tris[f] for f in faces])
         points = mesh.vertices[np.unique(mesh.triangles[tris])]
         if _one_standard_surface(points, normals[tris], centres[tris], areas[tris], fit_tol):
             continue
         # Machined and printed parts are planes, cylinders, cones and spheres: split the
         # group into those first; only what none of them explains becomes freeform.
-        noise = max(scatter(surfaces[f], mesh.vertices[np.unique(mesh.triangles[labels == f])]) for f in faces)
+        noise = max(scatter(surfaces[f], mesh.vertices[np.unique(mesh.triangles[face_tris[f]])]) for f in faces)
         # Tight first; within the fit tolerance only if that makes far fewer faces (a
         # noisy export's blend), since slices of a curved area each fit that loosely.
         for limit, most in ((max(SLICE * fit_tol, PRIMITIVE_NOISE * noise), len(faces)), (fit_tol, len(faces) // 2)):
@@ -471,12 +585,12 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
 
     normals = mesh.triangle_normals()
 
-    def stepwall(tris, w):
+    def stepwall(face_id, w):
         """A band at least STEP wide whose edges are mostly square (a step or a text wall):
         not a sliver of a round, a riser of a staircase or a piece of a chamfer."""
         if w < STEP:
             return False
-        edge = tris[pairs[:, 0]] != tris[pairs[:, 1]]  # its boundary
+        edge = (labels[pairs[:, 0]] == face_id) != (labels[pairs[:, 1]] == face_id)  # its boundary
         a, b = pairs[edge, 0], pairs[edge, 1]
         turn = np.degrees(np.arccos(np.clip(np.einsum('ij,ij->i', normals[a], normals[b]), -1, 1)))
         length = edge_length[edge]
@@ -489,6 +603,7 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
     pairs = mesh.adjacent_triangles()
     edge_length = _shared_edge_lengths(mesh, pairs)
     for _ in range(4):  # a tiny face may border only other tiny faces at first
+        face_tris = group_indices(labels, len(surfaces))
         cross = labels[pairs[:, 0]] != labels[pairs[:, 1]]
         shared, perimeter = {}, np.zeros(len(surfaces))
         for (a, b), length in zip(zip(labels[pairs[cross, 0]].tolist(), labels[pairs[cross, 1]].tolist()), edge_length[cross]):
@@ -504,9 +619,9 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
         for face in bands[np.argsort(width[bands])]:  # narrowest first, into wider faces
             if face in small_set or face not in shared or area[face] == 0:
                 continue
-            tris = labels == face
+            tris = face_tris[face]
             points = mesh.vertices[np.unique(mesh.triangles[tris])]
-            if measured(tris, surfaces[face], points) or stepwall(tris, width[face]):
+            if measured(tris, surfaces[face], points) or stepwall(face, width[face]):
                 continue
             best = None
             for other in shared[face]:
@@ -517,13 +632,15 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
                     best = (gap, other)
             if best is not None:
                 labels[tris] = best[1]
+                face_tris[best[1]] = np.concatenate([face_tris[best[1]], tris])
+                face_tris[face] = np.empty(0, dtype=np.int64)
                 area[best[1]] += area[face]
                 area[face] = 0
                 changed = True
         for face in small:
             if area[face] == 0 or face not in shared:
                 continue
-            tris = labels == face
+            tris = face_tris[face]
             points = mesh.vertices[np.unique(mesh.triangles[tris])]
             target = None
             for other, _ in shared[face].most_common():
@@ -541,6 +658,8 @@ def absorb_tiny_faces(mesh, segmentation, min_area=None, within=None):
                     target = None
             if target is not None:
                 labels[tris] = target
+                face_tris[target] = np.concatenate([face_tris[target], tris])
+                face_tris[face] = np.empty(0, dtype=np.int64)
                 area[target] += area[face]
                 area[face] = 0
                 changed = True
@@ -559,11 +678,12 @@ def _merge_coincident(mesh, labels, surfaces, pairs, within):
     joined, keeping the larger face's surface."""
     cross = labels[pairs[:, 0]] != labels[pairs[:, 1]]
     neighbours = {tuple(sorted(k)) for k in zip(labels[pairs[cross, 0]].tolist(), labels[pairs[cross, 1]].tolist())}
+    face_tris = group_indices(labels, len(surfaces))
 
     def lies_on(face, other):
         if surfaces[face].kind != surfaces[other].kind or surfaces[face].kind not in EXACT:
             return False
-        points = mesh.vertices[np.unique(mesh.triangles[labels == face])]
+        points = mesh.vertices[np.unique(mesh.triangles[face_tris[face]])]
         return bool(surfaces[other].distance(points).max() <= within)
 
     joins = [(a, b) for a, b in neighbours if lies_on(a, b) and lies_on(b, a)]
@@ -587,27 +707,46 @@ def _unpinched(mesh, labels, surfaces, rounds=3):
     its border there."""
     labels = labels.copy()
     tris = mesh.triangles
+    if len(tris) == 0:
+        return labels
     areas = mesh.triangle_areas()
+    # Precompute vertex -> incident triangles CSR once (triangles never change)
+    flat = tris.ravel()
+    v_order = np.argsort(flat, kind='stable')
+    v_starts = np.searchsorted(flat[v_order], np.arange(len(mesh.vertices) + 1))
+    # Precompute sorted undirected half-edges once
+    directed = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    undir = np.sort(directed, axis=1)
+    e_order = np.lexsort((undir[:, 1], undir[:, 0]))
+    s_undir = undir[e_order]
+    s_tri = np.tile(np.arange(len(tris), dtype=np.int64), 3)[e_order]
+    same = np.all(s_undir[1:] == s_undir[:-1], axis=1)
+    pair_edge = s_undir[:-1][same]
+    pair_ta = s_tri[:-1][same]
+    pair_tb = s_tri[1:][same]
+    stride = len(surfaces) + 1
+
     for _ in range(rounds):
-        directed = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
-        owner = np.tile(labels, 3)
-        other = {}
-        for (a, b), lab in zip(directed.tolist(), owner.tolist()):
-            other[(a, b)] = lab
-        count = Counter()
-        for (a, b), lab in other.items():
-            across = other.get((b, a), lab)
-            if across != lab:
-                count[(a, lab)] += 1
-                count[(b, lab)] += 1
-        pinches = [(v, lab) for (v, lab), n in count.items() if n >= 4]
-        if not pinches:
+        la = labels[pair_ta]
+        lb = labels[pair_tb]
+        diff = la != lb
+        if not diff.any():
             break
-        flat = tris.ravel()
-        order = np.argsort(flat, kind='stable')
-        starts = np.searchsorted(flat[order], np.arange(len(mesh.vertices) + 1))
+        be = pair_edge[diff]
+        dla = la[diff]
+        dlb = lb[diff]
+        # Each border edge (u, v) between face dla and face dlb contributes 1 to
+        # (u, dla), (v, dla), (u, dlb), (v, dlb).
+        vs = np.concatenate([be[:, 0], be[:, 1], be[:, 0], be[:, 1]])
+        ls = np.concatenate([dla, dla, dlb, dlb])
+        keys = vs.astype(np.int64) * stride + ls.astype(np.int64)
+        uniq, counts = np.unique(keys, return_counts=True)
+        hot = uniq[counts >= 4]
+        if len(hot) == 0:
+            break
+        pinches = [(int(k // stride), int(k % stride)) for k in hot.tolist()]
         for v, lab in pinches:
-            around = order[starts[v]:starts[v + 1]] // 3
+            around = v_order[v_starts[v]:v_starts[v + 1]] // 3
             rest = around[labels[around] != lab]
             if len(rest) == 0:
                 continue
@@ -672,11 +811,14 @@ def patch_unbounded(mesh, segmentation, tol=None):
     stray = scaled_tolerance(mesh.diagonal, STRAY)
     labels = segmentation.labels.copy()
     surfaces = list(segmentation.surfaces)
-    normals, centres, areas = mesh.triangle_normals(), mesh.vertices[mesh.triangles].mean(axis=1), mesh.triangle_areas()
+    normals, centres, areas = mesh.triangle_normals(), mesh.triangle_centres(), mesh.triangle_areas()
+    face_tris = group_indices(segmentation.labels, len(segmentation.surfaces))
     for i, s in enumerate(segmentation.surfaces):
         if s.kind not in ('sphere', 'cone', 'cylinder'):
             continue
-        tris = np.flatnonzero(segmentation.labels == i)
+        tris = face_tris[i]
+        if len(tris) == 0:
+            continue
         points = mesh.vertices[np.unique(mesh.triangles[tris])]
         corners = mesh.vertices[mesh.triangles[tris]]
         facets = np.vstack([points, (corners + np.roll(corners, 1, axis=1)).reshape(-1, 3) / 2])
@@ -740,10 +882,13 @@ def _split_disconnected(mesh, labels, surfaces):
     same = pairs[labels[pairs[:, 0]] == labels[pairs[:, 1]]]
     component = connected_labels(len(mesh.triangles), same)
     out = labels.copy()
-    for lab in np.unique(labels):
-        parts = np.unique(component[labels == lab])
+    for lab, tris in enumerate(group_indices(labels, len(surfaces))):
+        if len(tris) == 0:
+            continue
+        comp_tris = component[tris]
+        parts = np.unique(comp_tris)
         for part in parts[1:]:
-            out[(labels == lab) & (component == part)] = len(surfaces)
+            out[tris[comp_tris == part]] = len(surfaces)
             surfaces.append(surfaces[lab])
     return out
 
@@ -805,14 +950,13 @@ def _absorb_islands(group, angle, surfaces, rounds=3):
             break
 
 
-def _is_slice(mesh, labels, face, surface, threshold):
+def _is_slice(mesh, tris, surface, threshold):
     """A standard face whose misfit is larger than threshold and mostly a smooth bow, or
     too small to show whether it fits (one or two triangles always lie exactly on some
     plane)."""
     if surface.kind not in EXACT:
         return False
-    tris = labels == face
-    if tris.sum() <= 2:
+    if len(tris) <= 2:
         return True
     points = mesh.vertices[np.unique(mesh.triangles[tris])]
     misfit = surface.distance(points).max()

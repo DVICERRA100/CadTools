@@ -107,6 +107,7 @@ def run(context):
 
 
 def stop(context):
+    global _convert_module
     ui = adsk.core.Application.get().userInterface
     try:
         panel = ui.allToolbarPanels.itemById(PANEL_ID)
@@ -123,6 +124,8 @@ def stop(context):
     except Exception:
         pass
     _handlers.clear()
+    _convert_module = None
+    sys.modules.pop(CONVERT_MODULE_NAME, None)
 
 
 _CreatedBase = adsk.core.CommandCreatedEventHandler if adsk is not None else object

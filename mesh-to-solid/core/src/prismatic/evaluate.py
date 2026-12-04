@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .primitives import from_brep
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .units import scaled_tolerance
 
 
@@ -125,31 +125,53 @@ def ambiguous_triangles(mesh, segmentation, brep, truth, tol=None):
     from the mesh alone cannot tell them apart."""
     tol = scaled_tolerance(mesh.diagonal, 5e-5) if tol is None else tol
     corners = mesh.vertices[mesh.triangles]
-    centres = corners.mean(axis=1)
+    centres = mesh.triangle_centres()
     normals = mesh.triangle_normals()
+    brep_surfaces = [s for s in (from_brep(face) for face in brep['faces']) if s is not None]
+    truth_groups = group_indices(truth)
     true_surface = {}
-    for f in np.unique(truth[truth >= 0]):
-        mask = truth == f
-        pts = mesh.vertices[np.unique(mesh.triangles[mask])]
-        fc, fn = centres[mask], normals[mask]
+    for f, tris in enumerate(truth_groups):
+        if len(tris) == 0:
+            continue
+        pts = mesh.vertices[np.unique(mesh.triangles[tris])]
+        fc, fn = centres[tris], normals[tris]
         best_s, best_misfit = None, np.inf
-        for face in brep['faces']:
-            s = from_brep(face)
-            if s is not None and s.distance(pts).max() <= tol:
+        for s in brep_surfaces:
+            if s.distance(pts).max() <= tol:
                 m = float(np.median(1.0 - np.abs(np.einsum('ij,ij->i', fn, s.normal_at(fc)))))
                 if m < best_misfit:
                     best_s, best_misfit = s, m
         if best_s is not None:
             true_surface[f] = best_s
+
+    known = np.flatnonzero(truth >= 0)
     out = np.zeros(len(truth), dtype=bool)
-    for t in np.flatnonzero(truth >= 0):
-        ours = segmentation.surfaces[segmentation.labels[t]]
-        real = true_surface.get(truth[t])
-        if real is None or ours.distance(corners[t]).max() > tol:
+    if len(known) == 0 or not true_surface:
+        return out
+
+    # Vectorize per-real-face agreement and per-predicted-face distance/agreement.
+    has_real = np.zeros(len(truth), dtype=bool)
+    agree_real = np.zeros(len(truth), dtype=np.float64)
+    for f, real in true_surface.items():
+        tris = truth_groups[f]
+        has_real[tris] = True
+        agree_real[tris] = np.abs(np.einsum('ij,ij->i', real.normal_at(centres[tris]), normals[tris]))
+
+    seg_groups = group_indices(segmentation.labels, len(segmentation.surfaces))
+    for lab, tris in enumerate(seg_groups):
+        if len(tris) == 0:
             continue
-        agree_ours = abs(ours.normal_at(centres[t:t + 1])[0] @ normals[t])
-        agree_real = abs(real.normal_at(centres[t:t + 1])[0] @ normals[t])
-        out[t] = agree_ours >= agree_real - 1e-3
+        tris = tris[has_real[tris]]
+        if len(tris) == 0:
+            continue
+        ours = segmentation.surfaces[lab]
+        d_corners = ours.distance(corners[tris].reshape(-1, 3)).reshape(len(tris), 3).max(axis=1)
+        on = d_corners <= tol
+        if not on.any():
+            continue
+        on_tris = tris[on]
+        agree_ours = np.abs(np.einsum('ij,ij->i', ours.normal_at(centres[on_tris]), normals[on_tris]))
+        out[on_tris] = agree_ours >= agree_real[on_tris] - 1e-3
     return out
 
 

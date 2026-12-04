@@ -23,10 +23,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .bspline import basis as bspline_basis, basis_many
+from .bspline import basis_many
 from .freeform import TINY, _shared_edge_lengths, _split_disconnected
 from .primitives import Plane, project
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .units import scaled_tolerance
 
 SAMPLES_BETWEEN = 3  # extra projected points between neighbouring boundary vertices
@@ -119,29 +119,43 @@ def build_topology(mesh, segmentation, tol=None):
     origin = np.arange(len(surfaces))
     origin[labels] = before
     normals = mesh.triangle_normals() * mesh.triangle_areas()[:, None]
-    oriented = [_outward(s, mesh, normals, labels == i) for i, s in enumerate(surfaces)]
+    face_tris = group_indices(labels, len(surfaces))
+    oriented = [_outward(s, mesh, normals, face_tris[i]) for i, s in enumerate(surfaces)]
     surfaces = [s for s, _ in oriented]
     # Band triangles a face took over (every corner on a band) aren't on its surface.
     own = reach[mesh.triangles].min(axis=1) == 0
-    sag = [_sag(mesh, np.flatnonzero((labels == i) & own), s) for i, s in enumerate(surfaces)]
+    sag = [_sag(mesh, face_tris[i][own[face_tris[i]]], s) for i, s in enumerate(surfaces)]
 
-    # Which face lies across each directed mesh edge.
+    # Extract only cross-label boundary edges via NumPy sort instead of a 3M-entry dict.
     tris = mesh.triangles
     across = {}
-    for t, (a, b, c) in enumerate(tris.tolist()):
-        for u, v in ((a, b), (b, c), (c, a)):
-            across[(v, u)] = labels[t]
+    pinches = set()
+    if len(tris):
+        directed = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+        undir = np.sort(directed, axis=1)
+        e_order = np.lexsort((undir[:, 1], undir[:, 0]))
+        s_undir = undir[e_order]
+        s_dir = directed[e_order]
+        s_lab = np.tile(labels, 3)[e_order]
+        same = np.all(s_undir[1:] == s_undir[:-1], axis=1)
+        diff = s_lab[:-1][same] != s_lab[1:][same]
+        if diff.any():
+            idx_a = np.flatnonzero(same)[diff]
+            idx_b = idx_a + 1
+            for (ua, va), lb, (ub, vb), la in zip(
+                s_dir[idx_a].tolist(), s_lab[idx_b].tolist(),
+                s_dir[idx_b].tolist(), s_lab[idx_a].tolist(),
+            ):
+                across[(ua, va)] = lb
+                across[(ub, vb)] = la
+            border_undir = np.unique(s_undir[idx_a], axis=0)
+            degree = np.bincount(border_undir.ravel(), minlength=len(mesh.vertices))
+            pinches = set(np.flatnonzero(degree > 2).tolist())
 
-    faces_at = {}  # mesh vertex -> labels of faces around it
-    for t, row in enumerate(tris.tolist()):
-        for v in row:
-            faces_at.setdefault(v, set()).add(labels[t])
-
-    # Vertices where a face touches itself (more than two face-boundary edges meet):
-    # edges always end there, so the faces either side split their border alike.
-    border = {(min(u, v), max(u, v)) for (u, v), f in across.items() if across.get((v, u), f) != f}
-    degree = np.bincount(np.array(list(border), dtype=np.int64).ravel(), minlength=len(mesh.vertices)) if border else np.zeros(len(mesh.vertices), int)
-    pinches = set(np.flatnonzero(degree > 2).tolist())
+    # CSR vertex -> incident triangles for on-demand corner face lookup (no 3M Python dict).
+    flat = tris.ravel()
+    v_order = np.argsort(flat, kind='stable')
+    v_starts = np.searchsorted(flat[v_order], np.arange(len(mesh.vertices) + 1))
 
     vertices, vertex_of = [], {}
     edges, edge_of = [], {}
@@ -152,7 +166,8 @@ def build_topology(mesh, segmentation, tol=None):
             # Where more than three faces meet, fitted surfaces rarely share one point:
             # the corner settles at the least-squares compromise.
             p = mesh.vertices[v]
-            around = [surfaces[f] for f in sorted(faces_at[v])]
+            inc_labels = np.unique(labels[v_order[v_starts[v]:v_starts[v + 1]] // 3]).tolist()
+            around = [surfaces[f] for f in inc_labels]
             limit = max_move + CORNER * reach[v]
             q = project(around, p, TANGENT)[0]
             if not np.isfinite(q).all() or np.linalg.norm(q - p) > limit:
@@ -171,7 +186,7 @@ def build_topology(mesh, segmentation, tol=None):
     faces = []
     for label, (surface, reversed_) in enumerate(oriented):
         face = Face(surface, reversed_, label=int(origin[label]))
-        loops = boundary_loops(mesh, np.flatnonzero(labels == label))
+        loops = boundary_loops(mesh, face_tris[label])
         loops.sort(key=lambda loop: -_loop_size(mesh.vertices[loop]))
         for loop in loops:
             coedges = []
@@ -233,10 +248,45 @@ def boundary_loops(mesh, tris):
     vertex), a loop leaves the vertex by the boundary edge it reaches turning through the
     region's own triangles, so each neighbour splits the boundary the same way."""
     t = mesh.triangles[tris]
+    if len(t) == 0:
+        return []
+    # Extract boundary directed edges in NumPy by sorting undirected edges first.
+    directed = np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]])
+    undir = np.sort(directed, axis=1)
+    order = np.lexsort((undir[:, 1], undir[:, 0]))
+    su = undir[order]
+    sd = directed[order]
+    same = np.all(su[1:] == su[:-1], axis=1) if len(su) > 1 else np.zeros(0, dtype=bool)
+    is_interior = np.zeros(len(su), dtype=bool)
+    if len(same):
+        is_interior[:-1] |= same
+        is_interior[1:] |= same
+    bnd = sd[~is_interior]
+    if len(bnd) == 0:
+        return []
+
+    # Fast path when no vertex is pinched (every boundary vertex has out-degree 1).
+    u_vals, counts = np.unique(bnd[:, 0], return_counts=True)
+    if counts.max() == 1:
+        nxt = dict(bnd.tolist())
+        unused = set(nxt.keys())
+        loops = []
+        while unused:
+            start = next(iter(unused))
+            loop = []
+            cur = start
+            while cur in unused:
+                unused.remove(cur)
+                loop.append(cur)
+                cur = nxt[cur]
+            loops.append(np.array(loop))
+        return loops
+
+    # Pinched region fallback: exact fan-walk around pinch vertices via `third`.
     third = {}
     for a, b, c in t.tolist():
         third[(a, b)], third[(b, c)], third[(c, a)] = c, a, b
-    unused = {e for e in third if (e[1], e[0]) not in third}
+    unused = {tuple(e) for e in bnd.tolist()}
 
     def out_of(u, v):
         x = third[(u, v)]
@@ -263,8 +313,11 @@ def boundary_loops(mesh, tris):
 def facing(surface, mesh, normals, mask):
     """+1 where the surface's own normal points out of the solid over the masked
     triangles (normals: area-weighted facet normals), else -1."""
-    tris = np.flatnonzero(mask)[:: max(1, int(mask.sum()) // 50)]  # a sample is plenty
-    centres = mesh.vertices[mesh.triangles[tris]].mean(axis=1)
+    idx = np.flatnonzero(mask) if np.asarray(mask).dtype == bool else np.asarray(mask, dtype=np.int64)
+    if len(idx) == 0:
+        return 1.0
+    tris = idx[:: max(1, len(idx) // 50)]  # a sample is plenty
+    centres = mesh.triangle_centres()[tris]
     return 1.0 if np.einsum('ij,ij->i', normals[tris], surface.normal_at(centres)).sum() >= 0 else -1.0
 
 
@@ -316,6 +369,7 @@ def _without_islands(mesh, labels, surfaces, tiny, fit_tol):
     for p, other, l in zip(np.r_[piece[pairs[cross, 0]], piece[pairs[cross, 1]]].tolist(),
                            np.r_[b[cross], a[cross]].tolist(), np.r_[length, length]):
         around.setdefault(p, Counter())[other] += l
+    piece_tris = group_indices(piece, piece.max() + 1)
     for p, others in around.items():
         if p in largest:
             continue
@@ -323,7 +377,7 @@ def _without_islands(mesh, labels, surfaces, tiny, fit_tol):
             label_of[p] = others.most_common(1)[0][0]
         elif len(others) == 1:
             other = next(iter(others))
-            pts = mesh.vertices[np.unique(mesh.triangles[piece == p])]
+            pts = mesh.vertices[np.unique(mesh.triangles[piece_tris[p]])]
             if surfaces[other].distance(pts).max() <= fit_tol:
                 label_of[p] = other
     return label_of[piece]
@@ -560,7 +614,7 @@ def _spline(points, degree=3):
     knots = np.r_[np.zeros(degree + 1),
                   [u[j:j + degree].mean() for j in range(1, n - degree + 1)],
                   np.ones(degree + 1)]
-    basis = np.array([bspline_basis(knots, degree, x, n + 1) for x in u])
+    basis = basis_many(knots, degree, u, n + 1)
     control = np.linalg.lstsq(basis, points, rcond=None)[0]
     # A cubic through unevenly spaced points can swing far outside them; a polyline
     # through the samples (degree 1) is then the safer edge.

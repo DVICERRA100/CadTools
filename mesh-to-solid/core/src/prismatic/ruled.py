@@ -10,7 +10,8 @@ import numpy as np
 
 from .bspline import basis_many
 
-DENSE = 1500  # rulings sampled for distance queries
+COARSE = 200  # coarse rulings sampled for 2-level distance queries
+_PHI = 0.6180339887498949
 
 
 @dataclass(frozen=True, eq=False)
@@ -26,39 +27,89 @@ class RuledSurface:
         basis = basis_many(self.knots, self.degree, np.atleast_1d(u), len(self.control_a))
         return basis @ self.control_a, basis @ self.control_b
 
-    def _dense(self):
+    def _coarse(self):
         if not hasattr(self, '_cache'):
-            u = np.linspace(0, 1, DENSE)
+            u = np.linspace(0.0, 1.0, COARSE)
             a, b = self.curves(u)
-            object.__setattr__(self, '_cache', (u, a, b))
+            d = b - a
+            dd = np.maximum(np.einsum('ij,ij->i', d, d), 1e-30)
+            object.__setattr__(self, '_cache', (u, a, d, dd))
         return self._cache
 
     def closest(self, points):
-        """(u, v, nearest point) for each point: the nearest of the dense rulings, then a
-        golden-section search over u between its neighbours (v is exact for a given u)."""
-        u, a, b = self._dense()
-        points = np.atleast_2d(points)
-        d = b - a
-        dd = np.maximum((d * d).sum(-1), 1e-30)
-        start = np.empty(len(points), dtype=int)
-        for k in range(0, len(points), 64):  # in chunks: points x rulings x 3 floats
-            p = points[k:k + 64, None]
-            v = np.clip(((p - a) * d).sum(-1) / dd, 0, 1)
-            start[k:k + 64] = np.argmin(np.linalg.norm(p - (a + v[..., None] * d), axis=-1), axis=1)
-        lo, hi = u[np.maximum(start - 1, 0)], u[np.minimum(start + 1, len(u) - 1)]
-        for _ in range(40):
-            m1, m2 = hi - (hi - lo) * 0.618034, lo + (hi - lo) * 0.618034
-            nearer = self._at(points, m1)[0] < self._at(points, m2)[0]
-            hi, lo = np.where(nearer, m2, hi), np.where(nearer, lo, m1)
-        best = (lo + hi) / 2
+        """(u, v, nearest point) for each point: 2-level coarse-to-fine ruling search
+        (squared distance, no sqrt inside argmin), then golden-section search over u
+        reusing the surviving interior evaluation each step."""
+        u_c, a_c, d_c, dd_c = self._coarse()
+        points = np.atleast_2d(np.asarray(points, dtype=np.float64))
+        n_pts = len(points)
+        if n_pts == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), np.empty((0, 3), dtype=np.float64)
+
+        # Level 1: coarse grid search using squared distance
+        start = np.empty(n_pts, dtype=np.int64)
+        for k in range(0, n_pts, 64):
+            p = points[k:k + 64, None, :]
+            rel = p - a_c[None, :, :]
+            v = np.clip(np.einsum('ijk,jk->ij', rel, d_c) / dd_c[None, :], 0.0, 1.0)
+            diff = rel - v[:, :, None] * d_c[None, :, :]
+            start[k:k + 64] = np.argmin(np.einsum('ijk,ijk->ij', diff, diff), axis=1)
+
+        # Level 2: 11-point fine bracket around each point's coarse winner
+        lo_c = u_c[np.maximum(start - 1, 0)]
+        hi_c = u_c[np.minimum(start + 1, len(u_c) - 1)]
+        sub_t = np.linspace(0.0, 1.0, 11)
+        cand_u = lo_c[:, None] + (hi_c - lo_c)[:, None] * sub_t[None, :]
+        ca, cb = self.curves(cand_u.ravel())
+        ca = ca.reshape(n_pts, 11, 3)
+        cd = cb.reshape(n_pts, 11, 3) - ca
+        cdd = np.maximum(np.einsum('ijk,ijk->ij', cd, cd), 1e-30)
+        rel_f = points[:, None, :] - ca
+        vf = np.clip(np.einsum('ijk,ijk->ij', rel_f, cd) / cdd, 0.0, 1.0)
+        diff_f = rel_f - vf[:, :, None] * cd
+        best_f = np.argmin(np.einsum('ijk,ijk->ij', diff_f, diff_f), axis=1)
+        row_idx = np.arange(n_pts)
+        lo = cand_u[row_idx, np.maximum(best_f - 1, 0)]
+        hi = cand_u[row_idx, np.minimum(best_f + 1, 10)]
+
+        # Level 3: golden-section reusing the surviving evaluation (1 curves() call/iter)
+        m1 = hi - (hi - lo) * _PHI
+        m2 = lo + (hi - lo) * _PHI
+        d1 = self._dist_sq_at(points, m1)
+        d2 = self._dist_sq_at(points, m2)
+        for _ in range(36):
+            if float((hi - lo).max()) < 1e-11:
+                break
+            nearer = d1 < d2
+            hi_next = np.where(nearer, m2, hi)
+            lo_next = np.where(nearer, lo, m1)
+            m1_next = np.where(nearer, hi_next - (hi_next - lo_next) * _PHI, m2)
+            m2_next = np.where(nearer, m1, lo_next + (hi_next - lo_next) * _PHI)
+            u_eval = np.where(nearer, m1_next, m2_next)
+            d_eval = self._dist_sq_at(points, u_eval)
+            d1_next = np.where(nearer, d_eval, d2)
+            d2_next = np.where(nearer, d1, d_eval)
+            lo, hi, m1, m2, d1, d2 = lo_next, hi_next, m1_next, m2_next, d1_next, d2_next
+
+        best = 0.5 * (lo + hi)
         _, v, q = self._at(points, best)
         return best, v, q
+
+    def _dist_sq_at(self, p, u):
+        """Squared distance from each point to the ruling at its u."""
+        a, b = self.curves(u)
+        d = b - a
+        rel = p - a
+        v = np.clip(np.einsum('ij,ij->i', rel, d) / np.maximum(np.einsum('ij,ij->i', d, d), 1e-30), 0.0, 1.0)
+        diff = rel - v[:, None] * d
+        return np.einsum('ij,ij->i', diff, diff)
 
     def _at(self, p, u):
         """(distance, v, point) from each point to the ruling at its u."""
         a, b = self.curves(u)
         d = b - a
-        v = np.clip(((p - a) * d).sum(1) / np.maximum((d * d).sum(1), 1e-30), 0, 1)
+        rel = p - a
+        v = np.clip(np.einsum('ij,ij->i', rel, d) / np.maximum(np.einsum('ij,ij->i', d, d), 1e-30), 0.0, 1.0)
         q = a + v[:, None] * d
         return np.linalg.norm(p - q, axis=1), v, q
 

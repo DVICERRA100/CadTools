@@ -20,6 +20,7 @@
    user parameters. A blend Fusion refuses is built as a face of the body instead.
 """
 
+import inspect
 import json
 import time
 from collections import Counter
@@ -39,7 +40,7 @@ from prismatic.check import check, summary
 from prismatic.freeform import absorb_tiny_faces, merge_freeform, patch_unbounded
 from prismatic.intent import apply_intent
 from prismatic.profiles import from_sections
-from prismatic.regions import connected_labels
+from prismatic.regions import connected_labels, group_indices
 from prismatic.regularize import refit, regularize
 from prismatic.segment import segment
 from prismatic.sharpen import sharp_edges, sharp_topology
@@ -68,6 +69,31 @@ class _Cancelled(Exception):
     """Raised when the user clicks Cancel on the progress dialog."""
 
 
+def _same_design(design, active):
+    """Check whether two Fusion Design references belong to the same document."""
+    if design is None or active is None:
+        return False
+    d_doc = getattr(design, 'parentDocument', None)
+    a_doc = getattr(active, 'parentDocument', None)
+    d_cid = getattr(d_doc, 'creationId', None) if d_doc is not None else None
+    a_cid = getattr(a_doc, 'creationId', None) if a_doc is not None else None
+    if d_cid is not None and a_cid is not None:
+        return d_cid == a_cid
+    return design == active
+
+
+def _call_cancellable(fn, *args, check_cancel=None):
+    """Invoke `fn(*args)` passing `check_cancel` when the callable accepts it."""
+    if check_cancel is not None:
+        try:
+            params = inspect.signature(fn).parameters
+            if 'check_cancel' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return fn(*args, check_cancel=check_cancel)
+        except (TypeError, ValueError):
+            pass
+    return fn(*args)
+
+
 def convert(mesh_body):
     started = time.time()
     mesh_body = mesh_body.nativeObject or mesh_body  # work in the body's own component
@@ -75,7 +101,7 @@ def convert(mesh_body):
     app = adsk.core.Application.get()
     design = comp.parentDesign
     active = adsk.fusion.Design.cast(app.activeProduct)
-    if design is None or active is None or design != active:
+    if not _same_design(design, active):
         raise RuntimeError(
             'The selected mesh belongs to an external or inactive design. '
             'Open its source design or break its link before converting.'
@@ -119,7 +145,7 @@ def convert(mesh_body):
 
         begin_step(STEPS[1])
         strips = fine(mesh)
-        seg = segment_strips(mesh) if strips else segment(mesh)
+        seg = _call_cancellable(segment_strips if strips else segment, mesh, check_cancel=check_cancel)
         left_sharp = seg.left_sharp
         finish_step()
 
@@ -218,7 +244,10 @@ def convert(mesh_body):
                 pass
         progress.hide()
 
-    mesh_body.isLightBulbOn = False
+    try:
+        mesh_body.isLightBulbOn = False
+    except RuntimeError:
+        pass
     return report
 
 
@@ -295,135 +324,332 @@ def _report(mesh, seg, topo, body, outcome, blends, kept, refused, names, left_s
     return '\n'.join(lines)
 
 
+_LEAF_SIZE = 8
+_SUPER_SIZE = 16
+_PAIR_BATCH = 65536
+
+
+def _spread_bits_10(v):
+    """Spread 10-bit uint32 coordinates to 30-bit Morton bit positions."""
+    v = (v | (v << np.uint32(16))) & np.uint32(0x030000FF)
+    v = (v | (v << np.uint32(8))) & np.uint32(0x0300F00F)
+    v = (v | (v << np.uint32(4))) & np.uint32(0x030C30C3)
+    v = (v | (v << np.uint32(2))) & np.uint32(0x09249249)
+    return v
+
+
+def _box_d2_matrix(p, bmin, bmax):
+    """Exact squared distance from each point in `p` (C, 3) to each AABB (B, 3) -> (C, B)."""
+    dx = np.maximum(0.0, np.maximum(bmin[None, :, 0] - p[:, None, 0], p[:, None, 0] - bmax[None, :, 0]))
+    dy = np.maximum(0.0, np.maximum(bmin[None, :, 1] - p[:, None, 1], p[:, None, 1] - bmax[None, :, 1]))
+    dz = np.maximum(0.0, np.maximum(bmin[None, :, 2] - p[:, None, 2], p[:, None, 2] - bmax[None, :, 2]))
+    return dx * dx + dy * dy + dz * dz
+
+
+class _TriangleIndex:
+    """Precomputed triangle geometry and 2-level Morton-ordered AABB hierarchy for exact Ericson 5.1.5 queries."""
+
+    def __init__(self, vertices, triangles):
+        verts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+        tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+        self.n_tris = len(tris)
+        if self.n_tris == 0 or len(verts) == 0:
+            self.n_tris = 0
+            return
+
+        a = verts[tris[:, 0]]
+        b = verts[tris[:, 1]]
+        c = verts[tris[:, 2]]
+        tri_min = np.minimum(np.minimum(a, b), c)
+        tri_max = np.maximum(np.maximum(a, b), c)
+
+        if self.n_tris > 128:
+            centres = 0.5 * (tri_min + tri_max)
+            lo = centres.min(axis=0)
+            span = centres.max(axis=0) - lo
+            safe_span = np.where(span > 0.0, span, 1.0)
+            scale = np.where(span > 0.0, 1023.0 / safe_span, 0.0)
+            q = np.clip(((centres - lo) * scale).astype(np.uint32), 0, 1023)
+            codes = _spread_bits_10(q[:, 0]) | (_spread_bits_10(q[:, 1]) << np.uint32(1)) | (_spread_bits_10(q[:, 2]) << np.uint32(2))
+            ext = np.linalg.norm(tri_max - tri_min, axis=1)
+            med = float(np.median(ext))
+            big = (ext > 4.0 * med).astype(np.int8) if med > 0.0 else np.zeros(self.n_tris, dtype=np.int8)
+            order = np.lexsort((codes, big))
+            a = np.ascontiguousarray(a[order])
+            b = np.ascontiguousarray(b[order])
+            c = np.ascontiguousarray(c[order])
+            tri_min = np.ascontiguousarray(tri_min[order])
+            tri_max = np.ascontiguousarray(tri_max[order])
+
+        ab = b - a
+        ac = c - a
+        bc = c - b
+        ab_ab = np.einsum('ij,ij->i', ab, ab)
+        ab_ac = np.einsum('ij,ij->i', ab, ac)
+        ac_ac = np.einsum('ij,ij->i', ac, ac)
+        bc_bc = np.einsum('ij,ij->i', bc, bc)
+        cross = np.cross(ab, ac)
+        area2_sq = np.einsum('ij,ij->i', cross, cross)
+        degen = area2_sq <= 1e-24 * np.maximum(ab_ab, ac_ac) ** 2
+
+        self.a = a
+        self.b = b
+        self.ab = ab
+        self.ac = ac
+        self.bc = bc
+        self.ab_ab = ab_ab
+        self.ab_ac = ab_ac
+        self.ac_ac = ac_ac
+        self.bc_bc = bc_bc
+        self.area2_sq = area2_sq
+        self.degen = degen
+        self.tri_min = tri_min
+        self.tri_max = tri_max
+
+        if self.n_tris > 128:
+            n_leaves = (self.n_tris + _LEAF_SIZE - 1) // _LEAF_SIZE
+            padded = n_leaves * _LEAF_SIZE
+            pmin = np.full((padded, 3), np.inf, dtype=np.float64)
+            pmax = np.full((padded, 3), -np.inf, dtype=np.float64)
+            pmin[:self.n_tris] = tri_min
+            pmax[:self.n_tris] = tri_max
+            self.leaf_min = pmin.reshape(n_leaves, _LEAF_SIZE, 3).min(axis=1)
+            self.leaf_max = pmax.reshape(n_leaves, _LEAF_SIZE, 3).max(axis=1)
+            self.leaf_mid = 0.5 * (self.leaf_min + self.leaf_max)
+            self.n_leaves = n_leaves
+
+            if n_leaves > 64:
+                n_super = (n_leaves + _SUPER_SIZE - 1) // _SUPER_SIZE
+                spad = n_super * _SUPER_SIZE
+                smin = np.full((spad, 3), np.inf, dtype=np.float64)
+                smax = np.full((spad, 3), -np.inf, dtype=np.float64)
+                smin[:n_leaves] = self.leaf_min
+                smax[:n_leaves] = self.leaf_max
+                self.super_min = smin.reshape(n_super, _SUPER_SIZE, 3).min(axis=1)
+                self.super_max = smax.reshape(n_super, _SUPER_SIZE, 3).max(axis=1)
+                self.super_mid = 0.5 * (self.super_min + self.super_max)
+                self.n_super = n_super
+            else:
+                self.super_min = None
+                self.super_max = None
+                self.super_mid = None
+                self.n_super = 0
+        else:
+            self.n_leaves = 0
+            self.n_super = 0
+
+    def ericson_pairs_sq(self, pts, p_idx, t_idx):
+        """Exact Ericson 5.1.5 squared distance for flat pair arrays (p_idx, t_idx)."""
+        a = self.a[t_idx]
+        ab = self.ab[t_idx]
+        ac = self.ac[t_idx]
+        ab_ab = self.ab_ab[t_idx]
+        ab_ac = self.ab_ac[t_idx]
+        ac_ac = self.ac_ac[t_idx]
+        area2_sq = self.area2_sq[t_idx]
+        degen = self.degen[t_idx]
+
+        ap = pts[p_idx] - a
+        d1 = np.einsum('ij,ij->i', ap, ab)
+        d2 = np.einsum('ij,ij->i', ap, ac)
+        d3 = d1 - ab_ab
+        d4 = d2 - ab_ac
+        d5 = d1 - ab_ac
+        d6 = d2 - ac_ac
+
+        vc = d1 * d4 - d3 * d2
+        vb = d5 * d2 - d1 * d6
+        va = d3 * d6 - d5 * d4
+
+        den_ab = d1 - d3
+        den_ac = d2 - d6
+        num_bc = d4 - d3
+        den_bc = num_bc + (d5 - d6)
+
+        r1 = (d1 <= 0.0) & (d2 <= 0.0)
+        r2 = (~r1) & (d3 >= 0.0) & (d4 <= d3)
+        r3 = (~r1) & (~r2) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0) & (den_ab > 0.0)
+        r4 = (~r1) & (~r2) & (~r3) & (d6 >= 0.0) & (d5 <= d6)
+        r5 = (~r1) & (~r2) & (~r3) & (~r4) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0) & (den_ac > 0.0)
+        r6 = (~r1) & (~r2) & (~r3) & (~r4) & (~r5) & (va <= 0.0) & (num_bc >= 0.0) & ((d5 - d6) >= 0.0) & (den_bc > 0.0)
+        r7 = ~(r1 | r2 | r3 | r4 | r5 | r6)
+
+        v = np.zeros_like(d1)
+        w = np.zeros_like(d1)
+        v = np.where(r2, 1.0, v)
+        t_ab = np.divide(d1, den_ab, out=np.zeros_like(d1), where=den_ab > 0.0)
+        v = np.where(r3, t_ab, v)
+        w = np.where(r4, 1.0, w)
+        t_ac = np.divide(d2, den_ac, out=np.zeros_like(d2), where=den_ac > 0.0)
+        w = np.where(r5, t_ac, w)
+        t_bc = np.divide(num_bc, den_bc, out=np.zeros_like(num_bc), where=den_bc > 0.0)
+        v = np.where(r6, 1.0 - t_bc, v)
+        w = np.where(r6, t_bc, w)
+
+        den_int = va + vb + vc
+        v_int = np.divide(vb, den_int, out=np.zeros_like(vb), where=den_int > 0.0)
+        w_int = np.divide(vc, den_int, out=np.zeros_like(vc), where=den_int > 0.0)
+        v = np.where(r7, v_int, v)
+        w = np.where(r7, w_int, w)
+
+        diff = ap - v[:, None] * ab - w[:, None] * ac
+        d_sq = np.einsum('ij,ij->i', diff, diff)
+
+        fallback_mask = degen | (r7 & ((den_int <= 1e-12 * area2_sq) | (np.abs(den_int - area2_sq) > 1e-3 * area2_sq)))
+        if fallback_mask.any():
+            fb = np.flatnonzero(fallback_mask)
+            ap_f = ap[fb]
+            ab_f = ab[fb]
+            ac_f = ac[fb]
+            bc_f = self.bc[t_idx[fb]]
+            b_f = self.b[t_idx[fb]]
+            d1_f = d1[fb]
+            d2_f = d2[fb]
+            ab_ab_f = ab_ab[fb]
+            ac_ac_f = ac_ac[fb]
+            bc_bc_f = self.bc_bc[t_idx[fb]]
+
+            s_ab = np.clip(np.divide(d1_f, ab_ab_f, out=np.zeros_like(d1_f), where=ab_ab_f > 0.0), 0.0, 1.0)
+            e_ab = ap_f - s_ab[:, None] * ab_f
+            d_ab_sq = np.einsum('ij,ij->i', e_ab, e_ab)
+
+            s_ac = np.clip(np.divide(d2_f, ac_ac_f, out=np.zeros_like(d2_f), where=ac_ac_f > 0.0), 0.0, 1.0)
+            e_ac = ap_f - s_ac[:, None] * ac_f
+            d_ac_sq = np.einsum('ij,ij->i', e_ac, e_ac)
+
+            bp_f = pts[p_idx[fb]] - b_f
+            bp_bc_f = np.einsum('ij,ij->i', bp_f, bc_f)
+            s_bc = np.clip(np.divide(bp_bc_f, bc_bc_f, out=np.zeros_like(bp_bc_f), where=bc_bc_f > 0.0), 0.0, 1.0)
+            e_bc = bp_f - s_bc[:, None] * bc_f
+            d_bc_sq = np.einsum('ij,ij->i', e_bc, e_bc)
+
+            d_sq[fb] = np.minimum(np.minimum(d_ab_sq, d_ac_sq), d_bc_sq)
+
+        return d_sq
+
+    def _eval_leaves(self, p, best_sq, pi, li):
+        """Expand (point, leaf) pairs into triangle candidates pruned by exact triangle AABBs."""
+        if len(pi) == 0:
+            return
+        offs = np.arange(_LEAF_SIZE, dtype=np.int64)
+        leaf_batch = max(1, _PAIR_BATCH // _LEAF_SIZE)
+        for b0 in range(0, len(pi), leaf_batch):
+            b1 = min(b0 + leaf_batch, len(pi))
+            bp = pi[b0:b1]
+            bl = li[b0:b1]
+            thresh = best_sq * (1.0 + 1e-12) + 1e-24
+            # Re-check leaf lower bound against the tightened best_sq
+            d_lf = np.maximum(0.0, np.maximum(self.leaf_min[bl] - p[bp], p[bp] - self.leaf_max[bl]))
+            lf_d2 = np.einsum('ij,ij->i', d_lf, d_lf)
+            alive = lf_d2 <= thresh[bp]
+            if not alive.any():
+                continue
+            bp = bp[alive]
+            bl = bl[alive]
+            t_idx = (bl[:, None] * _LEAF_SIZE + offs[None, :]).ravel()
+            p_idx = np.repeat(bp, _LEAF_SIZE)
+            valid = t_idx < self.n_tris
+            t_idx = t_idx[valid]
+            p_idx = p_idx[valid]
+            d_tri = np.maximum(0.0, np.maximum(self.tri_min[t_idx] - p[p_idx], p[p_idx] - self.tri_max[t_idx]))
+            tri_d2 = np.einsum('ij,ij->i', d_tri, d_tri)
+            keep = tri_d2 <= thresh[p_idx]
+            if keep.any():
+                kp = p_idx[keep]
+                kt = t_idx[keep]
+                d_sq = self.ericson_pairs_sq(p, kp, kt)
+                np.minimum.at(best_sq, kp, d_sq)
+
+    def query_chunk(self, p, tri_chunk=2048):
+        """Exact Euclidean distances for a chunk of query points `p` of shape (C, 3)."""
+        c = len(p)
+        best_sq = np.full(c, np.inf, dtype=np.float64)
+        if self.n_tris <= 128:
+            for t0 in range(0, self.n_tris, max(1, int(tri_chunk))):
+                t1 = min(t0 + max(1, int(tri_chunk)), self.n_tris)
+                m = t1 - t0
+                p_idx = np.repeat(np.arange(c, dtype=np.int64), m)
+                t_idx = np.tile(np.arange(t0, t1, dtype=np.int64), c)
+                d_sq = self.ericson_pairs_sq(p, p_idx, t_idx).reshape(c, m)
+                best_sq = np.minimum(best_sq, d_sq.min(axis=1))
+            return np.sqrt(np.maximum(best_sq, 0.0))
+
+        ar = np.arange(c, dtype=np.int64)
+        offs = np.arange(_LEAF_SIZE, dtype=np.int64)
+
+        if self.n_super > 0:
+            super_d2 = _box_d2_matrix(p, self.super_min, self.super_max)
+            # Break ties among containing super-boxes (d2 == 0) using squared distance to box centre
+            s_cd2 = ((p[:, None, :] - self.super_mid[None, :, :]) ** 2).sum(axis=2)
+            s0 = np.argmin(super_d2 + 1e-6 * s_cd2, axis=1)
+            # Pick nearest leaf within the chosen super-box (tie-breaking by leaf centre)
+            cand_l = np.minimum(s0[:, None] * _SUPER_SIZE + np.arange(_SUPER_SIZE, dtype=np.int64)[None, :], self.n_leaves - 1)
+            d_lf0 = np.maximum(0.0, np.maximum(self.leaf_min[cand_l] - p[:, None, :], p[:, None, :] - self.leaf_max[cand_l]))
+            lf0_d2 = np.einsum('clk,clk->cl', d_lf0, d_lf0)
+            lf0_cd2 = ((p[:, None, :] - self.leaf_mid[cand_l]) ** 2).sum(axis=2)
+            l0 = cand_l[ar, np.argmin(lf0_d2 + 1e-6 * lf0_cd2, axis=1)]
+            # Seed exact best_sq from leaf l0
+            t0 = (l0[:, None] * _LEAF_SIZE + offs[None, :]).ravel()
+            p0 = np.repeat(ar, _LEAF_SIZE)
+            valid = t0 < self.n_tris
+            d0 = self.ericson_pairs_sq(p, p0[valid], t0[valid])
+            np.minimum.at(best_sq, p0[valid], d0)
+
+            thresh = best_sq * (1.0 + 1e-12) + 1e-24
+            ps, ss = np.nonzero(super_d2 <= thresh[:, None])
+            if len(ps):
+                s_offs = np.arange(_SUPER_SIZE, dtype=np.int64)
+                li = (ss[:, None] * _SUPER_SIZE + s_offs[None, :]).ravel()
+                pi = np.repeat(ps, _SUPER_SIZE)
+                ok = (li < self.n_leaves) & (li != l0[pi])
+                pi = pi[ok]
+                li = li[ok]
+                if len(pi):
+                    d_lf = np.maximum(0.0, np.maximum(self.leaf_min[li] - p[pi], p[pi] - self.leaf_max[li]))
+                    lf_d2 = np.einsum('ij,ij->i', d_lf, d_lf)
+                    keep_l = lf_d2 <= thresh[pi]
+                    self._eval_leaves(p, best_sq, pi[keep_l], li[keep_l])
+        else:
+            leaf_d2 = _box_d2_matrix(p, self.leaf_min, self.leaf_max)
+            l_cd2 = ((p[:, None, :] - self.leaf_mid[None, :, :]) ** 2).sum(axis=2)
+            l0 = np.argmin(leaf_d2 + 1e-6 * l_cd2, axis=1)
+            # Seed exact best_sq from nearest leaf l0
+            t0 = (l0[:, None] * _LEAF_SIZE + offs[None, :]).ravel()
+            p0 = np.repeat(ar, _LEAF_SIZE)
+            valid = t0 < self.n_tris
+            d0 = self.ericson_pairs_sq(p, p0[valid], t0[valid])
+            np.minimum.at(best_sq, p0[valid], d0)
+
+            leaf_d2[ar, l0] = np.inf
+            thresh = best_sq * (1.0 + 1e-12) + 1e-24
+            pi, li = np.nonzero(leaf_d2 <= thresh[:, None])
+            if len(pi):
+                self._eval_leaves(p, best_sq, pi, li)
+
+        return np.sqrt(np.maximum(best_sq, 0.0))
+
+
 def point_to_triangle_distance(points, vertices, triangles, chunk=256, tri_chunk=2048, on_chunk=None):
     """Exact Euclidean distance from each query point to the nearest point on a triangle soup.
 
-    Vectorized Ericson (*Real-Time Collision Detection*, Section 5.1.5) covering all 7
-    Voronoi regions and degenerate zero-area triangles without RuntimeWarnings.
+    Vectorized Ericson (*Real-Time Collision Detection*, Section 5.1.5) accelerated by a
+    Morton-ordered AABB hierarchy with exact lower-bound pruning, covering all 7 Voronoi
+    regions and degenerate zero-area triangles without RuntimeWarnings.
     """
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     if len(pts) == 0:
         return np.empty(0, dtype=np.float64)
-    verts = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
-    tris = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
-    if len(tris) == 0 or len(verts) == 0:
+    index = _TriangleIndex(vertices, triangles)
+    if index.n_tris == 0:
         return np.full(len(pts), np.inf, dtype=np.float64)
 
-    a_all = verts[tris[:, 0]]
-    b_all = verts[tris[:, 1]]
-    c_all = verts[tris[:, 2]]
-    ab_all = b_all - a_all
-    ac_all = c_all - a_all
-    bc_all = c_all - b_all
-    ab_ab_all = np.einsum('ij,ij->i', ab_all, ab_all)
-    ab_ac_all = np.einsum('ij,ij->i', ab_all, ac_all)
-    ac_ac_all = np.einsum('ij,ij->i', ac_all, ac_all)
-    bc_bc_all = np.einsum('ij,ij->i', bc_all, bc_all)
-    cross_all = np.cross(ab_all, ac_all)
-    area2_sq_all = np.einsum('ij,ij->i', cross_all, cross_all)
-    degen_all = area2_sq_all <= 1e-24 * np.maximum(ab_ab_all, ac_ac_all) ** 2
-
-    out = np.full(len(pts), np.inf, dtype=np.float64)
+    out = np.empty(len(pts), dtype=np.float64)
     n_pts = len(pts)
-    n_tris = len(tris)
     chunk = max(1, int(chunk))
-    tri_chunk = max(1, int(tri_chunk))
 
     for p0 in range(0, n_pts, chunk):
         p1 = min(p0 + chunk, n_pts)
-        p = pts[p0:p1]
-        best_sq = np.full(p1 - p0, np.inf, dtype=np.float64)
-
-        for t0 in range(0, n_tris, tri_chunk):
-            t1 = min(t0 + tri_chunk, n_tris)
-            a = a_all[t0:t1]
-            b = b_all[t0:t1]
-            ab = ab_all[t0:t1]
-            ac = ac_all[t0:t1]
-            bc = bc_all[t0:t1]
-            ab_ab = ab_ab_all[t0:t1][None, :]
-            ab_ac = ab_ac_all[t0:t1][None, :]
-            ac_ac = ac_ac_all[t0:t1][None, :]
-            bc_bc = bc_bc_all[t0:t1][None, :]
-            area2_sq = area2_sq_all[t0:t1][None, :]
-            degen = degen_all[t0:t1][None, :]
-
-            ap = p[:, None, :] - a[None, :, :]
-            d1 = np.einsum('cmk,mk->cm', ap, ab)
-            d2 = np.einsum('cmk,mk->cm', ap, ac)
-            d3 = d1 - ab_ab
-            d4 = d2 - ab_ac
-            d5 = d1 - ab_ac
-            d6 = d2 - ac_ac
-
-            vc = d1 * d4 - d3 * d2
-            vb = d5 * d2 - d1 * d6
-            va = d3 * d6 - d5 * d4
-
-            den_ab = d1 - d3
-            den_ac = d2 - d6
-            num_bc = d4 - d3
-            den_bc = num_bc + (d5 - d6)
-
-            r1 = (d1 <= 0.0) & (d2 <= 0.0)
-            r2 = (~r1) & (d3 >= 0.0) & (d4 <= d3)
-            r3 = (~r1) & (~r2) & (vc <= 0.0) & (d1 >= 0.0) & (d3 <= 0.0) & (den_ab > 0.0)
-            r4 = (~r1) & (~r2) & (~r3) & (d6 >= 0.0) & (d5 <= d6)
-            r5 = (~r1) & (~r2) & (~r3) & (~r4) & (vb <= 0.0) & (d2 >= 0.0) & (d6 <= 0.0) & (den_ac > 0.0)
-            r6 = (~r1) & (~r2) & (~r3) & (~r4) & (~r5) & (va <= 0.0) & (num_bc >= 0.0) & ((d5 - d6) >= 0.0) & (den_bc > 0.0)
-            r7 = ~(r1 | r2 | r3 | r4 | r5 | r6)
-
-            v = np.zeros_like(d1)
-            w = np.zeros_like(d1)
-
-            v = np.where(r2, 1.0, v)
-
-            t_ab = np.divide(d1, den_ab, out=np.zeros_like(d1), where=den_ab > 0.0)
-            v = np.where(r3, t_ab, v)
-
-            w = np.where(r4, 1.0, w)
-
-            t_ac = np.divide(d2, den_ac, out=np.zeros_like(d2), where=den_ac > 0.0)
-            w = np.where(r5, t_ac, w)
-
-            t_bc = np.divide(num_bc, den_bc, out=np.zeros_like(num_bc), where=den_bc > 0.0)
-            v = np.where(r6, 1.0 - t_bc, v)
-            w = np.where(r6, t_bc, w)
-
-            den_int = va + vb + vc
-            v_int = np.divide(vb, den_int, out=np.zeros_like(vb), where=den_int > 0.0)
-            w_int = np.divide(vc, den_int, out=np.zeros_like(vc), where=den_int > 0.0)
-            v = np.where(r7, v_int, v)
-            w = np.where(r7, w_int, w)
-
-            diff = ap - v[:, :, None] * ab[None, :, :] - w[:, :, None] * ac[None, :, :]
-            d_sq = np.einsum('cmk,cmk->cm', diff, diff)
-
-            # On collinear or extreme sliver triangles, rounding noise in va/vb/vc can
-            # fall into r7 with a near-zero or cancelled denominator. Fall back to the
-            # exact minimum distance over the three clamped triangle edges (AB, AC, BC).
-            fallback_mask = degen | (r7 & ((den_int <= 1e-12 * area2_sq) | (np.abs(den_int - area2_sq) > 1e-3 * area2_sq)))
-            if fallback_mask.any():
-                s_ab = np.clip(np.divide(d1, ab_ab, out=np.zeros_like(d1), where=ab_ab > 0.0), 0.0, 1.0)
-                e_ab = ap - s_ab[:, :, None] * ab[None, :, :]
-                d_ab_sq = np.einsum('cmk,cmk->cm', e_ab, e_ab)
-
-                s_ac = np.clip(np.divide(d2, ac_ac, out=np.zeros_like(d2), where=ac_ac > 0.0), 0.0, 1.0)
-                e_ac = ap - s_ac[:, :, None] * ac[None, :, :]
-                d_ac_sq = np.einsum('cmk,cmk->cm', e_ac, e_ac)
-
-                bp = p[:, None, :] - b[None, :, :]
-                bp_bc = np.einsum('cmk,mk->cm', bp, bc)
-                s_bc = np.clip(np.divide(bp_bc, bc_bc, out=np.zeros_like(bp_bc), where=bc_bc > 0.0), 0.0, 1.0)
-                e_bc = bp - s_bc[:, :, None] * bc[None, :, :]
-                d_bc_sq = np.einsum('cmk,cmk->cm', e_bc, e_bc)
-
-                d_edges = np.minimum(np.minimum(d_ab_sq, d_ac_sq), d_bc_sq)
-                d_sq = np.where(fallback_mask, d_edges, d_sq)
-
-            best_sq = np.minimum(best_sq, d_sq.min(axis=1))
-
-        out[p0:p1] = np.sqrt(np.maximum(best_sq, 0.0))
+        out[p0:p1] = index.query_chunk(pts[p0:p1], tri_chunk=tri_chunk)
         if on_chunk is not None:
             on_chunk()
 
@@ -493,25 +719,32 @@ def bidirectional_deviation(
     mesh_pts = _subsample_points(m_verts, mesh_sample)
     d_m2b = point_to_triangle_distance(mesh_pts, body_verts, body_tris, chunk=chunk, on_chunk=on_chunk)
 
-    # Body -> Mesh (per-face tessellation points -> input mesh triangles)
+    # Body -> Mesh (batch all per-face sample points into ONE spatial query, tracking per-face slices)
     total_face_pts = sum(len(fv) for _, _, fv, _ in valid_faces)
     scale = min(1.0, body_sample / max(total_face_pts, 1))
-    b2m_chunks = []
-    worst_faces = []
+    face_pts_list = []
+    face_slices = []
+    cursor = 0
     for face_idx, kind, fv, ft in valid_faces:
         # Include triangle centroids when a face tessellation is sparse so interior excursions show up
         centroids = fv[ft].mean(axis=1)
         pts = np.vstack([fv, centroids]) if len(fv) < 32 else fv
         budget = max(16, int(round(len(fv) * scale))) if total_face_pts > body_sample else len(pts)
         pts = _subsample_points(pts, budget)
-        d_face = point_to_triangle_distance(pts, m_verts, m_tris, chunk=chunk, on_chunk=on_chunk)
-        b2m_chunks.append(d_face)
-        face_max = float(d_face.max())
+        face_pts_list.append(pts)
+        nxt = cursor + len(pts)
+        face_slices.append((face_idx, kind, cursor, nxt))
+        cursor = nxt
+
+    all_face_pts = np.vstack(face_pts_list)
+    d_b2m = point_to_triangle_distance(all_face_pts, m_verts, m_tris, chunk=chunk, on_chunk=on_chunk)
+
+    worst_faces = []
+    for face_idx, kind, s0, s1 in face_slices:
+        face_max = float(d_b2m[s0:s1].max())
         if face_max > tol:
             worst_faces.append((face_idx, kind, face_max))
-
     worst_faces.sort(key=lambda item: item[2], reverse=True)
-    d_b2m = np.concatenate(b2m_chunks)
 
     return {
         'mesh_to_body': _distance_stats(d_m2b),
@@ -520,24 +753,33 @@ def bidirectional_deviation(
     }
 
 
+_SURFACE_KIND_CACHE = (None, None)
+
+
 def _surface_kind_name(face):
+    global _SURFACE_KIND_CACHE
     geom = getattr(face, 'geometry', None)
     if geom is None:
         return 'surface'
     if adsk is not None:
+        st_cls = adsk.core.SurfaceTypes
+        if _SURFACE_KIND_CACHE[0] is not st_cls:
+            _SURFACE_KIND_CACHE = (
+                st_cls,
+                {
+                    st_cls.PlaneSurfaceType: 'plane',
+                    st_cls.CylinderSurfaceType: 'cylinder',
+                    st_cls.ConeSurfaceType: 'cone',
+                    st_cls.SphereSurfaceType: 'sphere',
+                    st_cls.TorusSurfaceType: 'torus',
+                    st_cls.EllipticalCylinderSurfaceType: 'elliptical_cylinder',
+                    st_cls.EllipticalConeSurfaceType: 'elliptical_cone',
+                    st_cls.NurbsSurfaceType: 'nurbs',
+                },
+            )
         st = getattr(geom, 'surfaceType', None)
-        names = {
-            adsk.core.SurfaceTypes.PlaneSurfaceType: 'plane',
-            adsk.core.SurfaceTypes.CylinderSurfaceType: 'cylinder',
-            adsk.core.SurfaceTypes.ConeSurfaceType: 'cone',
-            adsk.core.SurfaceTypes.SphereSurfaceType: 'sphere',
-            adsk.core.SurfaceTypes.TorusSurfaceType: 'torus',
-            adsk.core.SurfaceTypes.EllipticalCylinderSurfaceType: 'elliptical_cylinder',
-            adsk.core.SurfaceTypes.EllipticalConeSurfaceType: 'elliptical_cone',
-            adsk.core.SurfaceTypes.NurbsSurfaceType: 'nurbs',
-        }
-        if st in names:
-            return names[st]
+        if st in _SURFACE_KIND_CACHE[1]:
+            return _SURFACE_KIND_CACHE[1][st]
     obj_type = getattr(geom, 'objectType', '')
     return obj_type.split('::')[-1].lower() if obj_type else 'surface'
 
@@ -559,11 +801,14 @@ def _extract_mesh_arrays(tm):
     return coords, tris
 
 
-def _tessellate_body_faces(body):
+def _tessellate_body_faces(body, on_chunk=None):
     """Extract (face_index, surface_kind, vertices_mm, triangles) for each BRepFace."""
     result = []
-    for i in range(body.faces.count):
-        face = body.faces.item(i)
+    body_faces = body.faces
+    for i in range(body_faces.count):
+        if on_chunk is not None and (i & 15) == 0:
+            on_chunk()
+        face = body_faces.item(i)
         mm = getattr(face, 'meshManager', None)
         if mm is None:
             continue
@@ -594,12 +839,26 @@ def _tessellate_body_faces(body):
     return result
 
 
+def _bbox_mm(entity):
+    bb = getattr(entity, 'boundingBox', None)
+    if bb is None:
+        return None
+    mn = getattr(bb, 'minPoint', None)
+    mx = getattr(bb, 'maxPoint', None)
+    if mn is None or mx is None:
+        return None
+    return (
+        np.array([mn.x, mn.y, mn.z], dtype=np.float64) / CM,
+        np.array([mx.x, mx.y, mx.z], dtype=np.float64) / CM,
+    )
+
+
 def _deviation(mesh, body, sample=400, on_chunk=None):
     """Bidirectional surface-to-surface deviation (mm) between input mesh and built body."""
     if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
         return None
 
-    body_faces = _tessellate_body_faces(body)
+    body_faces = _tessellate_body_faces(body, on_chunk=on_chunk)
     if body_faces and len(body_faces) == body.faces.count:
         return bidirectional_deviation(
             mesh.vertices,
@@ -618,11 +877,37 @@ def _deviation(mesh, body, sample=400, on_chunk=None):
     measure = adsk.core.Application.get().measureManager
     pick = _subsample_points(mesh.vertices, sample)
     faces = [body.faces.item(i) for i in range(body.faces.count)]
+    bboxes = [_bbox_mm(f) for f in faces]
+    has_all_bb = all(bb is not None for bb in bboxes)
+    if has_all_bb:
+        f_mins = np.array([bb[0] for bb in bboxes], dtype=np.float64)
+        f_maxs = np.array([bb[1] for bb in bboxes], dtype=np.float64)
     try:
         dists = []
         for idx, p in enumerate(pick):
             pt = _point(p)
-            dists.append(min(measure.measureMinimumDistance(pt, f).value for f in faces) / CM)
+            if has_all_bb:
+                d_bb = np.maximum(0.0, np.maximum(f_mins - p, p - f_maxs))
+                bb_d2 = np.einsum('ij,ij->i', d_bb, d_bb)
+                best = np.inf
+                for fi in np.argsort(bb_d2):
+                    if bb_d2[fi] >= best * best:
+                        break
+                    d = measure.measureMinimumDistance(pt, faces[fi]).value / CM
+                    if d < best:
+                        best = d
+                dists.append(best)
+            else:
+                best = np.inf
+                for f, bb in zip(faces, bboxes):
+                    if bb is not None:
+                        d_bb = np.maximum(0.0, np.maximum(bb[0] - p, p - bb[1]))
+                        if float(np.dot(d_bb, d_bb)) >= best * best:
+                            continue
+                    d = measure.measureMinimumDistance(pt, f).value / CM
+                    if d < best:
+                        best = d
+                dists.append(best)
             if on_chunk is not None and (idx + 1) % 32 == 0:
                 on_chunk()
     except _Cancelled:
@@ -832,6 +1117,10 @@ def _definition(topo, mesh=None, seg=None):
     vertices = [definition.createVertexDefinition(_point(v)) for v in topo.vertices]
     edges = [definition.createEdgeDefinitionByCurve(vertices[e.start], vertices[e.end], _curve(e.curve))
              for e in topo.edges]
+    by_label = None
+    if (mesh is not None and seg is not None
+            and any(f.surface.kind == 'torus' for f in topo.faces)):
+        by_label = group_indices(seg.labels, len(seg.surfaces))
     for shell_faces in group_face_shells(topo):
         shell = lump.shellDefinitions.add()
         for fi in shell_faces:
@@ -846,8 +1135,8 @@ def _definition(topo, mesh=None, seg=None):
                     loop_samples.append(np.vstack(ordered))
             boundary = np.vstack(loop_samples) if loop_samples else np.empty((0, 3), dtype=np.float64)
             interior = None
-            if face.surface.kind == 'torus' and mesh is not None and seg is not None and 0 <= face.label < len(seg.surfaces):
-                tris = np.flatnonzero(seg.labels == face.label)
+            if face.surface.kind == 'torus' and by_label is not None and 0 <= face.label < len(by_label):
+                tris = by_label[face.label]
                 if len(tris):
                     interior = mesh.vertices[np.unique(mesh.triangles[tris])]
             face_def = shell.faceDefinitions.add(
@@ -1115,14 +1404,19 @@ def _parameters(design, blends):
     return names, parameters
 
 
+_active_index_cache = None  # scoped to _blends() so failed feature attempts reuse _index(body)
+
+
 def _blends(comp, body, mesh, seg, blends, kept, names, check_cancel=None):
     """Fillet and chamfer features for the blends not kept as faces, in the order they rest
     on each other: one feature per kind and size where Fusion takes them together, else
     one per run of blends that touch, leaving out those Fusion can't take. Returns (the body
     as it ends up, the blends Fusion refused)."""
+    global _active_index_cache
     points = sharp_edges(mesh, seg, blends)
     touching = _touching(mesh, seg.labels)
     made, refused = {}, set()
+    index_cache = [None]
 
     def attempt(batch):
         nonlocal body
@@ -1133,6 +1427,7 @@ def _blends(comp, body, mesh, seg, blends, kept, names, check_cancel=None):
         if feature is not None:
             body = feature.bodies.item(0)
             made.update((k, feature) for k in batch)
+            index_cache[0] = None  # invalidate cached edge index only when body geometry changes
         return feature is not None
 
     def apply(batch):
@@ -1160,14 +1455,19 @@ def _blends(comp, body, mesh, seg, blends, kept, names, check_cancel=None):
         for k in batch:
             apply([k])
 
-    for group in _groups(blends, kept, names):
-        if check_cancel is not None:
-            check_cancel()
-        # A blend resting on one Fusion refused has no edge to go on: it goes too.
-        refused.update(k for k in group if refused & set(blends[k]['after']))
-        remaining = [k for k in group if k not in refused]
-        if remaining:
-            apply(remaining)
+    prev_cache = _active_index_cache
+    _active_index_cache = index_cache
+    try:
+        for group in _groups(blends, kept, names):
+            if check_cancel is not None:
+                check_cancel()
+            # A blend resting on one Fusion refused has no edge to go on: it goes too.
+            refused.update(k for k in group if refused & set(blends[k]['after']))
+            remaining = [k for k in group if k not in refused]
+            if remaining:
+                apply(remaining)
+    finally:
+        _active_index_cache = prev_cache
     return body, refused
 
 
@@ -1211,31 +1511,70 @@ def _groups(blends, kept, names):
     return []
 
 
+class _EdgeIndex(list):
+    """Body edge list with precomputed (E, 3) NumPy AABB arrays for vectorized pruning."""
+
+    def __init__(self, entries, mins, maxs):
+        super().__init__(entries)
+        self.mins = mins
+        self.maxs = maxs
+
+
 def _feature(comp, body, seg, blends, points, names, made, every):
     """The fillet or chamfer feature on the body edges where the blends' sides meet, or
     None (leaving nothing behind) if any is missing or Fusion refuses it."""
-    applied = {f: feature for k, feature in made.items() for f in every[k]['faces']}
-    index = _index(body)
+    feature_face_ids = {}
+    for feat in made.values():
+        fid = id(feat)
+        if fid not in feature_face_ids:
+            feature_face_ids[fid] = {t.tempId for t in feat.faces}
+    applied_ids = {f: feature_face_ids[id(feat)] for k, feat in made.items() for f in every[k]['faces']}
+
+    if _active_index_cache is not None:
+        index = _active_index_cache[0]
+        if index is None:
+            index = _index(body)
+            _active_index_cache[0] = index
+    else:
+        index = _index(body)
+
     edges = adsk.core.ObjectCollection.create()
+    edge_list = []
     short = []
     for b, at in zip(blends, points):
         for piece, p in zip(b['pieces'], at):
-            found = _edges_on(index, seg, piece, p, applied)
+            found = _edges_on(index, seg, piece, p, applied_ids)
             if not found:
                 short.append((piece, p))
             for e in found:
                 if not edges.contains(e):
                     edges.add(e)
-    # A short piece where the chain passes from one face to the next (a hole's edge
-    # leaving a wall for a fillet) has no edge of its own: it lies along its neighbours'.
-    measure = adsk.core.Application.get().measureManager
-    for piece, p in short:
-        if not len(p) or not edges.count or not all(
-                min(measure.measureMinimumDistance(_point(q), e).value for e in edges) / CM <= piece['setback'] + ON
-                for q in p):
-            return None
+                    edge_list.append(e)
     if not edges.count:
         return None
+    # A short piece where the chain passes from one face to the next (a hole's edge
+    # leaving a wall for a fillet) has no edge of its own: it lies along its neighbours'.
+    if short:
+        if any(not len(p) for _, p in short):
+            return None
+        measure = adsk.core.Application.get().measureManager
+        edge_bboxes = [_bbox_mm(e) for e in edge_list]
+        for piece, p in short:
+            limit = piece['setback'] + ON
+            limit_sq = (limit + 1e-6) ** 2
+            for q in p:
+                pt = _point(q)
+                matched = False
+                for e, bb in zip(edge_list, edge_bboxes):
+                    if bb is not None:
+                        d_bb = np.maximum(0.0, np.maximum(bb[0] - q, q - bb[1]))
+                        if float(np.dot(d_bb, d_bb)) > limit_sq:
+                            continue
+                    if measure.measureMinimumDistance(pt, e).value / CM <= limit:
+                        matched = True
+                        break
+                if not matched:
+                    return None
     features, sizes = comp.features, [adsk.core.ValueInput.createByString(n) for n in names]
     if blends[0]['kind'] == 'fillet':
         inp = features.filletFeatures.createInput()
@@ -1272,35 +1611,71 @@ def _feature(comp, body, seg, blends, points, names, made, every):
 
 def _index(body):
     """Each body edge with points along it (mm) and its faces' ids."""
-    out = []
+    entries = []
+    mins = []
+    maxs = []
     for edge in body.edges:
         if edge.isDegenerate:
             continue
-        ok_ext, t0, t1 = edge.evaluator.getParameterExtents()
+        ev = edge.evaluator
+        ok_ext, t0, t1 = ev.getParameterExtents()
         if not ok_ext:
             continue
-        ok_pts, at = edge.evaluator.getPointsAtParameters([t0 + (t1 - t0) * (i + 0.5) / 5 for i in range(5)])
+        ok_pts, at = ev.getPointsAtParameters([t0 + (t1 - t0) * (i + 0.5) / 5 for i in range(5)])
         if not ok_pts or not at:
             continue
         points = np.array([[q.x, q.y, q.z] for q in at], dtype=np.float64) / CM
-        out.append((edge, points, {f.tempId for f in edge.faces}))
-    return out
+        entries.append((edge, points, {f.tempId for f in edge.faces}))
+        mins.append(points.min(axis=0))
+        maxs.append(points.max(axis=0))
+    if entries:
+        mins_arr = np.asarray(mins, dtype=np.float64)
+        maxs_arr = np.asarray(maxs, dtype=np.float64)
+    else:
+        mins_arr = np.empty((0, 3), dtype=np.float64)
+        maxs_arr = np.empty((0, 3), dtype=np.float64)
+    return _EdgeIndex(entries, mins_arr, maxs_arr)
 
 
 def _edges_on(index, seg, piece, points, applied):
     """The body edges where a piece's two sides meet, near its points (on the sharp edge).
     A side that is a blend applied already is its feature's faces; else its surfaces."""
-    if not len(points):
+    if not len(points) or not len(index):
         return []
     lo, hi = points.min(axis=0) - 3 * piece['setback'] - ON, points.max(axis=0) + 3 * piece['setback'] + ON
 
-    def on(side, at, faces):
-        mine = {t.tempId for f in side if f in applied for t in applied[f].faces}
-        surfaces = [seg.surfaces[f] for f in side if f not in applied]
-        return bool(faces & mine) or any(s.distance(at).max() <= ON for s in surfaces)
+    # Precompute per-side face-id sets and surfaces once outside the edge loop.
+    side_specs = []
+    for side in piece['sides']:
+        mine = set()
+        surfaces = []
+        for f in side:
+            if f in applied:
+                val = applied[f]
+                if isinstance(val, (set, frozenset)):
+                    mine.update(val)
+                else:
+                    mine.update(t.tempId for t in val.faces)
+            else:
+                surfaces.append(seg.surfaces[f])
+        side_specs.append((mine, surfaces))
 
-    return [edge for edge, at, faces in index
-            if (at >= lo).all() and (at <= hi).all() and all(on(side, at, faces) for side in piece['sides'])]
+    if isinstance(index, _EdgeIndex):
+        cand_idx = np.flatnonzero((index.mins >= lo).all(axis=1) & (index.maxs <= hi).all(axis=1))
+        candidates = (index[i] for i in cand_idx)
+    else:
+        candidates = (entry for entry in index if (entry[1] >= lo).all() and (entry[1] <= hi).all())
+
+    out = []
+    for edge, at, faces in candidates:
+        matched_all = True
+        for mine, surfaces in side_specs:
+            if not ((mine and bool(faces & mine)) or any(s.distance(at).max() <= ON for s in surfaces)):
+                matched_all = False
+                break
+        if matched_all:
+            out.append(edge)
+    return out
 
 
 def _swapped(feature, seg, blend):
@@ -1315,10 +1690,11 @@ def _swapped(feature, seg, blend):
         for edge in face.edges:
             if edge.isDegenerate:
                 continue
-            ok_ext, t0, t1 = edge.evaluator.getParameterExtents()
+            ev = edge.evaluator
+            ok_ext, t0, t1 = ev.getParameterExtents()
             if not ok_ext:
                 continue
-            ok_pts, at = edge.evaluator.getPointsAtParameters([t0 + (t1 - t0) * (i + 0.5) / 3 for i in range(3)])
+            ok_pts, at = ev.getPointsAtParameters([t0 + (t1 - t0) * (i + 0.5) / 3 for i in range(3)])
             if not ok_pts or not at:
                 continue
             p = np.array([[q.x, q.y, q.z] for q in at], dtype=np.float64) / CM

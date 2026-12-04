@@ -23,7 +23,7 @@ import numpy as np
 
 from .check import ON, check
 from .primitives import project
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .segment import Segmentation
 from .topology import CORNER, FITTED, TANGENT, build_topology
 
@@ -68,11 +68,12 @@ def sharpen(mesh, segmentation, blends, kept=()):
     out = labels.copy()
     band = np.isin(labels, list(final))
     reach = np.zeros(len(mesh.vertices)) if segmentation.reach is None else segmentation.reach.copy()
-    centres = mesh.vertices[mesh.triangles].mean(axis=1)
+    centres = mesh.triangle_centres()
+    face_tris = group_indices(labels, len(surfaces))
     # A kept blend's walled-in patches fit nothing: each triangle goes to its nearest piece.
     for k in kept:
         pieces = [p['face'] for p in blends[k]['pieces']]
-        tris = np.flatnonzero(np.isin(labels, blends[k]['patches']))
+        tris = np.concatenate([face_tris[f] for f in blends[k]['patches'] if f < len(face_tris)]) if blends[k]['patches'] else np.empty(0, dtype=np.int64)
         if len(tris) and pieces:
             near = np.stack([surfaces[g].distance(centres[tris]) for g in pieces], axis=1)
             out[tris] = np.asarray(pieces)[near.argmin(axis=1)]
@@ -82,7 +83,9 @@ def sharpen(mesh, segmentation, blends, kept=()):
             around.setdefault(v, set()).add(int(labels[t]))
     for f, (_, faces, setback) in final.items():
         faces = sorted(faces)
-        tris = np.flatnonzero(labels == f)
+        tris = face_tris[f]
+        if len(tris) == 0:
+            continue
         nearest = np.stack([surfaces[g].distance(centres[tris]) for g in faces], axis=1)
         d = nearest.copy()
         sound = {}
@@ -108,15 +111,30 @@ def sharp_edges(mesh, segmentation, blends):
     """For each blend, per piece, points on the edge Fusion puts the feature on: where its
     two sides meet, as they are when it is applied (blends it comes after are there)."""
     labels, surfaces = segmentation.labels, segmentation.surfaces
+    face_tris = group_indices(labels, len(surfaces))
     out = []
     for b in blends:
         edges = []
         for p in b['pieces']:
-            mine = np.unique(mesh.triangles[labels == p['face']])
-            rails = [np.intersect1d(mine, mesh.triangles[np.isin(labels, side)]) for side in p['sides']]
-            points = mesh.vertices[np.concatenate(rails)]
+            mine = np.unique(mesh.triangles[face_tris[p['face']]])
+            rails = []
+            for side in p['sides']:
+                side_tris = np.concatenate([face_tris[g] for g in side if g < len(face_tris)]) if side else np.empty(0, dtype=np.int64)
+                rails.append(np.intersect1d(mine, mesh.triangles[side_tris]) if len(side_tris) else np.empty(0, dtype=np.int64))
+            rail_verts = np.concatenate(rails) if rails else np.empty(0, dtype=np.int64)
+            if len(rail_verts) == 0:
+                edges.append(np.empty((0, 3), dtype=np.float64))
+                continue
+            points = mesh.vertices[rail_verts]
             side_a, side_b = ([surfaces[g] for g in side] for side in p['sides'])
-            q = np.array([project([_nearest(side_a, x), _nearest(side_b, x)], x, TANGENT)[0] for x in points]).reshape(-1, 3)
+            idx_a = np.argmin(np.stack([s.distance(points) for s in side_a], axis=0), axis=0) if len(side_a) > 1 else np.zeros(len(points), dtype=np.int64)
+            idx_b = np.argmin(np.stack([s.distance(points) for s in side_b], axis=0), axis=0) if len(side_b) > 1 else np.zeros(len(points), dtype=np.int64)
+            q = np.empty_like(points)
+            pair_code = idx_a * len(side_b) + idx_b
+            for code in np.unique(pair_code).tolist():
+                mask = pair_code == code
+                ia, ib = divmod(code, len(side_b))
+                q[mask] = project([side_a[ia], side_b[ib]], points[mask], TANGENT)
             edges.append(q[np.linalg.norm(q - points, axis=1) <= CORNER * p['setback']])
         out.append(edges)
     return out
@@ -253,27 +271,58 @@ def _new(spot, before):
     """Whether a problem is new: not within NEAR of one of the same kind the unsharpened
     topology has, or NEAR bigger than that one."""
     _, kind, _, points, size = spot
-    return not any(old_kind == kind and _gap(points, q) <= NEAR and size <= old + NEAR
+    return not any(old_kind == kind and size <= old + NEAR and _gap(points, q, max_dist=NEAR) <= NEAR
                    for _, old_kind, _, q, old in before)
 
 
-def _gap(a, b):
-    return np.linalg.norm(a[:, None] - b[None], axis=2).min()
+def _gap(a, b, max_dist=None, chunk=256):
+    """Minimum Euclidean distance between point sets `a` and `b`, with AABB broad-phase
+    pruning (when `max_dist` is given) and bounded-memory chunking."""
+    a = np.asarray(a, dtype=np.float64).reshape(-1, 3)
+    b = np.asarray(b, dtype=np.float64).reshape(-1, 3)
+    if len(a) == 0 or len(b) == 0:
+        return np.inf
+    a_lo, a_hi = a.min(axis=0), a.max(axis=0)
+    b_lo, b_hi = b.min(axis=0), b.max(axis=0)
+    if max_dist is not None:
+        box_gap = np.maximum(0.0, np.maximum(a_lo - b_hi, b_lo - a_hi))
+        if float(box_gap @ box_gap) > max_dist * max_dist:
+            return np.inf
+        b_mask = np.all((b >= a_lo - max_dist) & (b <= a_hi + max_dist), axis=1)
+        if not b_mask.any():
+            return np.inf
+        b = b[b_mask]
+        a_mask = np.all((a >= b_lo - max_dist) & (a <= b_hi + max_dist), axis=1)
+        if not a_mask.any():
+            return np.inf
+        a = a[a_mask]
+    best_sq = np.inf
+    for i in range(0, len(a), chunk):
+        ac = a[i:i + chunk]
+        for j in range(0, len(b), chunk):
+            bc = b[j:j + chunk]
+            diff = ac[:, None, :] - bc[None, :, :]
+            d_sq = float(np.einsum('ijk,ijk->ij', diff, diff).min())
+            if d_sq < best_sq:
+                best_sq = d_sq
+    return float(np.sqrt(max(best_sq, 0.0)))
 
 
 def _blame(mesh, segmentation, blends, kept, problems):
     """Per problem, the blend whose band lies nearest it, within reach, among those with a
     face going to two of the faces there (else one)."""
     final = _resolve(_pieces(blends, kept))
-    bands = {f: mesh.vertices[np.unique(mesh.triangles[segmentation.labels == f])] for f in final}
+    face_tris = group_indices(segmentation.labels, len(segmentation.surfaces))
+    bands = {f: mesh.vertices[np.unique(mesh.triangles[face_tris[f]])] for f in final if f < len(face_tris)}
     out = set()
     for faces, points in problems:
         best = None
         for f, (k, goes, setback) in final.items():
             shared = len(goes & faces)
-            if shared and len(bands[f]):
-                gap = _gap(points, bands[f])
-                if gap <= CORNER * setback and (best is None or (-min(shared, 2), gap) < best[0]):
+            if shared and f in bands and len(bands[f]):
+                limit = CORNER * setback
+                gap = _gap(points, bands[f], max_dist=limit)
+                if gap <= limit and (best is None or (-min(shared, 2), gap) < best[0]):
                     best = ((-min(shared, 2), gap), k)
         if best:
             out.add(best[1])

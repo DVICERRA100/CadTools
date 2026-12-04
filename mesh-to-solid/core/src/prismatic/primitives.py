@@ -302,30 +302,94 @@ def _cone(x):
     return Cone(x[:3], sign * _unit(x[3:6]), float(abs(x[6])))
 
 
+def _residual_and_jacobian(kind, x, points):
+    """Exact signed-distance residual and analytic Jacobian d(signed_distance)/dx for
+    Cylinder, Cone, and Torus, sharing (d, h, r_vec, rho) intermediates."""
+    n = len(points)
+    a_raw = x[3:6]
+    a_len = float(np.linalg.norm(a_raw))
+    if a_len <= 0.0:
+        return np.full(n, np.nan), np.full((n, len(x)), np.nan)
+    u = a_raw / a_len
+    d = points - x[:3]
+    h = d @ u
+    r_vec = d - np.outer(h, u)
+    rho = np.linalg.norm(r_vec, axis=1)
+    r_hat = np.divide(r_vec, rho[:, None], out=np.zeros_like(r_vec), where=rho[:, None] > 0.0)
+
+    if kind == 'cylinder':
+        f = rho - x[6]
+        jac = np.empty((n, 7), dtype=np.float64)
+        jac[:, :3] = -r_hat
+        jac[:, 3:6] = -(h / a_len)[:, None] * r_hat
+        jac[:, 6] = -1.0
+        return f, jac
+
+    if kind == 'cone':
+        # f = rho * cos(alpha) - h * sin(alpha) matches _cone(x).signed_distance for all alpha.
+        s = float(np.sin(x[6]))
+        c = float(np.cos(x[6]))
+        f = rho * c - h * s
+        jac = np.empty((n, 7), dtype=np.float64)
+        jac[:, :3] = -c * r_hat + s * u[None, :]
+        k_val = -(c * h + s * rho)
+        jac[:, 3:6] = (k_val / a_len)[:, None] * r_hat
+        jac[:, 6] = k_val
+        return f, jac
+
+    if kind == 'torus':
+        u_r = rho - x[6]
+        q = np.hypot(u_r, h)
+        alpha_r = np.divide(u_r, q, out=np.zeros_like(q), where=q > 0.0)
+        alpha_h = np.divide(h, q, out=np.zeros_like(q), where=q > 0.0)
+        f = q - x[7]
+        jac = np.empty((n, 8), dtype=np.float64)
+        jac[:, :3] = -alpha_r[:, None] * r_hat - alpha_h[:, None] * u[None, :]
+        # alpha_h * rho - alpha_r * h simplifies algebraically to R * h / q.
+        jac[:, 3:6] = np.divide(x[6] * h, q * a_len, out=np.zeros_like(q), where=q > 0.0)[:, None] * r_hat
+        jac[:, 6] = -alpha_r
+        jac[:, 7] = -1.0
+        return f, jac
+
+    raise KeyError(kind)
+
+
 def refine(surface, points, iterations=10, weights=None):
     """Gauss-Newton on the points' (weighted) signed distances, from a close starting fit.
+    Uses closed-form analytic Jacobians and small normal-equation eigensolves (7x7 / 8x8).
     Stops once a step barely helps: Gauss-Newton converges in a few steps when it's going to."""
     if len(points) == 0:
         return surface
-    pack, unpack = _PARAMS[surface.kind]
+    kind = surface.kind
+    pack, unpack = _PARAMS[kind]
     w_raw = np.ones(len(points)) if weights is None else np.asarray(weights, dtype=float)
     if w_raw.sum() <= 0:
         w_raw = np.ones(len(points))
     w = np.sqrt(np.maximum(w_raw, 0.0))
     x = pack(surface)
-    r = w * unpack(x).signed_distance(points)
+    f, jac_raw = _residual_and_jacobian(kind, x, points)
+    r = w * f
     cost = float(r @ r)
+    rcond_sq = 1e-12  # matches rcond=1e-6 on singular values of J
     for _ in range(iterations):
-        jac = np.empty((len(points), len(x)))
-        for i in range(len(x)):
-            dx = np.zeros_like(x)
-            dx[i] = 1e-7 * max(1.0, abs(x[i]))
-            jac[:, i] = (w * unpack(x + dx).signed_distance(points) - r) / dx[i]
-        if not np.isfinite(jac).all():
+        jac = jac_raw * w[:, None]
+        if not (np.isfinite(r).all() and np.isfinite(jac).all()):
             break
-        # The parameters have directions the points can't fix (sliding along the axis,
-        # axis length); rcond drops them instead of stepping wildly along them.
-        step = np.linalg.lstsq(jac, -r, rcond=1e-6)[0]
+        # Solve the small 7x7 or 8x8 normal system H step = -J^T r with truncated eigensolve;
+        # drops null directions (sliding along axis, axis length) like lstsq(rcond=1e-6).
+        H = jac.T @ jac
+        g = jac.T @ (-r)
+        if not (np.isfinite(H).all() and np.isfinite(g).all()):
+            break
+        try:
+            evals, evecs = np.linalg.eigh(H)
+        except np.linalg.LinAlgError:
+            break
+        max_ev = float(evals[-1]) if len(evals) else 0.0
+        if max_ev <= 0.0 or not np.isfinite(max_ev):
+            break
+        inv_ev = np.where(evals > rcond_sq * max_ev, 1.0 / np.maximum(evals, 1e-300), 0.0)
+        step = evecs @ (inv_ev * (evecs.T @ g))
         if not np.isfinite(step).all():
             break
         # Halve the step until it actually helps and stays geometrically valid.
@@ -340,9 +404,12 @@ def refine(surface, points, iterations=10, weights=None):
         else:
             break
         improved = cost - trial
-        x, r, cost = x + step, trial_r, trial
+        x = pack(cand)
+        cost = trial
         if improved <= 1e-6 * cost or np.abs(step).max() < 1e-12:
             break
+        f, jac_raw = _residual_and_jacobian(kind, x, points)
+        r = w * f
     return unpack(x)
 
 
@@ -390,5 +457,7 @@ def from_brep(face):
         return Torus(origin, axis, p['majorRadius_mm'], p['minorRadius_mm'])
     # Fusion's cone: radius at origin, growing by tan(halfAngle) per unit along axis.
     k = np.tan(p['halfAngle_rad'])
+    if abs(k) <= 1e-12:
+        return Cylinder(origin, axis, p['radius_mm']) if p['radius_mm'] > 0 else None
     direction = axis if k > 0 else -axis
     return Cone(origin - axis * (p['radius_mm'] / k), direction, float(np.arctan(abs(k))))

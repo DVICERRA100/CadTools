@@ -26,11 +26,12 @@ from collections import defaultdict
 import numpy as np
 
 from .freeform import (DIVISIONS, MAX_GRID, MIN_PIECE, MOST_POINTS, SMOOTHINGS, _absorb_leftovers, _connected_pieces,
-                       THINNEST_TUBE, _coordinates, _design, _fit_grid, _fit_pieces, fit_freeform, folds)
+                       THINNEST_TUBE, _coordinates, _fit_pieces, _prepare_grid, _shared_edge_lengths, _solve_grid,
+                       fit_freeform, folds)
 from .primitives import _PARAMS, Cylinder, Plane, fit_axial, fit_plane, fit_sphere, fit_torus, refine
 from .profiles import _off
 from .rails import ROUNDED, rails
-from .regions import connected_labels
+from .regions import connected_labels, group_indices
 from .segment import Segmentation
 from .sharpen import _meet, _reconnect
 from .topology import CORNER as CORNER_REACH
@@ -93,19 +94,31 @@ def fine(mesh):
     return len(curved) > 0 and np.percentile(curved, 90) <= FINE
 
 
-def segment_strips(mesh):
+def segment_strips(mesh, check_cancel=None):
     part = _Part(mesh)
+    if check_cancel is not None:
+        check_cancel()
     planes, plane_of = _planes(part)
     directions = _directions(part, planes, plane_of)
     part.axes = _axes(directions)
     part.directions = np.array(directions)
+    if check_cancel is not None:
+        check_cancel()
     cylinders = _ring_cylinders(part, directions, plane_of)
     for t, k in zip(np.flatnonzero(cylinders >= 0), cylinders[cylinders >= 0]):
         plane_of[part.patch[t]] = len(planes) + k  # ring cylinders are fixed faces, like planes
+    if check_cancel is not None:
+        check_cancel()
     labels = _curved(part, plane_of)
-    labels = np.unique(_join(part, labels), return_inverse=True)[1]
+    if check_cancel is not None:
+        check_cancel()
+    labels = np.unique(_join(part, labels, check_cancel=check_cancel), return_inverse=True)[1]
+    if check_cancel is not None:
+        check_cancel()
     labels = np.unique(_straighten(part, labels), return_inverse=True)[1]
-    return Segmentation(*_surfaces(part, labels))
+    if check_cancel is not None:
+        check_cancel()
+    return Segmentation(*_surfaces(part, labels, check_cancel=check_cancel))
 
 
 class _Part:
@@ -116,16 +129,10 @@ class _Part:
         self.mesh = mesh
         v, t = self.vertices, self.triangles = mesh.vertices, mesh.triangles
         self.normals, self.areas = mesh.triangle_normals(), mesh.triangle_areas()
-        self.centres = v[t].mean(axis=1)
+        self.centres = mesh.triangle_centres()
         self.vertex_area = np.bincount(t.ravel(), np.repeat(self.areas / 3, 3), minlength=len(v))
-        e = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1)
-        owner = np.tile(np.arange(len(t)), 3)
-        key = e[:, 0] * len(v) + e[:, 1]
-        o = np.argsort(key, kind='stable')
-        key, owner, e = key[o], owner[o], e[o]
-        two = np.flatnonzero(key[:-1] == key[1:])
-        self.pairs = np.c_[owner[two], owner[two + 1]]
-        self.length = np.linalg.norm(v[e[two, 1]] - v[e[two, 0]], axis=1)
+        self.pairs = mesh.adjacent_triangles()
+        self.length = _shared_edge_lengths(mesh, self.pairs) if len(self.pairs) else np.zeros(0, dtype=np.float64)
         n = self.normals
         self.fold = np.degrees(np.arccos(np.clip((n[self.pairs[:, 0]] * n[self.pairs[:, 1]]).sum(1), -1, 1)))
         self.neighbours = defaultdict(set)
@@ -179,9 +186,11 @@ class _Part:
     def settle(self, surface, tris, tol):
         """Refine a surface on the triangles within tol of it, each corner weighted by its
         area (a fringe of tiny triangles mustn't outvote the face)."""
+        if surface.kind not in _PARAMS:
+            return surface
         for _ in range(3):
             on = tris[self.off(surface, tris) <= tol]
-            if len(on) < 3 or surface.kind not in _PARAMS:
+            if len(on) < 3:
                 break
             vs = np.unique(self.triangles[on])
             surface = refine(surface, self.vertices[vs], weights=self.vertex_area[vs])
@@ -189,17 +198,21 @@ class _Part:
 
     def robust_surface(self, tris, tol, share=SHARE):
         """The standard surface most of the triangles lie on: every candidate (plane,
-        cylinder, cone, sphere, each torus axis) settled on its own inliers; of those
+        cylinder, cone, sphere, top torus axes) settled on its own inliers; of those
         holding (nearly) the most area, the simplest, if that is at least `share`."""
         if len(np.unique(self.triangles[tris])) < 4:
             return None
         a = self.areas
+        total = a[tris].sum()
+        if total <= 0.0:
+            return None
 
         def candidates(ts):
             pts, n, c = self.points(ts), self.normals[ts], self.centres[ts]
-            return [fit_plane(pts)] + fit_axial(pts, n, c, a[ts]) + [fit_sphere(pts)] + fit_torus(pts, n, c, a[ts])
+            # Narrow torus candidates to the top 3 best-fitting axes (instead of all 13).
+            tori = fit_torus(pts, n, c, a[ts])[:3]
+            return [fit_plane(pts)] + fit_axial(pts, n, c, a[ts]) + [fit_sphere(pts)] + tori
 
-        total = a[tris].sum()
         # fitted from every corner, many tiny triangles outvote a few large ones: also fit
         # the triangles that hold most of the area
         big = tris[np.argsort(-a[tris])]
@@ -207,9 +220,15 @@ class _Part:
         found = candidates(tris) + (candidates(big) if 4 <= len(big) < len(tris) // 2 else [])
         fitted = []
         for c in found:
-            c = self.settle(c, tris, tol)
+            if c.kind in _PARAMS:
+                on_mask = self.off(c, tris) <= tol
+                if on_mask.sum() >= 3:
+                    c = self.settle(c, tris, tol)
+                    on_mask = self.off(c, tris) <= tol
+            else:
+                on_mask = self.off(c, tris) <= tol
             if total >= PIECE or self.designed(c):
-                fitted.append((a[tris][self.off(c, tris) <= tol].sum() / total, c))
+                fitted.append((a[tris][on_mask].sum() / total, c))
         if not fitted:
             return None
         top = max(s for s, _ in fitted)
@@ -239,10 +258,7 @@ class _Part:
         return s
 
 
-def _groups(labels):
-    o = np.argsort(labels, kind='stable')
-    bounds = np.searchsorted(labels[o], np.arange(labels.max() + 2))
-    return [o[bounds[i]:bounds[i + 1]] for i in range(labels.max() + 1)]
+_groups = group_indices
 
 
 def _planes(part):
@@ -495,9 +511,10 @@ def _curved(part, plane_of):
     merge[cand] = np.maximum(kx, ky) <= CURVE * np.maximum(np.minimum(kx, ky), 0.02)
     face = connected_labels(n, np.c_[ba[merge], bb[merge]].tolist())
     tris = _groups(face[p.patch])
+    face_patches = _groups(face)
 
     def spread(f):
-        ps = np.flatnonzero(face == f)
+        ps = face_patches[f]
         k, w = kappa[ps], p.parea[ps]
         ok = ~np.isnan(k)
         if ok.sum() < 3:
@@ -551,7 +568,7 @@ def _curved(part, plane_of):
     return connected_labels(n, np.c_[ba[same], bb[same]].tolist())[p.patch]
 
 
-def _join(part, labels):
+def _join(part, labels, check_cancel=None):
     """Faces lying on one surface become one. A face that fits a surface over most of its
     area first sheds the stray triangles off it. Then, smallest first, a face joins a
     neighbour at least its size whose surface it lies on (a fragment within SNAP, or near
@@ -577,6 +594,7 @@ def _join(part, labels):
     faces = {f: ts for f, ts in enumerate(_groups(labels)) if len(ts)}
     area = {f: a[ts].sum() for f, ts in faces.items()}
     failed_joint = set()
+    folding_cache = {}
 
     def beside(f):
         return {labels[y] for t in faces[f].tolist() for y in p.neighbours[t]} - {f}
@@ -584,13 +602,19 @@ def _join(part, labels):
     def folding(f):
         """How far facets inside f fold (degrees), 90th percentile: most neighbours lie
         along a strip and don't fold at all, so the median says little."""
+        cached = folding_cache.get(f)
+        if cached is not None:
+            return cached
         ts = faces[f].tolist()
         mine = set(ts)
         pairs = [(t, y) for t in ts for y in p.neighbours[t] if y in mine and y > t]
         if not pairs:
-            return 0.0
-        a_, b_ = np.array(pairs).T
-        return float(np.percentile(np.degrees(np.arccos(np.clip((p.normals[a_] * p.normals[b_]).sum(1), -1, 1))), 90))
+            val = 0.0
+        else:
+            a_, b_ = np.array(pairs).T
+            val = float(np.percentile(np.degrees(np.arccos(np.clip((p.normals[a_] * p.normals[b_]).sum(1), -1, 1))), 90))
+        folding_cache[f] = val
+        return val
 
     def alike(f, g):
         if len(faces[f]) < FRAGMENT[1]:  # a speck has no folding of its own to compare
@@ -640,13 +664,16 @@ def _join(part, labels):
             new.append(k)
         faces[f] = ts[keep]
         area[f] = a[faces[f]].sum()
+        folding_cache.pop(f, None)
         failed_joint = {pair for pair in failed_joint if f not in pair}
         return new
 
     dirty = set(faces)
     while dirty:
         again = set()
-        for f in sorted(dirty, key=lambda x: area.get(x, 0)):
+        for step_idx, f in enumerate(sorted(dirty, key=lambda x: area.get(x, 0))):
+            if check_cancel is not None and (step_idx & 63) == 0:
+                check_cancel()
             if f not in faces:
                 continue
             ts = faces[f]
@@ -691,6 +718,8 @@ def _join(part, labels):
             faces[best] = np.r_[faces[best], ts]
             area[best] += area[f]
             del faces[f], area[f]
+            folding_cache.pop(f, None)
+            folding_cache.pop(best, None)
             surface.pop(f, None)
             if joined is not None:
                 surface[best] = joined
@@ -714,6 +743,7 @@ def _straighten(part, labels, surface=None, rounds=10):
     if surface is None:
         surface = [p.surface_of(ts) if p.areas[ts].sum() > 0.005 else None for ts in _groups(labels)]
     local = {}
+    label_groups = [None]
 
     def near(g, ts):
         if surface[g] is not None:
@@ -721,7 +751,9 @@ def _straighten(part, labels, surface=None, rounds=10):
         centre = p.centres[ts].mean(0)
         cell = (g,) + tuple(np.floor(centre / NEAR).astype(int).tolist())
         if cell not in local:
-            gs = np.flatnonzero(labels == g)
+            if label_groups[0] is None:
+                label_groups[0] = _groups(labels)
+            gs = label_groups[0][g] if g < len(label_groups[0]) else np.empty(0, dtype=np.int64)
             gs = gs[np.linalg.norm(p.centres[gs] - centre, axis=1) < NEAR]
             local[cell] = p.robust_surface(gs, TOL) if len(gs) >= 6 else None
         return local[cell]
@@ -729,6 +761,7 @@ def _straighten(part, labels, surface=None, rounds=10):
     pa, pb = p.pairs[:, 0], p.pairs[:, 1]
     nl = labels.max() + 1
     for r in range(2 * rounds):  # strips first, then single triangles (a tooth off a wide patch)
+        label_groups[0] = None
         unit = p.patch if r < rounds else np.arange(len(labels))
         piece = np.unique(unit * nl + labels, return_inverse=True)[1]
         cut = np.flatnonzero(piece[pa] != piece[pb])
@@ -854,9 +887,10 @@ def _patch(part, tris):
         nu, nv = (int(np.clip(np.ceil(span[k] / (span.max() / divisions)) + 3, 4, MAX_GRID)) for k in (0, 1))
         if nu * nv > len(pick):
             break
+        prep = _prepare_grid(points[pick], uv[pick], nu, nv)
         for smoothing in SMOOTHINGS:
-            surface = _fit_grid(points[pick], uv[pick], nu, nv, smoothing)
-            at = _design(surface.knots_u, surface.knots_v, nu, nv, uv) @ surface.control.reshape(-1, 3)
+            surface = _solve_grid(prep, nu, nv, smoothing)
+            at = surface.evaluate(uv[:, 0], uv[:, 1])
             if np.linalg.norm(at - points, axis=1).max() > FREEFORM:
                 break
             if not folds(surface):
@@ -864,7 +898,7 @@ def _patch(part, tris):
     return None
 
 
-def _surfaces(part, labels):
+def _surfaces(part, labels, check_cancel=None):
     """Labels and a surface per face. A face no one standard surface fits gets a freeform
     patch; one no single patch can follow either (an edge round running on round several
     corners, a wall turning back on itself) is built from the planes, cylinders, cones and
@@ -879,6 +913,8 @@ def _surfaces(part, labels):
             labels[piece] = next_label
             next_label += 1
     for f, tris in enumerate(_groups(labels)):
+        if check_cancel is not None and (f & 15) == 0:
+            check_cancel()
         s = p.surface_of(tris) if p.areas[tris].sum() > 0.005 else None
         pieces, rest = [], tris
         if s is None and len(tris) >= MIN_PIECE:
@@ -979,10 +1015,11 @@ def _leave_sharp(part, labels, surface, fine):
     reach = np.zeros(len(p.vertices))
     fine = dict(fine)
     again = bool(fine)
+    label_groups = _groups(labels) if again else None
     while again:  # the round's own flat strips: narrow planes it meets smoothly
         again = False
         for f in set(labels.tolist()) - set(fine):
-            ts = np.flatnonzero(labels == f)
+            ts = label_groups[f]
             if surface[f].kind != 'plane' or p.areas[ts].sum() >= MIN_WIDTH * np.linalg.norm(np.ptp(p.centres[ts], axis=0)):
                 continue
             for t in ts.tolist():
@@ -1052,9 +1089,10 @@ def _corners(part, labels, surface, pieces):
     if one patch fits them all: where a blend turns a corner, what fits a torus there is
     only part of the corner."""
     p = part
-    tris = {f: np.flatnonzero(labels == f) for f in pieces}
+    grouped = _groups(labels)
+    tris = {f: grouped[f] for f in pieces if f < len(grouped)}
     for f in pieces:
-        if surface[f].kind in SIMPLE or p.areas[tris[f]].sum() >= PIECE:
+        if f not in tris or surface[f].kind in SIMPLE or p.areas[tris[f]].sum() >= PIECE:
             continue
         beside = {labels[y] for t in tris[f].tolist() for y in p.neighbours[t]} - {f}
         for g in sorted(beside & set(tris), key=lambda x: p.areas[tris[x]].sum()):
@@ -1073,7 +1111,7 @@ def _tidy(part, labels, surface):
     exporter's strips are flat), and a piece on a neighbour's surface of its own kind, join
     that neighbour."""
     p = part
-    faces = {f: np.flatnonzero(labels == f) for f in np.unique(labels)}
+    faces = {f: ts for f, ts in enumerate(_groups(labels)) if len(ts)}
     area = {f: p.areas[ts].sum() for f, ts in faces.items()}
     again = True
     while again:

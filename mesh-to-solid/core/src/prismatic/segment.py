@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .primitives import fit_curved, fit_plane, fit_sphere, refine
+from .regions import group_indices
 from .units import scaled_tolerance
 
 MIN_CURVED_PATCHES = 3
@@ -51,12 +52,12 @@ class Segmentation:
         return Segmentation(labels, surfaces, self.noise, self.reach, self.left_sharp)
 
 
-def segment(mesh, tol=None, max_facet_angle=30.0):
+def segment(mesh, tol=None, max_facet_angle=30.0, check_cancel=None):
     tol = scaled_tolerance(mesh.diagonal, 5e-5) if tol is None else tol
     max_radius = 2 * mesh.diagonal
     normals = mesh.triangle_normals()
     areas = mesh.triangle_areas()
-    centres = mesh.vertices[mesh.triangles].mean(axis=1)
+    centres = mesh.triangle_centres()
 
     patch = _flat_patches(mesh, normals, tol)
     patches = _describe_patches(mesh, patch, normals, areas, centres)
@@ -70,7 +71,9 @@ def segment(mesh, tol=None, max_facet_angle=30.0):
     surfaces = []
     # Small patches first: curved faces are made of many small facets, and starting from
     # them keeps big planes from seeding a region.
-    for seed in sorted(range(len(patches)), key=lambda p: patches[p]['area']):
+    for idx, seed in enumerate(sorted(range(len(patches)), key=lambda p: patches[p]['area'])):
+        if check_cancel is not None and (idx & 31) == 0:
+            check_cancel()
         if region_of[seed] >= 0:
             continue
         members, surface = _grow(mesh.vertices, seed, patches, neighbours, region_of, fit_tol, max_radius)
@@ -79,16 +82,21 @@ def segment(mesh, tol=None, max_facet_angle=30.0):
         region_of[members] = len(surfaces)
         surfaces.append(surface)
 
+    if check_cancel is not None:
+        check_cancel()
     _merge_regions(mesh.vertices, patches, neighbours, region_of, surfaces, fit_tol, max_radius)
     labels = region_of[patch]
     labels = _merge_neighbours(mesh, labels, surfaces, areas, normals, centres, tol)
     used, labels = np.unique(labels, return_inverse=True)
     # Growth only needs fits within tol; polish each face by least squares on all its
     # vertices, so faces meeting at a corner agree on where it is.
+    by_label = group_indices(labels, len(used))
     final = []
     for label, r in enumerate(used):
+        if check_cancel is not None and (label & 31) == 0:
+            check_cancel()
         s = surfaces[r]
-        points = mesh.vertices[np.unique(mesh.triangles[labels == label])]
+        points = mesh.vertices[np.unique(mesh.triangles[by_label[label]])]
         if s.kind == 'plane':
             s = fit_plane(points)
         elif s.kind == 'sphere':
@@ -122,8 +130,10 @@ def _merge_neighbours(mesh, labels, surfaces, areas, normals, centres, tol, roun
     noisy = {}  # face -> the distance it takes neighbours in from
     pairs = mesh.adjacent_triangles()
     cos_max = np.cos(np.radians(MERGE_ANGLE))
+    n_surf = len(surfaces)
     for _ in range(rounds):
-        area = np.bincount(labels, weights=areas, minlength=len(surfaces))
+        face_tris = group_indices(labels, n_surf)
+        area = np.bincount(labels, weights=areas, minlength=n_surf)
         cross = labels[pairs[:, 0]] != labels[pairs[:, 1]]
         touching = Counter(tuple(sorted(ab)) for ab in labels[pairs[cross]].tolist())
         merged = set()
@@ -132,22 +142,27 @@ def _merge_neighbours(mesh, labels, surfaces, areas, normals, centres, tol, roun
                 continue
             big, small = (a, b) if area[a] >= area[b] else (b, a)
             if big not in noisy:
-                own = mesh.vertices[np.unique(mesh.triangles[labels == big])]
+                own = mesh.vertices[np.unique(mesh.triangles[face_tris[big]])]
                 noisy[big] = max(tol, NOISE_FACTOR * scatter(surfaces[big], own))
             within = noisy[big]
-            tris = labels == small
-            if surfaces[big].distance(mesh.vertices[np.unique(mesh.triangles[tris])]).max() > within:
+            tris = face_tris[small]
+            if len(tris) == 0 or surfaces[big].distance(mesh.vertices[np.unique(mesh.triangles[tris])]).max() > within:
                 continue
             facing = np.abs(np.einsum('ij,ij->i', normals[tris], surfaces[big].normal_at(centres[tris])))
             if area[small] > within ** 2 * 100 and (facing * areas[tris]).sum() / areas[tris].sum() < cos_max:
                 continue
             labels[tris] = big
+            face_tris[big] = np.concatenate([face_tris[big], tris])
+            face_tris[small] = np.empty(0, dtype=np.int64)
             area[big] += area[small]
             area[small] = 0.0
             merged.add(small)
         if not merged:
             break
     return labels
+
+
+_KIND_ORDER = {'plane': 0, 'cylinder': 1, 'cone': 2, 'sphere': 3, 'torus': 4}
 
 
 def _merge_regions(vertices, patches, neighbours, region_of, surfaces, tol, max_radius):
@@ -159,26 +174,57 @@ def _merge_regions(vertices, patches, neighbours, region_of, surfaces, tol, max_
     members_of = {}
     for p in range(len(patches)):
         members_of.setdefault(int(region_of[p]), []).append(p)
+    verts_of = {
+        r: np.unique(np.concatenate([patches[p]['vertices'] for p in ps]))
+        for r, ps in members_of.items()
+    }
+    adj = {r: set() for r in members_of}
+    for p in range(len(patches)):
+        ra = int(region_of[p])
+        for q in neighbours[p]:
+            rb = int(region_of[q])
+            if ra != rb:
+                adj[ra].add(rb)
+                adj[rb].add(ra)
+
     failed = set()
     merged = True
     while merged:
         merged = False
-        pairs = {tuple(sorted((int(region_of[p]), int(region_of[q]))))
-                 for p in range(len(patches)) for q in neighbours[p]}
-        for a, b in sorted(pairs):
-            if a == b or (a, b) in failed or a not in members_of or b not in members_of:
+        pairs = sorted((a, b) for a, nbrs in adj.items() for b in nbrs if a < b)
+        for a, b in pairs:
+            if (a, b) in failed or a not in members_of or b not in members_of:
                 continue
             members = members_of[a] + members_of[b]
             if len(members) < MIN_CURVED_PATCHES:
                 failed.add((a, b))
                 continue
-            surface = _fit(vertices, patches, members, tol, max_radius)
+            # Fast-path: test whether either existing surface already fits the other's
+            # vertices within tol (simpler kind first), avoiding redundant _fit() calls.
+            surface = None
+            sa, sb = surfaces[a], surfaces[b]
+            checks = ((sa, verts_of[b]), (sb, verts_of[a]))
+            if _KIND_ORDER.get(sb.kind, 9) < _KIND_ORDER.get(sa.kind, 9):
+                checks = (checks[1], checks[0])
+            for cand, other_verts in checks:
+                if cand.distance(vertices[other_verts]).max() <= tol:
+                    surface = cand
+                    break
+            if surface is None:
+                surface = _fit(vertices, patches, members, tol, max_radius)
             if surface is not None:
                 for p in members_of[b]:
                     region_of[p] = a
                 members_of[a] = members
+                verts_of[a] = np.union1d(verts_of[a], verts_of.pop(b))
                 del members_of[b]
                 surfaces[a] = surface
+                for nbr in adj.pop(b):
+                    adj[nbr].discard(b)
+                    if nbr != a:
+                        adj[a].add(nbr)
+                        adj[nbr].add(a)
+                adj[a].discard(b)
                 failed = {pair for pair in failed if a not in pair and b not in pair}
                 merged = True
             else:
@@ -218,18 +264,28 @@ def _flat_patches(mesh, normals, tol, drift=3.0):
 
 
 def _describe_patches(mesh, patch, normals, areas, centres):
-    out = []
-    for p in range(patch.max() + 1):
-        tris = np.flatnonzero(patch == p)
-        w = areas[tris]
-        n = (normals[tris] * w[:, None]).sum(axis=0)
-        out.append({
-            'vertices': np.unique(mesh.triangles[tris]),
-            'normal': n / (np.linalg.norm(n) or 1.0),
-            'centre': (centres[tris] * w[:, None]).sum(axis=0) / (w.sum() or 1.0),
-            'area': float(w.sum()),
-        })
-    return out
+    if len(patch) == 0:
+        return []
+    n = int(patch.max()) + 1
+    ptris = group_indices(patch, n)
+    parea = np.bincount(patch, weights=areas, minlength=n)
+    pnormal = np.zeros((n, 3), dtype=np.float64)
+    np.add.at(pnormal, patch, normals * areas[:, None])
+    nlen = np.linalg.norm(pnormal, axis=1, keepdims=True)
+    pnormal = np.divide(pnormal, nlen, out=pnormal, where=nlen > 0.0)
+    pcentre = np.zeros((n, 3), dtype=np.float64)
+    np.add.at(pcentre, patch, centres * areas[:, None])
+    pcentre = np.divide(pcentre, parea[:, None], out=pcentre, where=parea[:, None] > 0.0)
+    tris_arr = mesh.triangles
+    return [
+        {
+            'vertices': np.unique(tris_arr[ptris[p]]),
+            'normal': pnormal[p],
+            'centre': pcentre[p],
+            'area': float(parea[p]),
+        }
+        for p in range(n)
+    ]
 
 
 def _patch_neighbours(mesh, patch, patches, max_facet_angle):
@@ -249,13 +305,23 @@ def _grow(vertices, seed, patches, neighbours, region_of, tol, max_radius):
     members, surface = [seed], None
     queue = deque(q for q in neighbours[seed] if region_of[q] < 0)
     seen = {seed, *queue}
+    next_refit = 8
     while queue:
         q = queue.popleft()
-        trial = _fit(vertices, patches, members + [q], tol, max_radius)
-        if trial is None:
-            continue
-        members.append(q)
-        surface = trial
+        if (surface is not None and len(members) > MIN_CURVED_PATCHES
+                and surface.distance(vertices[patches[q]['vertices']]).max() <= tol):
+            members.append(q)
+            if len(members) >= next_refit:
+                refitted = _fit(vertices, patches, members, tol, max_radius)
+                if refitted is not None:
+                    surface = refitted
+                next_refit *= 2
+        else:
+            trial = _fit(vertices, patches, members + [q], tol, max_radius)
+            if trial is None:
+                continue
+            members.append(q)
+            surface = trial
         for r in neighbours[q]:
             if r not in seen and region_of[r] < 0:
                 seen.add(r)

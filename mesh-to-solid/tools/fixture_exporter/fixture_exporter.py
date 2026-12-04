@@ -272,24 +272,35 @@ def _export_in_throwaway_doc(app, temp_body, out_dir, source):
             'brep': _describe_brep(body),
         })
 
+        ref_bbox = body.boundingBox
         for refinement, setting in _refinements():
             stl = os.path.join(out_dir, 'mesh_{}.stl'.format(refinement))
             opts = design.exportManager.createSTLExportOptions(body, stl)
             opts.meshRefinement = setting
             if not design.exportManager.execute(opts):
                 raise RuntimeError('STL export failed for ' + refinement)
-            mesh, stl_units = _import_stl_matching(root, stl, body.boundingBox)
-            mesh = _generate_face_groups(root, mesh)
-            data = _describe_mesh(mesh)
-            data.update({
-                'format': FORMAT,
-                'units': 'mm',
-                'refinement': refinement,
-                'stl_units': stl_units,
-                'face_group_method': 'accurate',
-                'source': source,
-            })
-            _write_json(os.path.join(out_dir, 'mesh_{}.json'.format(refinement)), data)
+            raw_mesh, stl_units = _import_stl_matching(root, stl, ref_bbox)
+            fg_feat = None
+            mesh = raw_mesh
+            try:
+                mesh, fg_feat = _generate_face_groups(root, raw_mesh)
+                data = _describe_mesh(mesh)
+                data.update({
+                    'format': FORMAT,
+                    'units': 'mm',
+                    'refinement': refinement,
+                    'stl_units': stl_units,
+                    'face_group_method': 'accurate',
+                    'source': source,
+                })
+                _write_json(os.path.join(out_dir, 'mesh_{}.json'.format(refinement)), data)
+            finally:
+                for entity in (fg_feat, mesh, raw_mesh):
+                    if entity is not None and hasattr(entity, 'deleteMe'):
+                        try:
+                            entity.deleteMe()
+                        except RuntimeError:
+                            pass
     finally:
         try:
             doc.close(False)
@@ -306,7 +317,7 @@ def _generate_face_groups(root, mesh):
         mesh = adsk.fusion.MeshBody.cast(feat.mesh) or mesh
     if mesh.faceGroups.count == 0:
         raise RuntimeError('Generate Face Groups produced no groups')
-    return mesh
+    return mesh, feat
 
 
 def _describe_mesh(mesh):
@@ -347,15 +358,19 @@ def build_face_neighbours(face_count, edge_face_lists):
 
 
 def _describe_brep(body):
-    faces = [body.faces.item(i) for i in range(body.faces.count)]
+    body_faces = body.faces
+    faces = [body_faces.item(i) for i in range(body_faces.count)]
     index_of = {f.tempId: i for i, f in enumerate(faces)}
     surface_names = _surface_names()
+    surface_classes = _surface_classes()
 
     edges = []
     edge_face_lists = []
-    for i in range(body.edges.count):
-        e = body.edges.item(i)
-        adj = [index_of[e.faces.item(j).tempId] for j in range(e.faces.count)]
+    body_edges = body.edges
+    for i in range(body_edges.count):
+        e = body_edges.item(i)
+        e_faces = e.faces
+        adj = [index_of[e_faces.item(j).tempId] for j in range(e_faces.count)]
         edge_face_lists.append(adj)
         edges.append({'faces': adj, 'length_mm': e.length * CM_TO_MM})
 
@@ -369,7 +384,7 @@ def _describe_brep(body):
             'type': surface_names.get(surface.surfaceType, 'other'),
             'area_mm2': f.area * CM_TO_MM ** 2,
             'centroid_mm': _point_mm(f.centroid),
-            'params': _surface_params(surface),
+            'params': _surface_params(surface, surface_classes=surface_classes),
             'neighbours': neighbours[i],
         })
 
@@ -383,9 +398,10 @@ def _describe_brep(body):
     }
 
 
-def _surface_params(surface):
+def _surface_params(surface, surface_classes=None):
     # face.geometry may come back as the base Surface type; cast to get its attributes.
-    cast = _surface_classes().get(surface.surfaceType)
+    classes = _surface_classes() if surface_classes is None else surface_classes
+    cast = classes.get(surface.surfaceType)
     if cast:
         surface = cast.cast(surface) or surface
     params = {}
