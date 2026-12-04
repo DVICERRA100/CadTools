@@ -26,11 +26,11 @@ class TestToolchainContracts(unittest.TestCase):
             any(e.get("failClosed") is True and "fusion_mcp_execute" in e.get("matcher", "") for e in entries)
         )
 
-    def test_reference_signature_card_matches_live_modules(self):
-        with open(_helpers.REFERENCE_MD, encoding="utf-8") as f:
+    def _assert_signature_card_matches_live_modules(self, doc_path: str, min_symbols: int) -> int:
+        with open(doc_path, encoding="utf-8") as f:
             text = f.read()
-        match = re.search(r"## 2\. Exact `cad_sdk`.*?```python\n(.*?)```", text, re.S)
-        self.assertIsNotNone(match, "Missing Section 2 typed signature card in reference.md")
+        match = re.search(r"## (?:2\. Exact `cad_sdk`|Typed Signature Card).*?```python\n(.*?)```", text, re.S)
+        self.assertIsNotNone(match, f"Missing typed signature card in {doc_path}")
         mods = {"sdk": cad_sdk, "cad_parity": cad_parity, "audit_design": audit_design}
         checked = 0
         for line in match.group(1).splitlines():
@@ -40,8 +40,8 @@ class TestToolchainContracts(unittest.TestCase):
             for call_m in re.finditer(r"\b(sdk|cad_parity|audit_design)\.([A-Za-z_]\w*)\(", code):
                 mod_name, fn_name = call_m.group(1), call_m.group(2)
                 mod = mods[mod_name]
-                with self.subTest(symbol=f"{mod_name}.{fn_name}"):
-                    self.assertTrue(hasattr(mod, fn_name), f"reference.md documents missing {mod_name}.{fn_name}")
+                with self.subTest(doc=os.path.basename(doc_path), symbol=f"{mod_name}.{fn_name}"):
+                    self.assertTrue(hasattr(mod, fn_name), f"{doc_path} documents missing {mod_name}.{fn_name}")
                     fn = getattr(mod, fn_name)
                     checked += 1
                     start = call_m.end()
@@ -71,14 +71,48 @@ class TestToolchainContracts(unittest.TestCase):
                         doc_args.append("".join(cur).strip())
                     for dn in (a.split("=", 1)[0].strip() for a in doc_args if a):
                         self.assertIn(dn, sig_params, f"`{dn}` missing from {mod_name}.{fn_name}({sig_params})")
-        self.assertGreaterEqual(checked, 60)
+        self.assertGreaterEqual(checked, min_symbols, f"{doc_path} checked only {checked} symbols (< {min_symbols})")
+        return checked
+
+    def test_reference_signature_card_matches_live_modules(self):
+        self._assert_signature_card_matches_live_modules(_helpers.REFERENCE_MD, min_symbols=60)
+        self._assert_signature_card_matches_live_modules(_helpers.REFERENCE_CLEANUP_MD, min_symbols=10)
+        self._assert_signature_card_matches_live_modules(_helpers.REFERENCE_EDIT_MD, min_symbols=5)
+
+    def test_reference_trimmed_and_skill_snippets_use_compact_print_json(self):
+        with open(_helpers.REFERENCE_MD, encoding="utf-8") as f:
+            ref_text = f.read()
+        self.assertNotIn("Native Fusion MCP Tools", ref_text)
+        self.assertIn("reference-cleanup.md", ref_text)
+        self.assertIn("reference-edit.md", ref_text)
+
+        skills_root = os.path.abspath(os.path.join(_helpers.SKILL_DIR, ".."))
+        md_paths = [
+            _helpers.REFERENCE_MD,
+            _helpers.REFERENCE_CLEANUP_MD,
+            _helpers.REFERENCE_EDIT_MD,
+            os.path.join(skills_root, "fusion-senior-cad", "SKILL.md"),
+            os.path.join(skills_root, "fusion-cad-cleanup", "SKILL.md"),
+            os.path.join(skills_root, "fusion-cad-edit", "SKILL.md"),
+            os.path.join(skills_root, "fusion-cad-review", "SKILL.md"),
+        ]
+        for p in md_paths:
+            with open(p, encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertNotIn("return json.dumps(", content, f"`return json.dumps(` found in {p}")
+            self.assertNotRegex(content, r"json\.dumps\([^)]*indent\s*=", f"Unminified json.dumps(indent=...) found in {p}")
 
     def test_cad_sdk_has_no_unbound_lazy_globals(self):
         """PEP 562 module __getattr__ does not intercept internal LOAD_GLOBAL inside cad_sdk.py."""
         sdk_path = os.path.join(_helpers.SCRIPTS_DIR, "cad_sdk.py")
         with open(sdk_path, encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename=sdk_path)
-        lazy_names = set(cad_sdk._SHAPE2D_EXPORTS) | set(cad_sdk._PARITY_EXPORTS) | set(cad_sdk._COMPILER_EXPORTS)
+        lazy_names = (
+            set(cad_sdk._SHAPE2D_EXPORTS)
+            | set(cad_sdk._PARITY_EXPORTS)
+            | set(cad_sdk._COMPILER_EXPORTS)
+            | set(cad_sdk._EDIT_EXPORTS)
+        )
         defined_top = set()
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -108,7 +142,12 @@ class TestToolchainContracts(unittest.TestCase):
         import builtins
         builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__"}
         lazy_by_file = {
-            "cad_sdk.py": set(cad_sdk._SHAPE2D_EXPORTS) | set(cad_sdk._PARITY_EXPORTS) | set(cad_sdk._COMPILER_EXPORTS),
+            "cad_sdk.py": (
+                set(cad_sdk._SHAPE2D_EXPORTS)
+                | set(cad_sdk._PARITY_EXPORTS)
+                | set(cad_sdk._COMPILER_EXPORTS)
+                | set(cad_sdk._EDIT_EXPORTS)
+            ),
         }
 
         def _bound_in_block(stmts):

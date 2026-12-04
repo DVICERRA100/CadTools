@@ -12,6 +12,8 @@ TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 SKILL_DIR = os.path.abspath(os.path.join(TESTS_DIR, ".."))
 SCRIPTS_DIR = os.path.join(SKILL_DIR, "scripts")
 REFERENCE_MD = os.path.join(SKILL_DIR, "reference.md")
+REFERENCE_CLEANUP_MD = os.path.join(SKILL_DIR, "reference-cleanup.md")
+REFERENCE_EDIT_MD = os.path.join(SKILL_DIR, "reference-edit.md")
 
 _LOCAL_ROOT = os.path.abspath(os.path.join(SKILL_DIR, "..", ".."))
 _REPO_HOOK = os.path.join(_LOCAL_ROOT, "hooks", "fusion-cad-guard.py")

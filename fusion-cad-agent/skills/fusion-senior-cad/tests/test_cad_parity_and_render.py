@@ -47,8 +47,10 @@ class TestCgRenderAndHeatmap(unittest.TestCase):
         self.assertEqual(sig.parameters["fmt"].default, "jpg")
         self.assertEqual((sig.parameters["width"].default, sig.parameters["height"].default), (640, 640))
         sig_cs = inspect.signature(cad_sdk.capture_contact_sheet)
-        self.assertEqual(sig_cs.parameters["tile_size"].default, 480)
+        self.assertEqual(sig_cs.parameters["tile_size"].default, 384)
         self.assertEqual(len(sig_cs.parameters["views"].default), 4)
+        sig_lo = inspect.signature(cp.capture_locked_ortho_views)
+        self.assertEqual(sig_lo.parameters["tile_size"].default, 320)
 
     def test_scan_rgba_diff_heatmap_clean_isolated_and_cluster_thresholds(self):
         w, h = 48, 48

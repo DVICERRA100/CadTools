@@ -114,6 +114,28 @@ def bboxes_overlap(b1: Sequence[float], b2: Sequence[float], pad: float = 0.0) -
     )
 
 
+def _is_occ_self_cots(occ) -> bool:
+    """Return True if `occ` itself (without walking ancestors) is linked or tagged `local_cots_fallback`."""
+    try:
+        if bool(getattr(occ, "isReferencedComponent", False)):
+            return True
+    except Exception:
+        pass
+    try:
+        comp = getattr(occ, "component", None)
+        if comp is not None:
+            attrs = getattr(comp, "attributes", None)
+            if attrs is not None and getattr(attrs, "count", None) != 0:
+                if attrs.itemByName("senior_cad", "local_cots_fallback") is not None:
+                    return True
+                role = attrs.itemByName("senior_cad", "component_role")
+                if role is not None and str(getattr(role, "value", "")).strip() == "local_cots_fallback":
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def is_cots_occ(occ) -> bool:
     """
     Return True if `occ` OR ANY of its ancestor occurrences in `assemblyContext` is a linked
@@ -121,34 +143,87 @@ def is_cots_occ(occ) -> bool:
     Fixes the flat `root.allOccurrences` pitfall where nested children of a linked COTS
     sub-assembly report `occ.isReferencedComponent == False`.
     """
-    cur = occ
-    seen = set()
+    if occ is None:
+        return False
+    if _is_occ_self_cots(occ):
+        return True
+    try:
+        cur = getattr(occ, "assemblyContext", None)
+    except Exception:
+        return False
+    if cur is None:
+        return False
+    seen = {id(occ)}
     while cur is not None:
         oid = id(cur)
         if oid in seen:
             break
         seen.add(oid)
-        try:
-            if bool(getattr(cur, "isReferencedComponent", False)):
-                return True
-        except Exception:
-            pass
-        try:
-            comp = getattr(cur, "component", None)
-            attrs = getattr(comp, "attributes", None)
-            if attrs is not None:
-                if attrs.itemByName("senior_cad", "local_cots_fallback") is not None:
-                    return True
-                role = attrs.itemByName("senior_cad", "component_role")
-                if role is not None and str(getattr(role, "value", "")).strip() == "local_cots_fallback":
-                    return True
-        except Exception:
-            pass
+        if _is_occ_self_cots(cur):
+            return True
         try:
             cur = getattr(cur, "assemblyContext", None)
         except Exception:
             cur = None
     return False
+
+
+def walk_custom_occs(root, *, is_cots_fn=None):
+    """
+    Top-down COTS-pruned occurrence generator traversing `root.occurrences` and recursing
+    into `occ.childOccurrences` ONLY for non-COTS occurrences. Immediately stops recursion
+    whenever `occ.isReferencedComponent` is True or `is_cots_fn(occ)` (defaulting to
+    `is_cots_occ(occ)`) is True, avoiding descending into deep linked COTS sub-assemblies.
+    Yields each custom occurrence once.
+    """
+    if root is None:
+        return
+    top_occs = getattr(root, "occurrences", None)
+    if top_occs is None:
+        return
+
+    def _iter_coll(coll):
+        if coll is None:
+            return
+        if hasattr(coll, "count") and hasattr(coll, "item"):
+            for i in range(int(coll.count)):
+                yield coll.item(i)
+        else:
+            for item in coll:
+                yield item
+
+    seen_ids = set()
+
+    def _walk(occ, depth: int):
+        oid = id(occ)
+        if oid in seen_ids:
+            return
+        seen_ids.add(oid)
+        try:
+            if bool(getattr(occ, "isReferencedComponent", False)):
+                return
+        except Exception:
+            pass
+        try:
+            if is_cots_fn is not None:
+                if is_cots_fn(occ):
+                    return
+            elif depth == 0:
+                if is_cots_occ(occ):
+                    return
+            else:
+                if _is_occ_self_cots(occ):
+                    return
+        except Exception:
+            pass
+        yield occ
+        children = getattr(occ, "childOccurrences", None)
+        if children is not None:
+            for ch in _iter_coll(children):
+                yield from _walk(ch, depth + 1)
+
+    for occ in _iter_coll(top_occs):
+        yield from _walk(occ, 0)
 
 
 def iter_timeline_leaves(tl) -> List[Tuple[Any, Optional[Any]]]:
@@ -166,8 +241,20 @@ def iter_timeline_leaves(tl) -> List[Tuple[Any, Optional[Any]]]:
         return leaves
 
     def _key(it):
-        idx = getattr(it, "index", None)
-        return ("idx", int(idx)) if idx is not None else ("id", id(it))
+        try:
+            idx = it.index
+            if idx is not None and int(idx) >= 0:
+                return ("idx", int(idx))
+        except Exception:
+            pass
+        try:
+            ent = it.entity
+            tok = getattr(ent, "entityToken", None) if ent is not None else None
+            if tok:
+                return ("tok", tok)
+        except Exception:
+            pass
+        return ("id", id(it))
 
     for i in range(n):
         it = tl.item(i)
@@ -195,22 +282,32 @@ def _custom_components_for_glyphs(design) -> List[Any]:
     comps: List[Any] = [root]
     seen = {getattr(root, "id", id(root))}
 
-    # Collect linked/COTS component IDs first via recursive occurrence walk
+    # Collect custom components via top-down COTS-pruned occurrence walk (never descending into COTS!)
     cots_comp_ids = set()
     try:
-        all_occs = getattr(root, "allOccurrences", None)
-        if all_occs is not None:
-            for i in range(all_occs.count):
-                occ = all_occs.item(i)
+        if getattr(root, "occurrences", None) is not None:
+            for occ in walk_custom_occs(root):
                 comp = getattr(occ, "component", None)
                 if comp is None:
                     continue
                 cid = getattr(comp, "id", id(comp))
-                if is_cots_occ(occ):
-                    cots_comp_ids.add(cid)
-                elif cid not in seen:
+                if cid not in seen:
                     seen.add(cid)
                     comps.append(comp)
+        else:
+            all_occs = getattr(root, "allOccurrences", None)
+            if all_occs is not None:
+                for i in range(all_occs.count):
+                    occ = all_occs.item(i)
+                    comp = getattr(occ, "component", None)
+                    if comp is None:
+                        continue
+                    cid = getattr(comp, "id", id(comp))
+                    if is_cots_occ(occ):
+                        cots_comp_ids.add(cid)
+                    elif cid not in seen:
+                        seen.add(cid)
+                        comps.append(comp)
     except Exception:
         pass
 

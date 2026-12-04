@@ -2,7 +2,11 @@
 
 Concrete `adsk.fusion` patterns, `cad_sdk.py` quick reference, and verified Fusion kernel gotchas. Always import `cad_sdk` from disk—never paste drifting copies.
 
-## 1. Importing `cad_sdk`, `with sdk.stage()` & `declare_brief`
+**Section Offset Index (use `Read(..., offset=..., limit=...)` when only one block is needed):**
+- **Setup, Jobs, Core Modeling & `shape2d` Signatures:** `L9–129`
+- **Kinematics, Sweeps, Captures, Sign-Off & Return Contracts:** `L131–152` | **Fusion Kernel Gotchas & Guard Directives:** `L154–172`
+
+## 1. Importing `cad_sdk`, File-Backed Jobs, Compact JSON & Session State
 
 ```python
 import sys, os, json
@@ -27,8 +31,17 @@ def run(_context: str):
             "clearances": [{"a": "Housing", "b": "Rotor", "min_mm": 0.5, "reason": "radial air gap"}],
         })
         ...  # auto-rolls back via rollback_stage() on any exception
+        print(json.dumps({"ok": True}, separators=(",", ":")))
 ```
 
+- **File-Backed Job Scripts (`> ~40 lines`):** Write long mutating scripts to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries (never resend the whole script), and execute through this exact 3-line loader (AST-validated & fail-closed linted by `fusion-cad-guard.py`):
+  ```python
+  import runpy
+  def run(_context: str):
+      runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)
+  ```
+- **Tool Output:** Always emit tool-returned JSON with `print(json.dumps(res, separators=(",", ":")))` (compact, single-line; `fusion_mcp_execute` captures `print()`, NOT `return`).
+- **Compaction-Resilient Session State:** Persist compact state (~300–600 B) to `/tmp/cad_session_<cid>.json` via `sdk.save_session_state(CID, up_axis=..., params=..., completed_parts=..., last_clean_fingerprint=...)` and re-hydrate in 1 line: `st = sdk.load_session_state(CID) or {}`.
 - **Internal API units are always `cm` and `radians`**, regardless of display units (`mm`). `cad_sdk` accepts `mm` and converts internally; always pass expression strings (`"wall_t"`, `"3 mm"`) to Fusion feature inputs.
 - **Frames:** Native bodies, `Sketch.transform`, and sketch geometry are in parent-component space; proxies (`createForAssemblyContext`) and occurrence bboxes are in world space. Keep custom components at Identity (`sdk.create_component`) in Stages 1–3 so both frames coincide.
 - **Check up-axis first** (`Y-up` vs `Z-up`) and persist it in `sdk.declare_brief(design, brief)`.
@@ -36,15 +49,15 @@ def run(_context: str):
 
 ## 2. Exact `cad_sdk` & `shape2d` Typed Signature & Return-Contract Card
 
-*(Auto-verified against `cad_sdk.py` in `tests/test_contracts.py` — **do NOT `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds**; this card is the authoritative API contract.)*
+*(Auto-verified against `cad_sdk.py` in `tests/test_contracts.py` — **do NOT `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds**; this card + addenda are the authoritative API contract.)*
 
 ```python
-# Session, Checkpoints, Brief, Parameters, Lookups, Components & Materials
+# Session, State, Checkpoints, Brief, Parameters, Lookups, Components & Materials
+sdk.ctx() -> tuple                                          # (app, doc, design, root) for read-only/setup scripts
 sdk.stage(expected_creation_id)                             # contextmanager -> (doc, design, root); auto-rollback
-sdk.cleanup_stage(clean_creation_id, dirty_creation_id)     # contextmanager -> proves Dirty untouched; auto-rollback Clean
+sdk.save_session_state(creation_id, up_axis=None, params=None, completed_parts=None, last_clean_fingerprint=None, extra=None) -> str
+sdk.load_session_state(creation_id, validate_id=True) -> Optional[dict]
 sdk.checkpoint(design, label, rollback_on_error=True, reraise=False)  # nested partial-commit checkpoint -> CheckpointResult
-sdk.save_new_clean_document(clean_doc, name, folder, dirty_creation_id)  # initial saveAs for brand-new Clean doc only
-sdk.tag_component(comp, tag_name, value="1")                # tag local_cots_fallback / organic_seed_fallback
 sdk.edit_sketch(sketch, require_constrained=False, allow_spline_or_text=True)  # pauses 2D solver until exit
 sdk.declare_brief(design, brief) -> dict                    # validates + persists in design.attributes
 sdk.ensure_user_param(design, name, expr, units=None, comment="")
@@ -58,7 +71,9 @@ sdk.insert_cots(parent_comp, data_file, transform=None, linked=True) -> Occurren
 sdk.rehydrate_cots_manifest(parent_comp, cots_manifest, filter_fn=None, pose_overrides=None, skip_occurrences=None, resolve_data_file=None, pose_tol_mm=0.01, pose_tol_deg=0.01) -> dict  # keys: inserted, occurrences, unlinked_local_cots, skipped
 sdk.anchor_rehydrated_cots(root, cots_occs, host_map=None, packet=None, mode="as_built_rigid", group_name="Assembly Fasteners") -> dict  # 1-call rigid AsBuiltJoint anchoring
 sdk.rig_joints_from_packet(root, packet_or_path, occ_name_map=None, group_name="Assembly Joints") -> dict  # 1-call packet-driven joint rigging
+sdk.assemble_from_packet(root, packet_or_path, rehydrate=True, anchor=True, rig_joints=True, sweep=True, sweep_deltas_deg=None) -> dict  # 1-call COTS+anchor+joints+sweep
 sdk.compile_part(root, spec, packet_path=None, verify=True, waived_regions=None) -> dict  # 1-call batch part builder + checkpoints + inline verify_part_gate
+sdk.compile_parts(root, part_specs, packet_path=None, verify_each=True, stop_on_fail=False) -> dict  # batch multi-part compiler + optional inline gate
 sdk.promote_body_to_component(body, name) -> Occurrence
 sdk.safe_group_timeline(design_or_tl, start_idx, end_idx, name, collapse=True)
 
@@ -127,35 +142,16 @@ sdk.capture_composite_sheet(design, out_path, up_axis=(0,1,0), tile_size=480, hi
 sdk.verify_part_gate(design, part_names, packet_or_path=None, baseline_keys=None, smt_indices=None, waived_regions=None, t_global=None, hausdorff_tol_mm=0.05, allow_same_document=False, require_fully_constrained_sketches=True, check_material=True, check_threads=True, check_neighbors=True, check_dfm=True, check_coaxial=True, approved_material_changes=None) -> dict  # <500ms shift-left gate
 sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path=None, triptych_path=None, up_axis=None, stress_deltas=None, sweep_spec=None, auto_sweep=True, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, tile_size=480) -> dict  # 1-call audit+parity+sweep+stress+renders
 sdk.verify_and_capture(design, out_path, up_axis=None, stress_deltas=None, sweep_spec=None, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, tile_size=480, detailed=False) -> dict
-
-# CAD Cleanup & 7-Layer Parity Engine (`cad_parity.py`, lazily re-exported on `sdk`)
-sdk.inspect_part_blueprint(packet_or_path, part_selector, max_slices=8, emit_svg_path=None, force_recompute=False, compact=True) -> dict  # compact 2D loops + hole_stacks + interfaces
-sdk.summarize_part_blueprint(bp_or_path, max_json_bytes=7800) -> dict
-sdk.verify_part_parity(clean_design, part_names, packet_or_path, baseline_keys=None, smt_indices=None, waived_regions=None, t_global=None, hausdorff_tol_mm=0.05, allow_same_document=False, require_fully_constrained_sketches=True, check_material=True, check_threads=True, check_neighbors=True, check_dfm=True, check_coaxial=True, approved_material_changes=None) -> dict
-cad_parity.extract_forensic_packet(design, out_dir="/tmp/cad_parity_baseline", include_locked_pngs=True, include_part_blueprints=True, up_axis=None, tile_size=480) -> dict
-cad_parity.verify_cad_parity(clean_design, packet_or_path, t_global=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, hausdorff_tol_mm=0.05, build_triptych_path=None, tile_size=480, precollected=None) -> dict
-cad_parity.capture_locked_ortho_views(design, out_prefix, shared_bbox_cm, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480, hide_ui_glyphs=True, glyph_report=None) -> list
-cad_parity.compose_parity_triptych(dirty_tiles, clean_tiles, out_path, xor_defects_mm=None, shared_bbox_cm=None, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), diff_threshold=24, gain=8.0) -> dict
-audit_design.forensic_triage(design, report=None) -> dict   # CLEAN | SURGICAL_REWRITE | CLEAN_SHEET_REMASTER
 ```
 
-### Composite Verb Return Contracts (Zero Source-File Grep Needed)
+### Addenda & Return Contracts
+- **Cleanup / 7-Layer Parity contracts:** [reference-cleanup.md](reference-cleanup.md) (`cleanup_stage`, `save_new_clean_document`, `inspect_part_blueprint`, `summarize_part_blueprint`, `verify_part_parity`, `cad_parity.*`, `audit_design.forensic_triage`).
+- **Surgical Timeline-Edit contracts:** [reference-edit.md](reference-edit.md) (`inspect_edit_target`, `edit_at_timeline_node`, `apply_timeline_edit`, `plan_parameter_edit`, `detect_fixed_depth_hole_risks`).
 - **`compile_part()` returns:** `{verdict, part, elapsed_s, material, grouped, group_error, ops_completed, ops_total, failed_op: {name, error, rolled_back_count}|None, bbox_error, gate}`
-- **`verify_part_gate()` returns:**
-  - *Cleanup (`packet_or_path` supplied, delegates to `verify_part_parity()`):* `{verdict, elapsed_s, part_names, missing_vol_mm3, extra_vol_mm3, hausdorff_mm, material_mismatches, missing_threads, neighbor_interferences, dfm_findings, coaxial_misalignments, unconstrained_sketches, unhealthy_features, reasons, warnings, defects: [{..., blueprint_hint}]}`
-  - *Greenfield (`packet_or_path=None`):* `{verdict, mode: "greenfield", elapsed_s, part_names, unconstrained_sketches, unhealthy_features, material_mismatches, neighbor_interferences, dfm_findings, coaxial_misalignments, reasons}`
-- **`full_signoff_bundle()` returns:** `{verdict, elapsed_s, clean_fingerprint, fail_reasons, failures, stress_test, kinematic_sweep: {status, joint, worst_clearance_mm, poses: [...]}, audit_counts, clearance_checks, dfm_findings, verified_hardware_fits_count, suspicious_fit_candidates, brief_material_mismatches, coaxial_alignment, custom_materials_mass, parity_summary, artifacts: {composite_sheet_path, triptych_path, full_json_path}}`
+- **`verify_part_gate()` (greenfield, `packet_or_path=None`) returns:** `{verdict, mode: "greenfield", elapsed_s, part_names, unconstrained_sketches, unhealthy_features, material_mismatches, neighbor_interferences, dfm_findings, coaxial_misalignments, reasons}`
+- **`full_signoff_bundle()` returns:** `{verdict, elapsed_s, clean_fingerprint, truncated, fail_reasons, failures, failures_total_count, stress_test, kinematic_sweep, audit_counts, clearance_checks, clearance_checks_total_count, dfm_findings, dfm_findings_total_count, verified_hardware_fits_count, suspicious_fit_candidates, brief_material_mismatches, coaxial_alignment, custom_materials_mass, parity_summary, artifacts: {composite_sheet_path, triptych_path, full_json_path}}` (exhaustive audit written to `full_json_path`).
 
-## 3. Native Fusion MCP Tools (Call Directly — Don't Script in Python!)
-
-- **One-call Stage 5 sign-off bundle (default):** Call `res = sdk.full_signoff_bundle(design, sheet_path="/tmp/clean_sheet.jpg", json_path="/tmp/signoff_bundle.json", parity_packet_path="/tmp/cad_parity_baseline/spec_packet.json", triptych_path="/tmp/parity_triptych.jpg", stress_deltas={...}); print(json.dumps(res, indent=2))` — runs **1 unified body/interference collection**, stress test, moving-only 5-pose kinematic sweep, `audit_design.audit`, `cad_parity.verify_cad_parity` (when `parity_packet_path` given), 2×2 composite sheet + C-speed pixel-locked parity triptych, and caches the full JSON bundle with a matching `clean_fingerprint` for zero-rework review handoff (**1 Fusion call + 1–2 `Read` calls**).
-- **Mid-build visual check (when needed):** Call `sdk.capture_contact_sheet("/tmp/stage_sheet.jpg", up_axis=..., views=("iso", "top"))` (~50 ms in-process via macOS CoreGraphics), or `fusion_mcp_read(queryType="screenshot", direction="iso-top-right"|"iso-bottom-left"|"front"|"top"|"right", width=640, height=640)` for a single quick angle with zero temp files.
-- **Exact Fusion SDK docs:** Call `fusion_mcp_read(queryType="apiDocumentation", filter="adsk.fusion.<Class>", searchPattern="...")` before calling any unfamiliar API—local, instant, and version-exact.
-- **Open-dialog diagnostics & COTS search:** Call `fusion_mcp_read(queryType="activeCommand")` if a mutating script fails due to an open dialog, and `fusion_mcp_read(queryType="document", operation="open"|"search")` for tab/COTS discovery.
-- **Electronics PCBs:** When an Electronics document is active, call `fusion_mcp_electronics_read` for exact board outlines, mounting holes, and 3D package keep-outs.
-- **Emergency rollback:** Call `fusion_mcp_update(featureType="undo")` if a script fails outside `begin_stage`/`rollback_stage`.
-
-## 4. Verified Fusion Kernel & API Gotchas
+## 3. Verified Fusion Kernel & API Gotchas
 
 1. **`addTwoPointRectangle` & `addCenterPointRectangle` create ZERO H/V constraints:** Always lock all 4 sides Horizontal/Vertical explicitly before calling `sdk.finish_sketch()`.
 2. **`find_planar_face` polarity on `-Y` / `-Z` faces:** `mode='max'` selects maximum dot-product with `normal` (so `normal=(0,-1,0), mode='max'` gets the *lowest* Y bottom face; `mode='min'` would mistakenly grab a pocket ceiling!).
@@ -171,3 +167,6 @@ audit_design.forensic_triage(design, report=None) -> dict   # CLEAN | SURGICAL_R
 12. **Coaxial joint normals have arbitrary sign on STEP circles:** Use `sdk.mate_coaxial_rigid` (verifies centroid side and flips once; pass `expect_centroid_sign=None` for symmetric bearings/washers).
 13. **Duplicate document names & degenerate edges:** Always identify the active document by `Document.creationId` (never `.name`), and guard `edge.geometry is not None` before casting.
 14. **Direct-modeling designs** throw on `design.userParameters` / `design.timeline`; check `design.designType` first.
+
+**Guard Directives (`fusion-cad-guard.py`, honored ONLY in `# ...` Python comments):** `# ALLOW_RAW_REAL` (unitless ratios in `createByReal`), `# ALLOW_COTS_DEFEATURE` (`deleteFaceFeatures` on imported STEP), `# ALLOW_SDK_RELOAD` (`importlib.reload(sdk)`), `# USER_APPROVED_SAVE` (1-time user-approved save/close/`save_new_clean_document`).
+Rare fallback directives: `# STAGE_0_SETUP` (blank-doc Stage 0 before `sdk.stage`), `# ALLOW_BASE_FEATURE_FALLBACK` (approved organic/T-Spline seeds), `# ALLOW_LOCAL_COTS_IMPORT` (local-only `importToTarget*`).

@@ -24,6 +24,44 @@ from _geom_math import (
 )
 
 try:
+    from _geom_math import walk_custom_occs as _gm_walk_custom_occs
+except ImportError:
+    _gm_walk_custom_occs = None
+
+
+def _walk_custom_occs(root, *, visible_only: bool = True):
+    """
+    Top-down custom occurrence walker that stops immediately at linked COTS
+    (`occ.isReferencedComponent`) or `local_cots_fallback` subtrees without ever
+    descending through `root.allOccurrences` into large linked COTS assemblies.
+    """
+    if _gm_walk_custom_occs is not None:
+        for occ in _gm_walk_custom_occs(root):
+            if visible_only and (
+                not getattr(occ, "isVisible", True) or not getattr(occ, "isLightBulbOn", True)
+            ):
+                continue
+            yield occ
+        return
+
+    def _rec(occ):
+        if visible_only:
+            if not getattr(occ, "isLightBulbOn", True) or not getattr(occ, "isVisible", True):
+                return
+        if bool(getattr(occ, "isReferencedComponent", False)) or _is_cots_occ(occ):
+            return
+        yield occ
+        children = getattr(occ, "childOccurrences", None)
+        if children is not None:
+            for ci in range(children.count):
+                yield from _rec(children.item(ci))
+
+    root_occs = getattr(root, "occurrences", None)
+    if root_occs is not None:
+        for oi in range(root_occs.count):
+            yield from _rec(root_occs.item(oi))
+
+try:
     import adsk.core
     import adsk.fusion
 except ImportError:  # Allow pure-Python unit tests outside Fusion's embedded runtime
@@ -257,10 +295,10 @@ def find_unseated_hardware(
 
     visited = set(structural_idxs)
     unvisited_hw = set(hw_idxs)
-    queue = list(structural_idxs)
+    queue = deque(structural_idxs)
 
     while queue and unvisited_hw:
-        u = queue.pop(0)
+        u = queue.popleft()
         bb_u = active[u]["bbox"]
         newly_reached = []
         for v in list(unvisited_hw):
@@ -296,16 +334,38 @@ def find_unseated_hardware(
     return unseated
 
 
-def _collect_all_solids(root, report):
+def _collect_all_solids(
+    root,
+    report,
+    *,
+    scope_bbox_cm: Optional[Sequence[float]] = None,
+    pad_cm: float = 0.005,
+    live_bbox_names: Optional[set] = None,
+    compute_volume: bool = True,
+):
     """
     Collect ALL visible solid bodies recursively WITHOUT arbitrary [:3] dense-component truncation,
     plus detect hidden custom solid bodies, micro-slivers (<10 mm³), and stray open surfaces.
-    Computes `b.volume` eagerly only for custom bodies (needed for sliver detection); linked COTS
-    volumes are evaluated lazily only if an interference actually occurs.
-    """
-    records = []  # list of dict(body, top, path, bbox, vol_mm3, is_hw_leaf, is_custom)
+    Computes `b.volume` eagerly only for custom bodies (needed for sliver detection) when
+    `compute_volume=True`; linked COTS volumes are evaluated lazily only if an interference actually occurs.
 
-    def _add(b, top_name, comp_path, is_custom_comp):
+    When `scope_bbox_cm` is provided, top-level and child occurrences whose `boundingBox` does not
+    overlap `scope_bbox_cm` (+ `pad_cm`) are pruned BEFORE descending (occurrences matching
+    `live_bbox_names` always bypass `occ.boundingBox` pruning so freshly mutated components never
+    miss a move due to lazy Fusion `occ.boundingBox` caching).
+    """
+    records = []  # list of dict(body, top, comp, occ_name, path, bbox, vol_mm3, is_hw_leaf, is_custom)
+    scope_bb = tuple(float(v) for v in scope_bbox_cm) if scope_bbox_cm is not None else None
+    live_set = set(live_bbox_names) if live_bbox_names is not None else None
+
+    def _matches_live(occ) -> bool:
+        if not live_set:
+            return False
+        oname = getattr(occ, "name", "") or ""
+        cname = getattr(getattr(occ, "component", None), "name", "") or ""
+        return (oname in live_set) or (oname.split(":")[0] in live_set) or (cname in live_set)
+
+    def _add(b, top_name, comp_path, occ_name, is_custom_comp, force_include: bool = False, eager_vol: bool = True):
         if not b.isSolid:
             if is_custom_comp and not REF_PREFIX_RE.match(b.name):
                 report["sliver_or_surface_bodies"].append({
@@ -317,8 +377,11 @@ def _collect_all_solids(root, report):
             if is_custom_comp and not REF_PREFIX_RE.match(b.name):
                 report["hidden_custom_bodies"].append(f"{comp_path}/{b.name}")
             return
+        bb = _bbox_tuple(b.boundingBox)
+        if scope_bb is not None and not force_include and not _bboxes_overlap(bb, scope_bb, pad_cm=pad_cm):
+            return
         vol_mm3 = None
-        if is_custom_comp:
+        if is_custom_comp and compute_volume and eager_vol:
             vol_mm3 = round(b.volume * 1000.0, 3)
             if 0.0 < vol_mm3 < 10.0 and not REF_PREFIX_RE.match(b.name):
                 report["sliver_or_surface_bodies"].append({
@@ -332,34 +395,45 @@ def _collect_all_solids(root, report):
             "body": b,
             "top": top_name,
             "comp": comp_leaf,
+            "occ_name": occ_name,
             "path": f"{comp_path}/{b.name}",
-            "bbox": _bbox_tuple(b.boundingBox),
+            "bbox": bb,
             "vol_mm3": vol_mm3,
             "is_hw_leaf": is_hw,
             "is_custom": is_custom_comp,
         })
 
     root_bodies = root.bRepBodies
+    root_is_live = bool(live_set and ("Root" in live_set or getattr(root, "name", "") in live_set))
     for bi in range(root_bodies.count):
-        _add(root_bodies.item(bi), "Root", root.name, True)
+        _add(root_bodies.item(bi), "Root", root.name, "Root", True, force_include=root_is_live)
 
-    def _walk(occ, top_name, parent_is_cots: bool = False):
+    def _walk(occ, top_name, parent_is_cots: bool = False, parent_is_live: bool = False):
         if not occ.isLightBulbOn or not occ.isVisible:
             return
+        is_live = parent_is_live or _matches_live(occ)
+        if scope_bb is not None and not is_live:
+            occ_bb_raw = getattr(occ, "boundingBox", None)
+            if occ_bb_raw is not None:
+                try:
+                    if not _bboxes_overlap(_bbox_tuple(occ_bb_raw), scope_bb, pad_cm=pad_cm):
+                        return
+                except Exception:
+                    pass
         is_cots = parent_is_cots or bool(occ.isReferencedComponent) or _has_comp_tag(occ.component, "local_cots_fallback")
         is_custom = not is_cots
         cname = getattr(occ, "fullPathName", None) or occ.component.name
         bodies = occ.bRepBodies
         for bi in range(bodies.count):
-            _add(bodies.item(bi), top_name, cname, is_custom)
+            _add(bodies.item(bi), top_name, cname, occ.name, is_custom, force_include=is_live)
         children = occ.childOccurrences
         for ci in range(children.count):
-            _walk(children.item(ci), top_name, is_cots)
+            _walk(children.item(ci), top_name, is_cots, is_live)
 
     root_occs = root.occurrences
     for oi in range(root_occs.count):
         occ = root_occs.item(oi)
-        _walk(occ, occ.name, False)
+        _walk(occ, occ.name, False, False)
 
     return records
 
@@ -742,11 +816,65 @@ def _resolve_entity_by_name(root, name: str):
     return None
 
 
-def _evaluate_brief_clearances(root, brief: Optional[dict]) -> tuple:
+def _build_occ_index(root) -> Dict[str, Any]:
+    """
+    Build a 1-pass `{name_lower: entity}` lookup index matching `_resolve_entity_by_name`
+    priority (exact fullPathName, top-level occurrences, nested occurrences, root bodies)
+    so `_evaluate_brief_clearances()` resolves every clearance spec in O(1).
+    """
+    idx: Dict[str, Any] = {}
+
+    def _reg(key: Optional[str], ent: Any):
+        if key:
+            idx.setdefault(key, ent)
+            idx.setdefault(key.lower(), ent)
+
+    root_occs = getattr(root, "occurrences", None)
+    if root_occs is not None:
+        for oi in range(root_occs.count):
+            occ = root_occs.item(oi)
+            _reg(getattr(occ, "fullPathName", None), occ)
+            oname = getattr(occ, "name", "") or ""
+            _reg(oname, occ)
+            comp = getattr(occ, "component", None)
+            if comp is not None:
+                _reg(getattr(comp, "name", None), occ)
+            if ":" in oname:
+                _reg(oname.split(":")[0], occ)
+
+    all_occs = getattr(root, "allOccurrences", None)
+    if all_occs is not None:
+        for oi in range(all_occs.count):
+            occ = all_occs.item(oi)
+            _reg(getattr(occ, "fullPathName", None), occ)
+            oname = getattr(occ, "name", "") or ""
+            _reg(oname, occ)
+            comp = getattr(occ, "component", None)
+            if comp is not None:
+                _reg(getattr(comp, "name", None), occ)
+            if ":" in oname:
+                _reg(oname.split(":")[0], occ)
+
+    root_bodies = getattr(root, "bRepBodies", None)
+    if root_bodies is not None:
+        for bi in range(root_bodies.count):
+            b = root_bodies.item(bi)
+            _reg(getattr(b, "name", None), b)
+    return idx
+
+
+def _evaluate_brief_clearances(
+    root,
+    brief: Optional[dict],
+    *,
+    occ_index: Optional[Dict[str, Any]] = None,
+    resolved_pairs: Optional[Dict[Tuple[str, str], Tuple[Any, Any]]] = None,
+) -> tuple:
     """Measure every clearance declared in `brief['clearances']` via Fusion's MeasureManager."""
     if not brief or not brief.get("clearances") or adsk is None:
         return [], []
     mm_mgr = adsk.core.Application.get().measureManager
+    idx: Optional[Dict[str, Any]] = occ_index
     checks = []
     violations = []
     for spec in brief.get("clearances", []):
@@ -757,8 +885,16 @@ def _evaluate_brief_clearances(root, brief: Optional[dict]) -> tuple:
         min_mm = spec.get("min_mm")
         max_mm = spec.get("max_mm")
         reason = spec.get("reason", "")
-        ea = _resolve_entity_by_name(root, a_name)
-        eb = _resolve_entity_by_name(root, b_name)
+        pair_key = (a_name, b_name)
+        if resolved_pairs is not None and pair_key in resolved_pairs:
+            ea, eb = resolved_pairs[pair_key]
+        else:
+            if idx is None:
+                idx = _build_occ_index(root)
+            ea = (idx.get(a_name) or idx.get(a_name.lower())) if a_name else None
+            eb = (idx.get(b_name) or idx.get(b_name.lower())) if b_name else None
+            if isinstance(resolved_pairs, dict) and ea is not None and eb is not None:
+                resolved_pairs[pair_key] = (ea, eb)
         if ea is None or eb is None:
             entry = {
                 "a": a_name, "b": b_name, "min_mm": min_mm, "max_mm": max_mm,
@@ -902,6 +1038,7 @@ def build_coaxial_alignment_matrix(
     aligned_tol_mm: float = 0.05,
     max_search_mm: float = 2.5,
     max_axial_gap_mm: float = 30.0,
+    focus_parts: Optional[Sequence[str]] = None,
 ) -> dict:
     """
     Pure-Python cross-part coaxial hole & fastener alignment checker.
@@ -911,78 +1048,97 @@ def build_coaxial_alignment_matrix(
     `max_axial_gap_mm` and perpendicular axis distance `d_perp <= max_search_mm`:
       - `d_perp <= aligned_tol_mm` -> `aligned_pairs`
       - `aligned_tol_mm < d_perp <= max_search_mm` -> `misaligned_pairs` (FAIL!) with exact radial error & delta XYZ.
+    When `focus_parts` is provided, only evaluates pairs where at least one cylinder belongs to `focus_parts`.
     """
     all_cyls = [dict(c, is_cots=bool(c.get("is_cots", False))) for c in cylinders]
     for cc in (cots_cylinders or []):
         all_cyls.append(dict(cc, is_cots=True))
 
+    # Precompute unit axes and sorted axial spans once per cylinder
+    prepared = []
+    for c in all_cyls:
+        ax = c["axis"]
+        alen = math.sqrt(ax[0] ** 2 + ax[1] ** 2 + ax[2] ** 2)
+        if alen < 1e-9:
+            continue
+        u = (ax[0] / alen, ax[1] / alen, ax[2] / alen)
+        s0, s1 = c.get("axial_span_mm", (0.0, 0.0))
+        if s0 > s1:
+            s0, s1 = s1, s0
+        prepared.append((c, u, c["origin_mm"], s0, s1, float(c.get("dia_mm", 0.0))))
+
     aligned = []
     misaligned = []
-    n = len(all_cyls)
-    for i in range(n):
-        ci = all_cyls[i]
-        ai = ci["axis"]
-        li = math.sqrt(ai[0] ** 2 + ai[1] ** 2 + ai[2] ** 2)
-        if li < 1e-9:
-            continue
-        ui = (ai[0] / li, ai[1] / li, ai[2] / li)
-        oi = ci["origin_mm"]
-        si0, si1 = ci.get("axial_span_mm", (0.0, 0.0))
-        if si0 > si1:
-            si0, si1 = si1, si0
-        for j in range(i + 1, n):
-            cj = all_cyls[j]
-            if ci.get("part") == cj.get("part"):
-                continue
-            if ci["is_cots"] and cj["is_cots"]:
-                continue
-            aj = cj["axis"]
-            lj = math.sqrt(aj[0] ** 2 + aj[1] ** 2 + aj[2] ** 2)
-            if lj < 1e-9:
-                continue
-            uj = (aj[0] / lj, aj[1] / lj, aj[2] / lj)
-            dot = ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2]
-            if abs(dot) < 0.998:
-                continue
-            oj = cj["origin_mm"]
-            dx, dy, dz = oj[0] - oi[0], oj[1] - oi[1], oj[2] - oi[2]
-            proj = dx * ui[0] + dy * ui[1] + dz * ui[2]
-            px, py, pz = dx - proj * ui[0], dy - proj * ui[1], dz - proj * ui[2]
-            d_perp = math.sqrt(px * px + py * py + pz * pz)
-            if d_perp > max_search_mm:
-                continue
-            # Compare axial spans along ui
-            sj0, sj1 = cj.get("axial_span_mm", (0.0, 0.0))
-            if dot < 0.0:
-                sj0, sj1 = -sj1, -sj0
-            # Shift j's axial coordinates into i's frame if origins differ
-            if si0 == 0.0 and si1 == 0.0 and sj0 == 0.0 and sj1 == 0.0:
-                axial_gap = abs(proj)
+
+    def _eval_pair(item_i, item_j):
+        ci, ui, oi, si0, si1, di = item_i
+        cj, uj, oj, sj0, sj1, dj = item_j
+        if ci.get("part") == cj.get("part"):
+            return
+        if ci["is_cots"] and cj["is_cots"]:
+            return
+        dot = ui[0] * uj[0] + ui[1] * uj[1] + ui[2] * uj[2]
+        if abs(dot) < 0.998:
+            return
+        dx, dy, dz = oj[0] - oi[0], oj[1] - oi[1], oj[2] - oi[2]
+        proj = dx * ui[0] + dy * ui[1] + dz * ui[2]
+        px, py, pz = dx - proj * ui[0], dy - proj * ui[1], dz - proj * ui[2]
+        d_perp = math.sqrt(px * px + py * py + pz * pz)
+        if d_perp > max_search_mm:
+            return
+        if dot < 0.0:
+            sj0, sj1 = -sj1, -sj0
+        if si0 == 0.0 and si1 == 0.0 and sj0 == 0.0 and sj1 == 0.0:
+            axial_gap = abs(proj)
+        else:
+            j_lo = proj + min(sj0, sj1)
+            j_hi = proj + max(sj0, sj1)
+            axial_gap = max(0.0, max(si0 - j_hi, j_lo - si1))
+        if axial_gap > max_axial_gap_mm:
+            return
+        if di > 0.0 and dj > 0.0 and max(di, dj) / min(di, dj) > 2.6:
+            return
+        rec = {
+            "part_a": ci.get("part"),
+            "part_b": cj.get("part"),
+            "dia_a_mm": round(di, 3),
+            "dia_b_mm": round(dj, 3),
+            "radial_err_mm": round(d_perp, 4),
+            "axial_gap_mm": round(axial_gap, 3),
+            "delta_xyz_mm": [round(px, 4), round(py, 4), round(pz, 4)],
+            "origin_a_mm": [round(float(v), 3) for v in oi],
+        }
+        if d_perp <= aligned_tol_mm:
+            aligned.append(rec)
+        else:
+            misaligned.append(rec)
+
+    if focus_parts is not None:
+        focus_set = set()
+        for p in focus_parts:
+            s = str(p or "").strip()
+            if s:
+                focus_set.add(s)
+                focus_set.add(s.split(":")[0])
+        focus_items = []
+        other_items = []
+        for item in prepared:
+            pname = str(item[0].get("part") or "")
+            if (pname in focus_set) or (pname.split(":")[0] in focus_set):
+                focus_items.append(item)
             else:
-                j_lo = proj + min(sj0, sj1)
-                j_hi = proj + max(sj0, sj1)
-                axial_gap = max(0.0, max(si0 - j_hi, j_lo - si1))
-            if axial_gap > max_axial_gap_mm:
-                continue
-            # Ignore huge diameter mismatches (e.g. Ø60 outer boss next to Ø3 screw)
-            di = float(ci.get("dia_mm", 0.0))
-            dj = float(cj.get("dia_mm", 0.0))
-            if di > 0.0 and dj > 0.0 and max(di, dj) / min(di, dj) > 2.6:
-                continue
-            rec = {
-                "part_a": ci.get("part"),
-                "part_b": cj.get("part"),
-                "dia_a_mm": round(di, 3),
-                "dia_b_mm": round(dj, 3),
-                "radial_err_mm": round(d_perp, 4),
-                "axial_gap_mm": round(axial_gap, 3),
-                "delta_xyz_mm": [round(px, 4), round(py, 4), round(pz, 4)],
-                "origin_a_mm": [round(float(v), 3) for v in oi],
-            }
-            if d_perp <= aligned_tol_mm:
-                aligned.append(rec)
-            else:
-                misaligned.append(rec)
+                other_items.append(item)
+        nf = len(focus_items)
+        for a in range(nf):
+            for b in range(a + 1, nf):
+                _eval_pair(focus_items[a], focus_items[b])
+            for other in other_items:
+                _eval_pair(focus_items[a], other)
+    else:
+        n = len(prepared)
+        for i in range(n):
+            for j in range(i + 1, n):
+                _eval_pair(prepared[i], prepared[j])
 
     return {
         "aligned_count": len(aligned),
@@ -1076,6 +1232,126 @@ def classify_fastener_bore_fit(
     }
 
 
+def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005) -> list:
+    """
+    Two-phase AABB-pruned body collector for scoped `check_interferences(focus_tops=...)`:
+      1. Collect focus bodies FIRST and compute their union AABB (`focus_bbox`).
+      2. Prune disjoint non-focus top-level & child occurrences via `occ.boundingBox` BEFORE
+         descending, and skip eager `b.volume` for non-focus bodies until actually needed.
+    Falls back to `_collect_all_solids()` only if no top-level occ / Root matched `focus_set`
+    (e.g. when `focus_set` names a deeply nested child component).
+    """
+    focus_records: list = []
+    other_records: list = []
+
+    def _matches_name(top_name: str, comp_name: str) -> bool:
+        return (
+            (top_name in focus_set)
+            or (top_name.split(":")[0] in focus_set)
+            or (comp_name in focus_set)
+        )
+
+    def _make_rec(b, top_name, comp_path, occ_name, is_custom_comp, bb, eager_vol: bool):
+        vol_mm3 = round(b.volume * 1000.0, 3) if (is_custom_comp and eager_vol) else None
+        is_hw = _is_hardware_leaf(comp_path, b.name, top_name)
+        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split(":")[0]
+        return {
+            "body": b,
+            "top": top_name,
+            "comp": comp_leaf,
+            "occ_name": occ_name,
+            "path": f"{comp_path}/{b.name}",
+            "bbox": bb,
+            "vol_mm3": vol_mm3,
+            "is_hw_leaf": is_hw,
+            "is_custom": is_custom_comp,
+        }
+
+    def _walk_collect(occ, top_name, dest: list, parent_is_cots: bool, prune_bb, eager_vol: bool):
+        if not occ.isLightBulbOn or not occ.isVisible:
+            return
+        if prune_bb is not None:
+            occ_bb_raw = getattr(occ, "boundingBox", None)
+            if occ_bb_raw is not None:
+                try:
+                    if not _bboxes_overlap(_bbox_tuple(occ_bb_raw), prune_bb, pad_cm=pad_cm):
+                        return
+                except Exception:
+                    pass
+        is_cots = parent_is_cots or bool(occ.isReferencedComponent) or _has_comp_tag(occ.component, "local_cots_fallback")
+        is_custom = not is_cots
+        cname = getattr(occ, "fullPathName", None) or occ.component.name
+        bodies = occ.bRepBodies
+        for bi in range(bodies.count):
+            b = bodies.item(bi)
+            if not b.isSolid or not b.isVisible:
+                continue
+            bb = _bbox_tuple(b.boundingBox)
+            if prune_bb is not None and not _bboxes_overlap(bb, prune_bb, pad_cm=pad_cm):
+                continue
+            dest.append(_make_rec(b, top_name, cname, occ.name, is_custom, bb, eager_vol=eager_vol))
+        children = occ.childOccurrences
+        for ci in range(children.count):
+            _walk_collect(children.item(ci), top_name, dest, is_cots, prune_bb, eager_vol)
+
+    # Phase 1: Collect focus bodies FIRST
+    matched_focus_container = False
+    root_is_focus = _matches_name("Root", getattr(root, "name", "") or "")
+    if root_is_focus:
+        matched_focus_container = True
+        root_bodies = root.bRepBodies
+        for bi in range(root_bodies.count):
+            b = root_bodies.item(bi)
+            if b.isSolid and b.isVisible:
+                focus_records.append(_make_rec(b, "Root", root.name, "Root", True, _bbox_tuple(b.boundingBox), eager_vol=True))
+
+    non_focus_top_occs = []
+    root_occs = root.occurrences
+    for oi in range(root_occs.count):
+        occ = root_occs.item(oi)
+        if not occ.isLightBulbOn or not occ.isVisible:
+            continue
+        if _matches_name(occ.name, occ.component.name):
+            matched_focus_container = True
+            _walk_collect(occ, occ.name, focus_records, False, prune_bb=None, eager_vol=True)
+        else:
+            non_focus_top_occs.append(occ)
+
+    if not matched_focus_container:
+        # `focus_set` may refer to a nested child component — fall back to full walk
+        sliver_dummy = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
+        return _collect_all_solids(root, sliver_dummy, compute_volume=False)
+
+    if not focus_records:
+        return []
+
+    # Union AABB of all focus bodies
+    focus_bbox = (
+        min(r["bbox"][0] for r in focus_records),
+        min(r["bbox"][1] for r in focus_records),
+        min(r["bbox"][2] for r in focus_records),
+        max(r["bbox"][3] for r in focus_records),
+        max(r["bbox"][4] for r in focus_records),
+        max(r["bbox"][5] for r in focus_records),
+    )
+
+    # Phase 2: Collect non-focus bodies overlapping `focus_bbox` (prune by occ.boundingBox, skip eager b.volume)
+    if not root_is_focus:
+        root_bodies = root.bRepBodies
+        for bi in range(root_bodies.count):
+            b = root_bodies.item(bi)
+            if not b.isSolid or not b.isVisible:
+                continue
+            bb = _bbox_tuple(b.boundingBox)
+            if _bboxes_overlap(bb, focus_bbox, pad_cm=pad_cm):
+                other_records.append(_make_rec(b, "Root", root.name, "Root", True, bb, eager_vol=False))
+
+    for occ in non_focus_top_occs:
+        _walk_collect(occ, occ.name, other_records, False, prune_bb=focus_bbox, eager_vol=False)
+
+    return focus_records + other_records
+
+
 def check_interferences(
     design,
     *,
@@ -1090,32 +1366,49 @@ def check_interferences(
     ONLY checks pairs where at least one body belongs to `focus_tops`!
     """
     root = design.rootComponent
-    if body_records is None:
-        sliver_dummy = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
-        body_records = _collect_all_solids(root, sliver_dummy)
-
     focus_set = set(focus_tops) if focus_tops is not None else None
+    if body_records is None:
+        if focus_set is not None:
+            body_records = _collect_scoped_solids_for_focus(root, focus_set, pad_cm=0.005) if focus_set else []
+        else:
+            sliver_dummy = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
+            body_records = _collect_all_solids(root, sliver_dummy)
+
     if focus_set is not None:
-        # Filter to pairs touching `focus_set` (match top occ name, stripped base name, or comp name)
+        # Filter to pairs touching `focus_set` via focus_idxs x (focus_idxs U other_idxs)
         def _in_focus(rec: dict) -> bool:
             top = str(rec.get("top") or "")
             comp = str(rec.get("comp") or top.split(":")[0])
             return (top in focus_set) or (top.split(":")[0] in focus_set) or (comp in focus_set)
 
-        n = len(body_records)
+        focus_idxs = []
+        other_idxs = []
+        for idx, rec in enumerate(body_records):
+            if _in_focus(rec):
+                focus_idxs.append(idx)
+            else:
+                other_idxs.append(idx)
+
         edges = []
-        for i in range(n):
+        nf = len(focus_idxs)
+        for a in range(nf):
+            i = focus_idxs[a]
             ri = body_records[i]
-            in_i = _in_focus(ri)
-            for j in range(i + 1, n):
+            ti = ri["top"]
+            bi = ri["bbox"]
+            for b in range(a + 1, nf):
+                j = focus_idxs[b]
                 rj = body_records[j]
-                if ri["top"] == rj["top"]:
+                if ti == rj["top"]:
                     continue
-                in_j = _in_focus(rj)
-                if not (in_i or in_j):
+                if _bboxes_overlap(bi, rj["bbox"], pad_cm=0.005):
+                    edges.append((i, j) if i < j else (j, i))
+            for j in other_idxs:
+                rj = body_records[j]
+                if ti == rj["top"]:
                     continue
-                if _bboxes_overlap(ri["bbox"], rj["bbox"], pad_cm=0.005):
-                    edges.append((i, j))
+                if _bboxes_overlap(bi, rj["bbox"], pad_cm=0.005):
+                    edges.append((i, j) if i < j else (j, i))
         edges = _hollow_cavity_prune(body_records, edges)
         batches = _pack_zero_intra_top_batches(body_records, edges)
     else:
@@ -1174,7 +1467,13 @@ def check_interferences(
     }
 
 
-def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[Sequence[str]] = None) -> list:
+def _static_dfm_scan(
+    root,
+    brief: Optional[dict],
+    *,
+    focus_part_names: Optional[Sequence[str]] = None,
+    body_records: Optional[list] = None,
+) -> list:
     """
     Fast deterministic post-build B-Rep DFM audit driven by `brief['parts']`:
       - FDM: flags convex fillets/toroids on down-facing faces, elevated air-bridged horizontal
@@ -1230,30 +1529,28 @@ def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[
 
         faces = body.faces
         if proc == "fdm":
-            # Pre-collect upward-facing planar faces to recognize 0.2..0.4 mm sacrificial counterbore bridges
+            # SINGLE `body.faces` pass: collect upward planar faces + evaluate downward faces simultaneously,
+            # deferring only small down-facing planar sacrificial-CB candidates until `up_planar_faces` is complete!
             up_planar_faces = []
-            for fi in range(faces.count):
-                fu = faces.item(fi)
-                if fu.geometry.surfaceType != plane_type:
-                    continue
-                ok_u, n_u = fu.evaluator.getNormalAtPoint(fu.pointOnFace)
-                if not ok_u:
-                    continue
-                n_u.normalize()
-                if n_u.dotProduct(up) > 0.95:
-                    pu = fu.pointOnFace
-                    zu = (pu.x * up.x + pu.y * up.y + pu.z * up.z) * 10.0
-                    up_planar_faces.append((zu, (pu.x * u1.x + pu.y * u1.y + pu.z * u1.z) * 10.0, (pu.x * u2.x + pu.y * u2.y + pu.z * u2.z) * 10.0))
-
+            deferred_cb_candidates = []
             bottom_fillet_hits = 0
             for fi in range(faces.count):
                 f = faces.item(fi)
                 st = f.geometry.surfaceType
-                ok, fn = f.evaluator.getNormalAtPoint(f.pointOnFace)
+                pt = f.pointOnFace
+                ok, fn = f.evaluator.getNormalAtPoint(pt)
                 if not ok:
                     continue
                 fn.normalize()
                 dot_up = fn.dotProduct(up)
+                if st == plane_type and dot_up > 0.95:
+                    zu = (pt.x * up.x + pt.y * up.y + pt.z * up.z) * 10.0
+                    up_planar_faces.append((
+                        zu,
+                        (pt.x * u1.x + pt.y * u1.y + pt.z * u1.z) * 10.0,
+                        (pt.x * u2.x + pt.y * u2.y + pt.z * u2.z) * 10.0,
+                    ))
+                    continue
                 if dot_up >= -0.05:
                     continue
 
@@ -1269,39 +1566,36 @@ def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[
                 u2_vals = [c[0] * u2.x + c[1] * u2.y + c[2] * u2.z for c in fcorners]
                 span_u = max(u1_vals) - min(u1_vals)
                 span_v = max(u2_vals) - min(u2_vals)
-                pt = f.pointOnFace
                 z_face_mm = (pt.x * up.x + pt.y * up.y + pt.z * up.z) * 10.0
                 area_mm2 = float(f.area) * 100.0
+                centroid_mm = [round(pt.x * 10.0, 2), round(pt.y * 10.0, 2), round(pt.z * 10.0, 2)]
 
                 is_cyl_bore = (st == cyl_type)
                 bore_dia_mm = (adsk.core.Cylinder.cast(f.geometry).radius * 20.0) if is_cyl_bore else 0.0
-                # Detect sacrificial counterbore bridge (thin <=0.45 mm diaphragm right below an upward face)
-                is_sacrificial_cb = False
+
                 if st == plane_type and dot_up < -0.95 and max(span_u, span_v) <= 14.0:
                     cu1 = 0.5 * (min(u1_vals) + max(u1_vals))
                     cu2 = 0.5 * (min(u2_vals) + max(u2_vals))
-                    for zu, uu1, uu2 in up_planar_faces:
-                        dz = zu - z_face_mm
-                        if 0.08 <= dz <= 0.45 and math.hypot(uu1 - cu1, uu2 - cu2) <= 2.5:
-                            is_sacrificial_cb = True
-                            break
-
-                ov = classify_fdm_face_overhang(
-                    (fn.x, fn.y, fn.z),
-                    up_t,
-                    z_face_mm,
-                    z_min_mm,
-                    area_mm2,
-                    (span_u, span_v),
-                    is_sacrificial_cb=is_sacrificial_cb,
-                    waived_1to1=waived_1to1,
-                    is_cylindrical_bore=is_cyl_bore,
-                    bore_dia_mm=bore_dia_mm,
-                )
-                if ov is not None:
-                    ov["part"] = part_name
-                    ov["centroid_mm"] = [round(pt.x * 10.0, 2), round(pt.y * 10.0, 2), round(pt.z * 10.0, 2)]
-                    findings.append(ov)
+                    deferred_cb_candidates.append((
+                        (fn.x, fn.y, fn.z), z_face_mm, area_mm2, (span_u, span_v), cu1, cu2, centroid_mm,
+                    ))
+                else:
+                    ov = classify_fdm_face_overhang(
+                        (fn.x, fn.y, fn.z),
+                        up_t,
+                        z_face_mm,
+                        z_min_mm,
+                        area_mm2,
+                        (span_u, span_v),
+                        is_sacrificial_cb=False,
+                        waived_1to1=waived_1to1,
+                        is_cylindrical_bore=is_cyl_bore,
+                        bore_dia_mm=bore_dia_mm,
+                    )
+                    if ov is not None:
+                        ov["part"] = part_name
+                        ov["centroid_mm"] = centroid_mm
+                        findings.append(ov)
 
                 if st != plane_type or dot_up >= -0.95:
                     continue
@@ -1320,6 +1614,32 @@ def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[
                             on.normalize()
                             if on.dotProduct(fn) > 0.95:
                                 bottom_fillet_hits += 1
+
+            # Resolve deferred sacrificial-counterbore candidates in pure Python against completed `up_planar_faces`
+            for fn_t, z_face_mm, area_mm2, spans_t, cu1, cu2, centroid_mm in deferred_cb_candidates:
+                is_sacrificial_cb = False
+                for zu, uu1, uu2 in up_planar_faces:
+                    dz = zu - z_face_mm
+                    if 0.08 <= dz <= 0.45 and math.hypot(uu1 - cu1, uu2 - cu2) <= 2.5:
+                        is_sacrificial_cb = True
+                        break
+                ov = classify_fdm_face_overhang(
+                    fn_t,
+                    up_t,
+                    z_face_mm,
+                    z_min_mm,
+                    area_mm2,
+                    spans_t,
+                    is_sacrificial_cb=is_sacrificial_cb,
+                    waived_1to1=waived_1to1,
+                    is_cylindrical_bore=False,
+                    bore_dia_mm=0.0,
+                )
+                if ov is not None:
+                    ov["part"] = part_name
+                    ov["centroid_mm"] = centroid_mm
+                    findings.append(ov)
+
             if bottom_fillet_hits > 0:
                 findings.append({
                     "part": part_name,
@@ -1362,12 +1682,38 @@ def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[
                     "msg": f"Concave vertical corner R={min(tight_radii):.2f} mm < tool_R+0.25 ({min_r:.2f} mm).",
                 })
 
+    if body_records is not None:
+        first_occ_for_comp: Dict[str, str] = {}
+        for rec in body_records:
+            if not rec.get("is_custom", False):
+                continue
+            b = rec["body"]
+            if rec.get("top") == "Root":
+                bname = getattr(b, "name", "")
+                if focus_set is not None and bname not in focus_set and getattr(root, "name", "") not in focus_set:
+                    continue
+                spec = parts.get(bname) or parts.get(getattr(root, "name", ""))
+                if spec:
+                    _scan_body(b, bname, spec)
+                continue
+            cname = str(rec.get("comp") or str(rec.get("top") or "").split(":")[0])
+            top_base = str(rec.get("top") or "").split(":")[0]
+            if focus_set is not None and cname not in focus_set and top_base not in focus_set:
+                continue
+            spec = parts.get(cname) or parts.get(top_base)
+            if not spec:
+                continue
+            occ_key = str(rec.get("path", "")).rsplit("/", 1)[0]
+            prev = first_occ_for_comp.get(cname)
+            if prev is None:
+                first_occ_for_comp[cname] = occ_key
+            elif prev != occ_key:
+                continue
+            _scan_body(b, cname, spec)
+        return findings
+
     seen_comps = set()
-    all_occs = root.allOccurrences
-    for oi in range(all_occs.count):
-        occ = all_occs.item(oi)
-        if _is_cots_occ(occ) or not occ.isVisible or not occ.isLightBulbOn:
-            continue
+    for occ in _walk_custom_occs(root, visible_only=True):
         comp = occ.component
         cname = comp.name
         if cname in seen_comps:
@@ -1395,15 +1741,77 @@ def _static_dfm_scan(root, brief: Optional[dict], *, focus_part_names: Optional[
 
 def build_concise_report(report: dict) -> dict:
     """
-    Produce a bounded, token-efficient summary (~3-6 KB instead of 60+ KB) that retains
-    100% of structured `failures` (with `remediation`), every critical interference/crash,
-    every declared clearance check, static DFM findings, every banned feature & snapshot,
-    and capped samples of warnings/diagnostics.
+    Produce a bounded, token-efficient summary (~3-6 KB instead of 60+ KB) that caps
+    verbose finding lists (`failures`, `warnings`, `interferences`, `fastener_crash_interferences`,
+    `clearance_checks`, `dfm_findings`, and diagnostic samples) with `*_total_count` metadata
+    and a `truncated` indicator while prioritizing hard failures ahead of advisories/passes.
     Call `audit_design.audit(design, detailed=True)` when full drill-down lists are needed.
     """
     cs = report.get("custom_scope", {})
+
+    failures_all = list(report.get("failures", []))
+    warnings_all = list(report.get("warnings", []))
+    interferences_all = list(report.get("interferences", []))
+    crashes_all = list(report.get("fastener_crash_interferences", []))
+    clearances_all = list(report.get("clearance_checks", []))
+    dfm_all = list(report.get("dfm_findings", []))
+
+    # Prioritize failing/unresolved clearances and FAIL-severity DFM findings before caps
+    clearances_prioritized = sorted(
+        clearances_all,
+        key=lambda c: (0 if isinstance(c, dict) and c.get("status") != "PASS" else 1),
+    )
+    dfm_prioritized = sorted(
+        dfm_all,
+        key=lambda d: (0 if isinstance(d, dict) and d.get("severity") == "FAIL" else 1),
+    )
+
+    cap_failures = 15
+    cap_warnings = 15
+    cap_interferences = 15
+    cap_crashes = 15
+    cap_clearances = 20
+    cap_dfm = 15
+
+    unhealthy_all = report.get("unhealthy_features", [])
+    ungrouped_all = report.get("ungrouped_timeline_items", [])
+    fixed_sk_all = cs.get("fixed_sketch_entities", [])
+    unconstrained_all = cs.get("unconstrained_sketches", [])
+    floating_all = report.get("floating_occurrences", [])
+    unseated_all = report.get("unseated_hardware_occurrences", [])
+    hidden_occs_all = report.get("hidden_occurrences", [])
+    hidden_bodies_all = report.get("hidden_custom_bodies", [])
+    slivers_all = report.get("sliver_or_surface_bodies", [])
+    mats_all = report.get("custom_materials_mass", [])
+    joints_all = report.get("kinematic_joints", [])
+    intended_all = report.get("intended_fit_candidates", [])
+    suspicious_all = report.get("suspicious_fit_candidates", [])
+
+    truncated = (
+        len(failures_all) > cap_failures
+        or len(warnings_all) > cap_warnings
+        or len(interferences_all) > cap_interferences
+        or len(crashes_all) > cap_crashes
+        or len(clearances_all) > cap_clearances
+        or len(dfm_all) > cap_dfm
+        or len(unhealthy_all) > 15
+        or len(ungrouped_all) > 15
+        or len(fixed_sk_all) > 15
+        or len(unconstrained_all) > 10
+        or len(floating_all) > 10
+        or len(unseated_all) > 15
+        or len(hidden_occs_all) > 10
+        or len(hidden_bodies_all) > 10
+        or len(slivers_all) > 10
+        or len(mats_all) > 20
+        or len(joints_all) > 15
+        or len(intended_all) > 8
+        or len(suspicious_all) > 12
+    )
+
     return {
         "response_format": "concise",
+        "truncated": truncated,
         "verdict": report["verdict"],
         "document": report["document"],
         "creation_id": report["creation_id"],
@@ -1418,7 +1826,7 @@ def build_concise_report(report: dict) -> dict:
             "timeline_items": report["timeline_count"],
             "timeline_leaves": report["timeline_leaf_count"],
             "timeline_groups": report["timeline_groups"],
-            "ungrouped_timeline_items": len(report.get("ungrouped_timeline_items", [])),
+            "ungrouped_timeline_items": len(ungrouped_all),
             "duplicate_timeline_groups": len(report.get("duplicate_timeline_groups", [])),
             "non_parametric_base_features": len(report.get("non_parametric_base_features", [])),
             "user_parameters": len(report["user_parameters"]),
@@ -1426,48 +1834,101 @@ def build_concise_report(report: dict) -> dict:
             "sketches_constrained": cs.get("fully_constrained", 0),
             "checked_interference_bodies": report["checked_interference_bodies"],
             "interference_batches": report.get("interference_batches", 0),
-            "kinematic_joints": len(report["kinematic_joints"]),
+            "kinematic_joints": len(joints_all),
         },
-        "failures": report.get("failures", []),
+        "failures": failures_all[:cap_failures],
+        "failures_total_count": len(failures_all),
         "fail_reasons": report.get("fail_reasons", []),
-        "warnings": report.get("warnings", []),
-        "interferences": report["interferences"],
-        "fastener_crash_interferences": report["fastener_crash_interferences"],
-        "clearance_checks": report.get("clearance_checks", []),
-        "dfm_findings": report.get("dfm_findings", []),
-        "unhealthy_features": report["unhealthy_features"][:15],
-        "ungrouped_timeline_items": report.get("ungrouped_timeline_items", [])[:15],
+        "warnings": warnings_all[:cap_warnings],
+        "warnings_total_count": len(warnings_all),
+        "interferences": interferences_all[:cap_interferences],
+        "interferences_total_count": len(interferences_all),
+        "fastener_crash_interferences": crashes_all[:cap_crashes],
+        "fastener_crash_interferences_total_count": len(crashes_all),
+        "clearance_checks": clearances_prioritized[:cap_clearances],
+        "clearance_checks_total_count": len(clearances_all),
+        "dfm_findings": dfm_prioritized[:cap_dfm],
+        "dfm_findings_total_count": len(dfm_all),
+        "unhealthy_features": unhealthy_all[:15],
+        "ungrouped_timeline_items": ungrouped_all[:15],
         "banned_features": report["banned_features"],
         "snapshots": report["snapshots"],
-        "fixed_sketch_entities": cs.get("fixed_sketch_entities", [])[:15],
-        "unconstrained_sketches_sample": cs.get("unconstrained_sketches", [])[:10],
-        "floating_occurrences_sample": report["floating_occurrences"][:10],
-        "unseated_hardware_occurrences": report.get("unseated_hardware_occurrences", [])[:15],
+        "fixed_sketch_entities": fixed_sk_all[:15],
+        "unconstrained_sketches_sample": unconstrained_all[:10],
+        "floating_occurrences_sample": floating_all[:10],
+        "unseated_hardware_occurrences": unseated_all[:15],
         "clean_fingerprint": report.get("clean_fingerprint"),
-        "hidden_occurrences": report["hidden_occurrences"][:10],
-        "hidden_custom_bodies": report["hidden_custom_bodies"][:10],
-        "sliver_or_surface_bodies": report["sliver_or_surface_bodies"][:10],
-        "custom_materials_mass": report["custom_materials_mass"][:20],
-        "kinematic_joints": report["kinematic_joints"][:15],
-        "intended_fit_candidates_count": len(report["intended_fit_candidates"]),
-        "intended_fit_candidates_sample": report["intended_fit_candidates"][:8],
+        "hidden_occurrences": hidden_occs_all[:10],
+        "hidden_custom_bodies": hidden_bodies_all[:10],
+        "sliver_or_surface_bodies": slivers_all[:10],
+        "custom_materials_mass": mats_all[:20],
+        "kinematic_joints": joints_all[:15],
+        "intended_fit_candidates_count": len(intended_all),
+        "intended_fit_candidates_sample": intended_all[:8],
         "verified_hardware_fits_count": report.get("verified_hardware_fits_count", 0),
-        "suspicious_fit_candidates": report.get("suspicious_fit_candidates", [])[:12],
+        "suspicious_fit_candidates": suspicious_all[:12],
         "brief_material_mismatches": report.get("brief_material_mismatches", []),
         "coaxial_alignment": report.get("coaxial_alignment"),
         "sketch_placement": cs.get("sketch_placement", {}),
         "offset_planes_per_comp": cs.get("offset_planes_per_comp", {}),
-        "note": "Concise default view. Call audit_design.run(_context, detailed=True) for exhaustive occurrence/parameter/default-name lists.",
+        "note": "Concise default view. Call audit_design.run(_context, detailed=True) for exhaustive lists.",
     }
 
 
-def _collect_live_cylinders_for_coaxial(root) -> Tuple[List[dict], List[dict]]:
-    """Extract lightweight world-space cylindrical faces on visible custom & COTS bodies for coaxial alignment checks."""
+def _collect_live_cylinders_for_coaxial(
+    root,
+    *,
+    focus_bboxes_cm: Optional[Sequence[Any]] = None,
+    focus_parts: Optional[Sequence[str]] = None,
+    body_records: Optional[list] = None,
+    bbox_pad_cm: float = 0.5,
+) -> Tuple[List[dict], List[dict]]:
+    """
+    Extract lightweight world-space cylindrical faces on visible custom & COTS bodies
+    for coaxial alignment checks.
+
+    - Reuses `body_records` directly when supplied (zero extra occurrence-tree walk).
+    - Prunes non-overlapping occurrences/bodies against `focus_bboxes_cm` (+ `bbox_pad_cm`,
+      default 0.5 cm = 5 mm) when supplied, or derives focus AABBs from `focus_parts`.
+    - Computes `f.boundingBox` ONCE per cylindrical face (reused for both sweep check & axial span).
+    """
     if adsk is None:
         return [], []
     cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
     custom_cyls: List[dict] = []
     cots_cyls: List[dict] = []
+
+    focus_parts_set: Optional[set] = None
+    if focus_parts is not None:
+        focus_parts_set = set()
+        for p in focus_parts:
+            s = str(p or "").strip()
+            if s:
+                focus_parts_set.add(s)
+                focus_parts_set.add(s.split(":")[0])
+        if not focus_parts_set:
+            return [], []
+
+    def _in_focus_parts(name: str) -> bool:
+        if focus_parts_set is None:
+            return False
+        return (name in focus_parts_set) or (name.split(":")[0] in focus_parts_set)
+
+    norm_focus_bbs: Optional[List[Tuple[float, float, float, float, float, float]]] = None
+    if focus_bboxes_cm is not None:
+        if len(focus_bboxes_cm) == 6 and all(isinstance(v, (int, float)) for v in focus_bboxes_cm):
+            norm_focus_bbs = [tuple(float(v) for v in focus_bboxes_cm)]  # type: ignore[arg-type]
+        else:
+            norm_focus_bbs = [
+                tuple(float(v) for v in bb)  # type: ignore[misc]
+                for bb in focus_bboxes_cm
+                if bb is not None and len(bb) == 6
+            ]
+
+    def _bb_overlaps_focus(bb_cm) -> bool:
+        if norm_focus_bbs is None:
+            return True
+        return any(_bboxes_overlap(bb_cm, fbb, pad_cm=bbox_pad_cm) for fbb in norm_focus_bbs)
 
     def _scan_body(body, part_name: str, is_cots: bool):
         faces = body.faces
@@ -1485,8 +1946,7 @@ def _collect_live_cylinders_for_coaxial(root) -> Tuple[List[dict], List[dict]]:
             ori = cyl.origin
             ox, oy, oz = ori.x * 10.0, ori.y * 10.0, ori.z * 10.0
             ux, uy, uz = ax.x, ax.y, ax.z
-            # Filter out partial-arc corner fillets (require >=175 deg sweep) and on custom parts
-            # require internal concave bores (surface normal points toward cylinder axis)!
+            # On custom parts, require internal concave bores (surface normal points toward cylinder axis)
             try:
                 p_on = f.pointOnFace
                 ok_n, fn = f.evaluator.getNormalAtPoint(p_on)
@@ -1497,33 +1957,27 @@ def _collect_live_cylinders_for_coaxial(root) -> Tuple[List[dict], List[dict]]:
                     radial_dot = rx * fn.x + ry * fn.y + rz * fn.z
                     if not is_cots and radial_dot > 0.0:
                         continue  # External boss or convex fillet on custom part, not a bore!
-                # Check circumferential area fraction vs full cylinder (area / (pi*D*L)) to reject <162 deg corner fillets
-                bb_tmp = f.boundingBox
-                corners_tmp = [
-                    (x * 10.0 - ox, y * 10.0 - oy, z * 10.0 - oz)
-                    for x in (bb_tmp.minPoint.x, bb_tmp.maxPoint.x)
-                    for y in (bb_tmp.minPoint.y, bb_tmp.maxPoint.y)
-                    for z in (bb_tmp.minPoint.z, bb_tmp.maxPoint.z)
-                ]
-                projs_tmp = [c[0] * ux + c[1] * uy + c[2] * uz for c in corners_tmp]
-                cyl_len_mm = max(projs_tmp) - min(projs_tmp)
+            except Exception:
+                pass
+            # Compute face boundingBox ONCE and reuse for BOTH circumferential area check & axial span
+            fbb = f.boundingBox
+            corners = [
+                (x * 10.0 - ox, y * 10.0 - oy, z * 10.0 - oz)
+                for x in (fbb.minPoint.x, fbb.maxPoint.x)
+                for y in (fbb.minPoint.y, fbb.maxPoint.y)
+                for z in (fbb.minPoint.z, fbb.maxPoint.z)
+            ]
+            projs = [c[0] * ux + c[1] * uy + c[2] * uz for c in corners]
+            s0, s1 = min(projs), max(projs)
+            cyl_len_mm = s1 - s0
+            if cyl_len_mm < 0.8:
+                continue
+            try:
                 full_area_mm2 = math.pi * dia_mm * max(cyl_len_mm, 0.1)
                 if full_area_mm2 > 0.0 and (float(f.area) * 100.0) / full_area_mm2 < 0.45:
                     continue  # Partial-arc (<162 deg) blend/fillet face
             except Exception:
                 pass
-            # Compute axial span along u using face bbox
-            bb = f.boundingBox
-            corners = [
-                (x * 10.0 - ox, y * 10.0 - oy, z * 10.0 - oz)
-                for x in (bb.minPoint.x, bb.maxPoint.x)
-                for y in (bb.minPoint.y, bb.maxPoint.y)
-                for z in (bb.minPoint.z, bb.maxPoint.z)
-            ]
-            projs = [c[0] * ux + c[1] * uy + c[2] * uz for c in corners]
-            s0, s1 = min(projs), max(projs)
-            if (s1 - s0) < 0.8:
-                continue
             # Deduplicate split cylinder halves on the same body
             dup = False
             for prev in seen_axes:
@@ -1550,18 +2004,110 @@ def _collect_live_cylinders_for_coaxial(root) -> Tuple[List[dict], List[dict]]:
             else:
                 custom_cyls.append(rec)
 
-    for oi in range(root.allOccurrences.count):
-        occ = root.allOccurrences.item(oi)
-        if not occ.isVisible or not occ.isLightBulbOn:
-            continue
-        is_cots = _is_cots_occ(occ)
-        pname = occ.name if is_cots else occ.component.name
+    if body_records is not None:
+        if norm_focus_bbs is None and focus_parts_set is not None:
+            derived = []
+            for rec in body_records:
+                occ_name = str(rec.get("occ_name") or rec.get("top") or "")
+                comp_name = str(rec.get("comp") or occ_name.split(":")[0])
+                if _in_focus_parts(occ_name) or _in_focus_parts(comp_name):
+                    bb = rec.get("bbox")
+                    if bb is not None and len(bb) == 6:
+                        derived.append(tuple(float(v) for v in bb))
+            if derived:
+                norm_focus_bbs = derived
+        for rec in body_records:
+            is_cots = not bool(rec.get("is_custom", True))
+            occ_name = str(rec.get("occ_name") or rec.get("top") or "")
+            comp_name = str(rec.get("comp") or occ_name.split(":")[0])
+            pname = occ_name if is_cots else comp_name
+            if is_cots and not HARDWARE_LEAF_RE.search(pname):
+                continue
+            if norm_focus_bbs is not None and not (_in_focus_parts(pname) or _in_focus_parts(occ_name)):
+                bb = rec.get("bbox")
+                if bb is not None and not _bb_overlaps_focus(bb):
+                    continue
+            _scan_body(rec["body"], pname, is_cots)
+        return custom_cyls, cots_cyls
+
+    # Derive `norm_focus_bbs` from `focus_parts` if caller passed `focus_parts` without `focus_bboxes_cm`
+    def _iter_tree_top_down():
+        root_occs = getattr(root, "occurrences", None)
+        if root_occs is not None and root_occs.count > 0:
+            def _walk(occ, parent_is_cots: bool):
+                if not occ.isVisible or not occ.isLightBulbOn:
+                    return
+                is_cots = parent_is_cots or bool(getattr(occ, "isReferencedComponent", False)) or _has_comp_tag(occ.component, "local_cots_fallback")
+                pname = occ.name if is_cots else occ.component.name
+                if norm_focus_bbs is not None and not (_in_focus_parts(pname) or _in_focus_parts(occ.name)):
+                    occ_bb_raw = getattr(occ, "boundingBox", None)
+                    if occ_bb_raw is not None:
+                        try:
+                            if not _bb_overlaps_focus(_bbox_tuple(occ_bb_raw)):
+                                return
+                        except Exception:
+                            pass
+                yield occ, is_cots, pname
+                children = getattr(occ, "childOccurrences", None)
+                if children is not None:
+                    for ci in range(children.count):
+                        yield from _walk(children.item(ci), is_cots)
+
+            for oi in range(root_occs.count):
+                yield from _walk(root_occs.item(oi), False)
+            return
+
+        all_occs = getattr(root, "allOccurrences", None)
+        if all_occs is not None:
+            for oi in range(all_occs.count):
+                occ = all_occs.item(oi)
+                if not occ.isVisible or not occ.isLightBulbOn:
+                    continue
+                is_cots = _is_cots_occ(occ)
+                pname = occ.name if is_cots else occ.component.name
+                if norm_focus_bbs is not None and not (_in_focus_parts(pname) or _in_focus_parts(occ.name)):
+                    occ_bb_raw = getattr(occ, "boundingBox", None)
+                    if occ_bb_raw is not None:
+                        try:
+                            if not _bb_overlaps_focus(_bbox_tuple(occ_bb_raw)):
+                                continue
+                        except Exception:
+                            pass
+                yield occ, is_cots, pname
+
+    if norm_focus_bbs is None and focus_parts_set is not None:
+        derived = []
+        for occ, _is_cots, pname in _iter_tree_top_down():
+            if _in_focus_parts(pname) or _in_focus_parts(occ.name):
+                occ_bb_raw = getattr(occ, "boundingBox", None)
+                if occ_bb_raw is not None:
+                    try:
+                        derived.append(_bbox_tuple(occ_bb_raw))
+                        continue
+                    except Exception:
+                        pass
+                for bi in range(occ.bRepBodies.count):
+                    b = occ.bRepBodies.item(bi)
+                    if b.isSolid and b.isVisible:
+                        derived.append(_bbox_tuple(b.boundingBox))
+        if derived:
+            norm_focus_bbs = derived
+
+    for occ, is_cots, pname in _iter_tree_top_down():
         if is_cots and not HARDWARE_LEAF_RE.search(pname):
             continue
+        is_focus = _in_focus_parts(pname) or _in_focus_parts(occ.name)
         for bi in range(occ.bRepBodies.count):
             b = occ.bRepBodies.item(bi)
-            if b.isSolid and b.isVisible:
-                _scan_body(b, pname, is_cots)
+            if not (b.isSolid and b.isVisible):
+                continue
+            if norm_focus_bbs is not None and not is_focus:
+                try:
+                    if not _bb_overlaps_focus(_bbox_tuple(b.boundingBox)):
+                        continue
+                except Exception:
+                    pass
+            _scan_body(b, pname, is_cots)
     return custom_cyls, cots_cyls
 
 
@@ -1710,13 +2256,12 @@ def audit(
             if mname == "Steel":
                 report["unassigned_default_material"].append(comp.name)
 
-    # Walk ALL visible custom occurrences (including nested) to enforce `brief["parts"][p]["material"]`
+    # Walk ALL visible custom occurrences top-down (pruning linked COTS subtrees) to enforce `brief["parts"][p]["material"]`
     if brief and brief.get("parts"):
         seen_mat_comps = set()
         brief_parts = brief.get("parts", {})
-        for oi in range(root.allOccurrences.count):
-            occ = root.allOccurrences.item(oi)
-            if _is_cots_occ(occ) or not occ.isVisible or not occ.isLightBulbOn or occ.bRepBodies.count == 0:
+        for occ in _walk_custom_occs(root, visible_only=True):
+            if occ.bRepBodies.count == 0:
                 continue
             comp = occ.component
             cname = comp.name
@@ -1962,9 +2507,9 @@ def audit(
     report["verified_hardware_fits_count"] = verified_fits
     report["suspicious_fit_candidates"] = suspicious_fits
 
-    # Coaxial alignment matrix across custom bores & COTS fasteners
+    # Coaxial alignment matrix across custom bores & COTS fasteners (reusing already-collected `records`)
     try:
-        c_cyls, hw_cyls = _collect_live_cylinders_for_coaxial(root)
+        c_cyls, hw_cyls = _collect_live_cylinders_for_coaxial(root, body_records=records)
         report["coaxial_alignment"] = build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
     except Exception:
         report["coaxial_alignment"] = None
@@ -1972,7 +2517,7 @@ def audit(
     clr_checks, clr_violations = _evaluate_brief_clearances(root, brief)
     report["clearance_checks"] = clr_checks
     report["clearance_violations"] = clr_violations
-    report["dfm_findings"] = _static_dfm_scan(root, brief)
+    report["dfm_findings"] = _static_dfm_scan(root, brief, body_records=records)
 
     # 4. Harmonized FAIL gates (both structured `failures` with remediation + summary `fail_reasons`)
     fr = report["fail_reasons"]
@@ -2284,4 +2829,4 @@ def run(_context: str = "", detailed: bool = False):
         print(json.dumps({"error": "Active document is not a Fusion Design"}))
         return
     out = audit(design, detailed=detailed)
-    print(json.dumps(out, indent=2))
+    print(json.dumps(out, separators=(",", ":")))

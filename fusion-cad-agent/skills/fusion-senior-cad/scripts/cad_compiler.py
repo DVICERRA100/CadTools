@@ -307,7 +307,9 @@ def compile_part(
 
     occ = spec.get("existing_occ")
     created_new_occ = occ is None
-    if occ is None:
+    if isinstance(occ, str):
+        occ = sdk.find_occ(root, occ, strict=True)
+    elif occ is None:
         occ = sdk.create_component(root, name)
     comp = occ.component
     ctx: Dict[str, Any] = {"occ": occ, "comp": comp, "design": design, "root": root, "features": {}}
@@ -321,6 +323,13 @@ def compile_part(
             if b.isSolid and b.isVisible:
                 return b
         return None
+
+    def _describe_comp_bodies() -> str:
+        avail = []
+        for i in range(comp.bRepBodies.count):
+            b = comp.bRepBodies.item(i)
+            avail.append(f"{getattr(b, 'name', '?')}(solid={getattr(b, 'isSolid', '?')},vis={getattr(b, 'isVisible', '?')})")
+        return f"Available bodies in '{comp.name}' ({len(avail)}): {avail[:10]}"
 
     for idx, op_spec in enumerate(spec.get("ops", [])):
         op_name = str(op_spec.get("name") or f"op_{idx + 1}")
@@ -351,7 +360,9 @@ def compile_part(
                     p_bodies = op_spec.get("participant_bodies")
                     if p_bodies is None and str(op_kind).lower() == "cut":
                         if b_cur is None:
-                            raise RuntimeError(f"compile_part op '{op_name}': cut extrude requires an existing solid body.")
+                            raise RuntimeError(
+                                f"compile_part op '{op_name}': cut extrude requires an existing solid body. {_describe_comp_bodies()}"
+                            )
                         p_bodies = [b_cur]
                     feat = sdk.extrude_distance(
                         comp,
@@ -368,7 +379,9 @@ def compile_part(
                 elif kind in ("holes", "counterbored_holes", "tapped_holes"):
                     b = _primary_body()
                     if b is None and op_spec.get("participant_bodies") is None:
-                        raise RuntimeError(f"compile_part op '{op_name}': '{kind}' requires an existing solid body.")
+                        raise RuntimeError(
+                            f"compile_part op '{op_name}': '{kind}' requires an existing solid body. {_describe_comp_bodies()}"
+                        )
                     face = op_spec.get("face")
                     if face is None and b is not None:
                         face = sdk.find_planar_face(
@@ -381,6 +394,7 @@ def compile_part(
                     pts = sdk.add_hole_points(sk, op_spec["points"], design=design)
                     sdk.finish_sketch(sk)
                     p_bodies = op_spec.get("participant_bodies") or ([b] if b is not None else None)
+                    drill_dir = op_spec.get("drill_dir_xyz")
                     if kind == "holes":
                         feat = sdk.add_simple_holes(
                             comp,
@@ -388,6 +402,7 @@ def compile_part(
                             op_spec["dia"],
                             depth_expr=op_spec.get("depth"),
                             participant_bodies=p_bodies,
+                            drill_dir_xyz=drill_dir,
                             name=op_name,
                         )
                     elif kind == "counterbored_holes":
@@ -399,6 +414,8 @@ def compile_part(
                             op_spec["cb_depth"],
                             depth_expr=op_spec.get("depth"),
                             participant_bodies=p_bodies,
+                            drill_dir_xyz=drill_dir,
+                            screw_head_od_mm=op_spec.get("screw_head_od_mm"),
                             name=op_name,
                         )
                     else:
@@ -410,11 +427,16 @@ def compile_part(
                             thread_class=op_spec.get("thread_class", "6H"),
                             is_modeled=bool(op_spec.get("is_modeled", False)),
                             participant_bodies=p_bodies,
+                            drill_dir_xyz=drill_dir,
                             name=op_name,
                         )
                     ctx["features"][op_name] = feat
                 elif kind == "fillet":
                     b = _primary_body()
+                    if b is None and callable(op_spec.get("edges_fn")):
+                        raise RuntimeError(
+                            f"compile_part op '{op_name}': 'fillet' requires an existing solid body. {_describe_comp_bodies()}"
+                        )
                     edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
                     feat = sdk.apply_fillet(
                         comp,
@@ -427,6 +449,10 @@ def compile_part(
                     ctx["features"][op_name] = feat
                 elif kind == "chamfer":
                     b = _primary_body()
+                    if b is None and callable(op_spec.get("edges_fn")):
+                        raise RuntimeError(
+                            f"compile_part op '{op_name}': 'chamfer' requires an existing solid body. {_describe_comp_bodies()}"
+                        )
                     edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
                     feat = sdk.apply_chamfer(
                         comp,
@@ -483,17 +509,28 @@ def compile_part(
             except Exception as exc:
                 bbox_err = str(exc)
 
-    # Collapse timeline group whenever >= 2 timeline items were created
+    # Only collapse into a finalized TimelineGroup when all ops succeeded (avoid partial-commit group traps!).
+    # When retrying/appending onto an existing_occ, pass merge_existing=True to merge cleanly into the prior group.
     tl_end = int(design.timeline.count) - 1
     grouped = False
     group_error = None
-    if tl_end - tl_start >= 1:
-        try:
-            sdk.safe_group_timeline(design, tl_start, tl_end, group_name, collapse=True)
-            grouped = True
-        except Exception as exc:
-            grouped = False
-            group_error = str(exc)
+    if failed_op is None:
+        if not created_new_occ and tl_end >= tl_start:
+            try:
+                grp = sdk.safe_group_timeline(
+                    design, tl_start, tl_end, group_name, collapse=True, merge_existing=True
+                )
+                grouped = grp is not None
+            except Exception as exc:
+                grouped = False
+                group_error = str(exc)
+        elif tl_end - tl_start >= 1:
+            try:
+                grp = sdk.safe_group_timeline(design, tl_start, tl_end, group_name, collapse=True)
+                grouped = grp is not None
+            except Exception as exc:
+                grouped = False
+                group_error = str(exc)
 
     # Inline shift-left per-part micro-gate when all ops succeeded
     gate_res = None
@@ -671,40 +708,91 @@ def rig_joints_from_packet(
             or occ_lookup.get(str(mapped).rsplit("+", 1)[-1].split(":")[0])
         )
 
+    # Pre-index joint origins per occurrence so bore-edge scanning skips far-away edges BEFORE `e.geometry`
+    # and caches circular edges per occurrence across multiple joints!
+    kin_joints = list(packet.get("kinematic_joints", []))
+    origins_by_occ: Dict[int, List[Tuple[float, float, float]]] = {}
+    for jspec in kin_joints:
+        orig = jspec.get("origin_mm")
+        if not orig or len(orig) < 3:
+            continue
+        pt_mm = (float(orig[0]), float(orig[1]), float(orig[2]))
+        for raw_key in (jspec.get("occ_one") or jspec.get("occ1") or "", jspec.get("occ_two") or jspec.get("occ2") or ""):
+            o_res = _resolve_occ(raw_key)
+            if o_res is not None:
+                origins_by_occ.setdefault(id(o_res), []).append(pt_mm)
+
+    circle_edge_cache: Dict[int, List[Tuple[Any, Tuple[float, float, float], Tuple[float, float, float]]]] = {}
+    max_d_mm = float(max_bore_dist_mm)
+    max_d_pad2 = (max_d_mm + 0.05) ** 2
+
+    def _get_occ_circle_edges(occ):
+        okey = id(occ)
+        if okey in circle_edge_cache:
+            return circle_edge_cache[okey]
+        circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
+        target_origins = origins_by_occ.get(okey)
+        cached: List[Tuple[Any, Tuple[float, float, float], Tuple[float, float, float]]] = []
+        for bi in range(occ.bRepBodies.count):
+            b = occ.bRepBodies.item(bi)
+            for ei in range(b.edges.count):
+                e = b.edges.item(ei)
+                # 1. Cheap length check BEFORE e.geometry
+                elen = getattr(e, "length", None)
+                if elen is not None and elen <= 1e-6:
+                    continue
+                # 2. Cheap boundingBox proximity pre-filter BEFORE e.geometry:
+                #    a circle's center always lies inside its AABB, so dist(origin, AABB) <= dist(origin, center)!
+                bb = getattr(e, "boundingBox", None)
+                if bb is not None and target_origins:
+                    near_any = False
+                    min_x, min_y, min_z = bb.minPoint.x * 10.0, bb.minPoint.y * 10.0, bb.minPoint.z * 10.0
+                    max_x, max_y, max_z = bb.maxPoint.x * 10.0, bb.maxPoint.y * 10.0, bb.maxPoint.z * 10.0
+                    for ox, oy, oz in target_origins:
+                        dx = max(0.0, max(min_x - ox, ox - max_x))
+                        dy = max(0.0, max(min_y - oy, oy - max_y))
+                        dz = max(0.0, max(min_z - oz, oz - max_z))
+                        if dx * dx + dy * dy + dz * dz <= max_d_pad2:
+                            near_any = True
+                            break
+                    if not near_any:
+                        continue
+                g = e.geometry
+                if g is None or g.curveType != circle_type:
+                    continue
+                c3 = adsk.core.Circle3D.cast(g)
+                n = c3.normal
+                ctr = c3.center
+                cached.append((
+                    e,
+                    (ctr.x * 10.0, ctr.y * 10.0, ctr.z * 10.0),
+                    (n.x, n.y, n.z),
+                ))
+        circle_edge_cache[okey] = cached
+        return cached
+
     def _find_bore_edge(occ, origin_mm: Sequence[float], axis_xyz: Sequence[float]):
         ax = (float(axis_xyz[0]), float(axis_xyz[1]), float(axis_xyz[2]))
         alen = math.sqrt(ax[0] ** 2 + ax[1] ** 2 + ax[2] ** 2) or 1.0
         u = (ax[0] / alen, ax[1] / alen, ax[2] / alen)
         best_e = None
         best_d = 1e9
-        circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
-        for bi in range(occ.bRepBodies.count):
-            b = occ.bRepBodies.item(bi)
-            for ei in range(b.edges.count):
-                e = b.edges.item(ei)
-                g = e.geometry
-                if g is None or g.curveType != circle_type:
-                    continue
-                c3 = adsk.core.Circle3D.cast(g)
-                n = c3.normal
-                if abs(n.x * u[0] + n.y * u[1] + n.z * u[2]) < 0.98:
-                    continue
-                ctr = c3.center
-                d = math.sqrt(
-                    (ctr.x * 10.0 - origin_mm[0]) ** 2
-                    + (ctr.y * 10.0 - origin_mm[1]) ** 2
-                    + (ctr.z * 10.0 - origin_mm[2]) ** 2
-                )
-                if d < best_d:
-                    best_d = d
-                    best_e = e
-        if best_d > float(max_bore_dist_mm):
+        ox, oy, oz = float(origin_mm[0]), float(origin_mm[1]), float(origin_mm[2])
+        for e, (cx, cy, cz), (nx, ny, nz) in _get_occ_circle_edges(occ):
+            if abs(nx * u[0] + ny * u[1] + nz * u[2]) < 0.98:
+                continue
+            d = math.sqrt((cx - ox) ** 2 + (cy - oy) ** 2 + (cz - oz) ** 2)
+            if d < best_d:
+                best_d = d
+                best_e = e
+        if best_d > max_d_mm:
             return None, best_d
         return best_e, best_d
 
+    avail_occ_sample = sorted({o.name for o in occ_lookup.values()})[:15]
     created = []
     skipped = []
-    for jspec in packet.get("kinematic_joints", []):
+    for jspec in kin_joints:
         mtype_raw = str(jspec.get("motion") or jspec.get("motion_type") or "").lower()
         if "revolute" in mtype_raw:
             motion = "revolute"
@@ -719,7 +807,13 @@ def rig_joints_from_packet(
         o1 = _resolve_occ(raw_o1)
         o2 = _resolve_occ(raw_o2)
         if o1 is None or o2 is None:
-            skipped.append({"joint": jspec.get("name"), "reason": "unresolved_occurrence", "occ_one": raw_o1, "occ_two": raw_o2})
+            skipped.append({
+                "joint": jspec.get("name"),
+                "reason": "unresolved_occurrence",
+                "occ_one": raw_o1,
+                "occ_two": raw_o2,
+                "available_occurrences": avail_occ_sample,
+            })
             continue
         pivot_edge = None
         if motion in ("revolute", "cylindrical"):
@@ -762,4 +856,188 @@ def rig_joints_from_packet(
         "skipped": skipped,
         "grouped": grouped,
         "created": created,
+    }
+
+
+def compile_parts(
+    root,
+    part_specs: Sequence[dict],
+    *,
+    packet_path: Optional[str] = None,
+    verify_each: bool = True,
+    stop_on_fail: bool = False,
+    **kwargs,
+) -> dict:
+    """
+    Batched Multi-Part Compiler: compiles a sequence of `part_specs` in ONE transactional call,
+    isolating each part inside `sdk.checkpoint()` so earlier passing parts are never lost if a
+    later part fails or raises an unhandled exception.
+    """
+    import cad_sdk as sdk
+
+    t0 = time.perf_counter()
+    design = root.parentDesign
+    waived_regions = kwargs.get("waived_regions")
+    passed: List[str] = []
+    failed: List[str] = []
+    results: List[dict] = []
+
+    for idx, spec in enumerate(part_specs):
+        pname = str(spec.get("name") or f"part_{idx + 1}")
+        part_res: Optional[dict] = None
+        with sdk.checkpoint(design, f"part:{pname}", rollback_on_error=True, reraise=False) as cp:
+            part_res = compile_part(
+                root,
+                spec,
+                packet_path=spec.get("packet_path", packet_path),
+                verify=bool(spec.get("verify", verify_each)),
+                waived_regions=spec.get("waived_regions", waived_regions),
+            )
+        if not cp.ok or part_res is None:
+            part_res = {
+                "verdict": "FAIL",
+                "part": pname,
+                "error": cp.error,
+                "rolled_back_count": cp.rolled_back_count,
+            }
+        results.append(part_res)
+        if part_res.get("verdict") == "PASS":
+            passed.append(pname)
+        else:
+            failed.append(pname)
+            if stop_on_fail:
+                break
+
+    return {
+        "verdict": "PASS" if not failed else "FAIL",
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "total": len(part_specs),
+        "passed_count": len(passed),
+        "failed_count": len(failed),
+        "passed": passed,
+        "failed": failed,
+        "results": results,
+    }
+
+
+def assemble_from_packet(
+    root,
+    packet_or_path,
+    *,
+    rehydrate: bool = True,
+    anchor: bool = True,
+    rig_joints: bool = True,
+    sweep: bool = True,
+    sweep_deltas_deg: Optional[Sequence[float]] = None,
+    **kwargs,
+) -> dict:
+    """
+    1-Call Transactional Assembly Finalizer:
+    Chains `rehydrate_cots_manifest` -> `anchor_rehydrated_cots` -> `rig_joints_from_packet` ->
+    `run_kinematic_sweep` inside nested `sdk.checkpoint()` blocks so any failing stage rolls
+    back ONLY its own timeline additions while preserving all earlier completed stages.
+    """
+    import cad_sdk as sdk
+
+    t0 = time.perf_counter()
+    if isinstance(packet_or_path, str):
+        with open(packet_or_path, "r", encoding="utf-8") as fh:
+            packet = json.load(fh)
+    else:
+        packet = packet_or_path or {}
+
+    design = root.parentDesign
+    errors: List[dict] = []
+    rehydrated_occs: List[Any] = []
+
+    # 1. Rehydrate linked COTS manifest
+    rehydrate_res: dict = {"status": "SKIPPED"}
+    rehydrate_failed = False
+    if rehydrate and packet.get("cots_manifest"):
+        rehydrate_kw = {}
+        for k in ("filter_fn", "pose_overrides", "skip_occurrences", "resolve_data_file", "pose_tol_mm", "pose_tol_deg"):
+            if k in kwargs:
+                rehydrate_kw[k] = kwargs[k]
+        with sdk.checkpoint(design, "assemble:rehydrate", rollback_on_error=True, reraise=False) as cp_r:
+            raw_r = sdk.rehydrate_cots_manifest(root, packet["cots_manifest"], **rehydrate_kw)
+            rehydrated_occs = list(raw_r.get("occurrences", []))
+            rehydrate_res = {
+                "status": "PASS",
+                "inserted_count": raw_r.get("inserted_count", 0),
+                "unlinked_local_count": raw_r.get("unlinked_local_count", 0),
+                "skipped_count": raw_r.get("skipped_count", 0),
+                "occurrence_names": [getattr(o, "name", str(o)) for o in rehydrated_occs],
+            }
+        if not cp_r.ok:
+            rehydrate_failed = True
+            rehydrate_res = {"status": "FAIL", "error": cp_r.error, "rolled_back_count": cp_r.rolled_back_count}
+            errors.append({"stage": "rehydrate", "error": cp_r.error})
+
+    # 2. Anchor COTS fasteners/hardware with zero-displacement AsBuilt Rigid joints
+    anchor_res: dict = {"status": "SKIPPED"}
+    if anchor and not rehydrate_failed:
+        cots_occs = rehydrated_occs
+        if not cots_occs and hasattr(root, "occurrences"):
+            cots_occs = [
+                root.occurrences.item(i)
+                for i in range(root.occurrences.count)
+                if getattr(root.occurrences.item(i), "isVisible", True)
+                and getattr(root.occurrences.item(i), "isLightBulbOn", True)
+                and is_cots_occ(root.occurrences.item(i))
+            ]
+        if cots_occs:
+            with sdk.checkpoint(design, "assemble:anchor", rollback_on_error=True, reraise=False) as cp_a:
+                raw_a = anchor_rehydrated_cots(
+                    root,
+                    cots_occs,
+                    host_map=kwargs.get("host_map"),
+                    packet=packet,
+                    group_name=kwargs.get("fastener_group_name", "Assembly Fasteners"),
+                )
+                anchor_res = {"status": "PASS", **raw_a}
+            if not cp_a.ok:
+                anchor_res = {"status": "FAIL", "error": cp_a.error, "rolled_back_count": cp_a.rolled_back_count}
+                errors.append({"stage": "anchor", "error": cp_a.error})
+
+    # 3. Rig packet-driven kinematic joints
+    rig_res: dict = {"status": "SKIPPED"}
+    rig_failed = False
+    if rig_joints and packet.get("kinematic_joints"):
+        with sdk.checkpoint(design, "assemble:rig_joints", rollback_on_error=True, reraise=False) as cp_j:
+            raw_j = rig_joints_from_packet(
+                root,
+                packet,
+                occ_name_map=kwargs.get("occ_name_map"),
+                group_name=kwargs.get("joints_group_name", "Assembly Joints"),
+                max_bore_dist_mm=kwargs.get("max_bore_dist_mm", 1.0),
+            )
+            rig_res = {"status": "PASS", **raw_j}
+        if not cp_j.ok:
+            rig_failed = True
+            rig_res = {"status": "FAIL", "error": cp_j.error, "rolled_back_count": cp_j.rolled_back_count}
+            errors.append({"stage": "rig_joints", "error": cp_j.error})
+
+    # 4. Moving-only kinematic sweep
+    sweep_res: dict = {"status": "SKIPPED", "poses": []}
+    if sweep and not rig_failed:
+        with sdk.checkpoint(design, "assemble:sweep", rollback_on_error=False, reraise=False) as cp_s:
+            sweep_res = sdk.run_kinematic_sweep(
+                design,
+                deltas_deg=sweep_deltas_deg,
+                check_fn=kwargs.get("sweep_check_fn"),
+            )
+        if not cp_s.ok:
+            sweep_res = {"status": "FAIL", "error": cp_s.error}
+            errors.append({"stage": "sweep", "error": cp_s.error})
+        elif isinstance(sweep_res, dict) and sweep_res.get("status") == "FAIL":
+            errors.append({"stage": "sweep", "error": sweep_res.get("reason") or "kinematic_sweep_failed"})
+
+    return {
+        "verdict": "PASS" if not errors else "FAIL",
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+        "rehydrate": rehydrate_res,
+        "anchor": anchor_res,
+        "rig_joints": rig_res,
+        "sweep": sweep_res,
+        "errors": errors,
     }

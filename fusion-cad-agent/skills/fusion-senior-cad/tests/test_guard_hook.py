@@ -179,6 +179,206 @@ class TestFusionCadGuardHook(unittest.TestCase):
         )
         self.assertEqual(self.guard.lint_fusion_script(src), [])
 
+    def test_readonly_collection_iteration_and_list_probes(self):
+        allowed = (
+            (
+                "readonly_for_loop",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    for f in comp.features.filletFeatures:\n"
+                "        names.append(f.name)\n",
+            ),
+            (
+                "readonly_list_call",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    fillets = list(comp.features.filletFeatures)\n"
+                "    n = len(fillets)\n",
+            ),
+            (
+                "readonly_list_comp",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    names = [f.name for f in comp.features.chamferFeatures]\n",
+            ),
+        )
+        for label, src in allowed:
+            with self.subTest(allowed=label):
+                self.assertEqual(self.guard.lint_fusion_script(src), [], f"False block on {label}")
+
+        blocked = (
+            (
+                "mutating_add_inside_for_loop",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    for f in comp.features.filletFeatures:\n"
+                "        comp.features.filletFeatures.add(inp)\n",
+            ),
+            (
+                "mutating_delete_on_loop_item",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    for f in comp.features.filletFeatures:\n"
+                "        f.deleteMe()\n",
+            ),
+            (
+                "mutating_create_input_inside_loop",
+                "import cad_sdk as sdk\n"
+                "with sdk.stage('id'):\n"
+                "    for c in list(comp.features.chamferFeatures):\n"
+                "        c.deleteMe()\n",
+            ),
+        )
+        for label, src in blocked:
+            with self.subTest(blocked=label):
+                self.assertGreater(len(self.guard.lint_fusion_script(src)), 0, f"Failed to block {label}")
+
+    def test_nondoc_suffix_save_close_allowed_and_doc_or_saveAs_blocked(self):
+        allowed_src = (
+            "import cad_sdk as sdk\n"
+            "with sdk.stage('id'):\n"
+            "    out_img.save('/tmp/x.png')\n"
+            "    canvas.save('/tmp/y.jpg')\n"
+            "    json_file.close()\n"
+            "    sheet_png.save('/tmp/z.png')\n"
+            "    report_csv.close()\n"
+            "    log_fh.close()\n"
+        )
+        self.assertEqual(self.guard.lint_fusion_script(allowed_src), [])
+
+        blocked = (
+            ("doc_save", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    doc.save('x')\n"),
+            ("active_doc_close", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    app.activeDocument.close(False)\n"),
+            ("generic_saveAs", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    x.saveAs('foo', folder)\n"),
+            ("nondoc_name_saveAs", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    out_img.saveAs('foo', folder)\n"),
+            ("tainted_nondoc_suffix", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    out_img = app.activeDocument\n    out_img.save('boom')\n"),
+            ("doc_prefix_with_file_suffix", "import cad_sdk as sdk\nwith sdk.stage('id'):\n    doc_file.save('boom')\n"),
+        )
+        for label, src in blocked:
+            with self.subTest(blocked=label):
+                self.assertGreater(len(self.guard.lint_fusion_script(src)), 0, f"Failed to block {label}")
+
+    def test_cad_job_loader_valid_invalid_traversal_symlink_missing_and_smuggling(self):
+        import os
+        import tempfile
+        import uuid
+
+        jobs_dir = "/tmp/cad_jobs"
+        os.makedirs(jobs_dir, exist_ok=True)
+        tag = uuid.uuid4().hex[:10]
+        clean_job = os.path.join(jobs_dir, f"test_clean_{tag}.py")
+        dirty_job = os.path.join(jobs_dir, f"test_dirty_{tag}.py")
+        chained_job = os.path.join(jobs_dir, f"test_chain_{tag}.py")
+        non_py_job = os.path.join(jobs_dir, f"test_bad_{tag}.txt")
+        symlink_job = os.path.join(jobs_dir, f"test_sym_{tag}.py")
+
+        def _loader(path: str) -> str:
+            return (
+                "import runpy\n"
+                "def run(_context: str):\n"
+                f"    runpy.run_path({path!r})['run'](_context)\n"
+            )
+
+        with tempfile.TemporaryDirectory() as outside_dir:
+            outside_py = os.path.join(outside_dir, "escaped.py")
+            with open(outside_py, "w", encoding="utf-8") as fh:
+                fh.write("import cad_sdk as sdk\ndef run(_context):\n    with sdk.stage('cid-1'):\n        pass\n")
+
+            try:
+                with open(clean_job, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "import cad_sdk as sdk\n"
+                        "def run(_context: str):\n"
+                        "    with sdk.stage('cid-1') as (doc, des, root):\n"
+                        "        sdk.extrude_distance(root, prof, '10 mm')\n"
+                    )
+                with open(dirty_job, "w", encoding="utf-8") as fh:
+                    fh.write(
+                        "import cad_sdk as sdk\n"
+                        "def run(_context: str):\n"
+                        "    with sdk.stage('cid-1'):\n"
+                        "        comp.features.filletFeatures.add(inp)\n"
+                    )
+                with open(chained_job, "w", encoding="utf-8") as fh:
+                    fh.write(_loader(clean_job))
+                with open(non_py_job, "w", encoding="utf-8") as fh:
+                    fh.write("import cad_sdk as sdk\nwith sdk.stage('cid-1'):\n    pass\n")
+                os.symlink(outside_py, symlink_job)
+
+                # 1. Valid job loader with clean file -> PASS
+                res_ok = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(clean_job)))
+                self.assertEqual(res_ok["permission"], "allow", res_ok)
+
+                # 2. Valid job loader with forbidden Fusion API inside job file -> BLOCK (citing job path)
+                res_dirty = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(dirty_job)))
+                self.assertEqual(res_dirty["permission"], "deny")
+                self.assertIn(dirty_job, res_dirty["agent_message"])
+                self.assertIn("apply_fillet", res_dirty["agent_message"])
+
+                # 3. Path traversal /tmp/cad_jobs/../etc/passwd.py -> BLOCK
+                res_trav = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader("/tmp/cad_jobs/../etc/passwd.py")))
+                self.assertEqual(res_trav["permission"], "deny")
+                self.assertIn("escapes", res_trav["agent_message"])
+
+                # 4. Symlink escaping /tmp/cad_jobs -> BLOCK
+                res_sym = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(symlink_job)))
+                self.assertEqual(res_sym["permission"], "deny")
+                self.assertIn("escapes", res_sym["agent_message"])
+
+                # 5. Missing job file -> BLOCK
+                missing_path = os.path.join(jobs_dir, f"does_not_exist_{tag}.py")
+                res_miss = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(missing_path)))
+                self.assertEqual(res_miss["permission"], "deny")
+                self.assertIn(missing_path, res_miss["agent_message"])
+
+                # 6. Non-.py file inside /tmp/cad_jobs -> BLOCK
+                res_nonpy = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(non_py_job)))
+                self.assertEqual(res_nonpy["permission"], "deny")
+
+                # 7. Chained loader inside job file -> BLOCK
+                res_chain = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader(chained_job)))
+                self.assertEqual(res_chain["permission"], "deny")
+
+                # 8. Arbitrary exec / eval / runpy outside /tmp/cad_jobs -> BLOCK
+                for label, bad_src in (
+                    ("exec_outside", "import cad_sdk as sdk\nwith sdk.stage('c'):\n    exec(open('/tmp/x.py').read())\n"),
+                    ("eval_outside", "import cad_sdk as sdk\nwith sdk.stage('c'):\n    eval('1+1')\n"),
+                    ("builtins_exec_alias", "import builtins as b, cad_sdk as sdk\nwith sdk.stage('c'):\n    b.exec('pass')\n"),
+                    ("runpy_outside_loader", f"import runpy, cad_sdk as sdk\nwith sdk.stage('c'):\n    runpy.run_path({outside_py!r})\n"),
+                    ("from_runpy_import", f"from runpy import run_path\nimport cad_sdk as sdk\nwith sdk.stage('c'):\n    run_path({clean_job!r})\n"),
+                ):
+                    with self.subTest(arbitrary_exec=label):
+                        res_arb = _helpers.run_hook_cli(_helpers.mcp_script_payload(bad_src))
+                        self.assertEqual(res_arb["permission"], "deny", f"Failed to block {label}")
+
+                # 9. Smuggling forbidden statements alongside the loader -> BLOCK
+                smuggled_cases = (
+                    (
+                        "extra_stmt_in_run",
+                        "import runpy\n"
+                        "def run(_context: str):\n"
+                        "    comp.features.filletFeatures.add(inp)\n"
+                        f"    runpy.run_path({clean_job!r})['run'](_context)\n",
+                    ),
+                    (
+                        "extra_top_level_stmt",
+                        "import runpy\n"
+                        "x = comp.features.baseFeatures.add()\n"
+                        "def run(_context: str):\n"
+                        f"    runpy.run_path({clean_job!r})['run'](_context)\n",
+                    ),
+                )
+                for label, smug_src in smuggled_cases:
+                    with self.subTest(smuggling=label):
+                        res_smug = _helpers.run_hook_cli(_helpers.mcp_script_payload(smug_src))
+                        self.assertEqual(res_smug["permission"], "deny", f"Failed to block {label}")
+            finally:
+                for p in (clean_job, dirty_job, chained_job, non_py_job, symlink_job):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
+
 
 if __name__ == "__main__":
     unittest.main()

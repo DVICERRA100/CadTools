@@ -26,7 +26,7 @@ import math
 import os
 import re
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from _cg_render import scan_rgba_diff_heatmap as _scan_rgba_diff_heatmap
@@ -42,6 +42,7 @@ from _geom_math import (
     matrix_pose_delta as _matrix_delta,
     restore_ui_glyphs as _restore_ui_glyphs,
     suppress_ui_glyphs as _suppress_ui_glyphs,
+    walk_custom_occs as _walk_custom_occs,
 )
 
 try:
@@ -61,6 +62,45 @@ SURFACE_TYPE_NAMES = {
     6: "EllipticalCone",
     7: "Nurbs",
 }
+
+_SMT_CACHE_MAX = 4
+_SMT_CACHE: "OrderedDict[Tuple[str, int, int], Tuple]" = OrderedDict()
+
+
+def _load_smt_bodies_cached(tbm, smt_path: str) -> tuple:
+    """
+    Bounded in-process LRU cache (<= 4 files) for `tbm.createFromFile(smt_path)`.
+    Keyed by `(abspath, st_mtime_ns, st_size)`. Probes `tb.isValid` on hit and reloads
+    transparently if any cached transient body became invalid.
+    CRITICAL: Returned transient bodies are shared — callers MUST `tbm.copy(tb)` before
+    calling `tbm.transform()` or `tbm.booleanOperation()`!
+    """
+    abs_path = os.path.abspath(smt_path)
+    st = os.stat(abs_path)
+    key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
+    cached = _SMT_CACHE.get(key)
+    if cached is not None:
+        valid = False
+        try:
+            valid = all(bool(getattr(tb, "isValid", True)) for tb in cached)
+        except Exception:
+            valid = False
+        if valid:
+            _SMT_CACHE.move_to_end(key)
+            return cached
+        _SMT_CACHE.pop(key, None)
+
+    loaded = tbm.createFromFile(smt_path)
+    if hasattr(loaded, "count") and hasattr(loaded, "item"):
+        bodies = tuple(loaded.item(i) for i in range(int(loaded.count)))
+    else:
+        bodies = tuple(loaded)
+
+    _SMT_CACHE[key] = bodies
+    _SMT_CACHE.move_to_end(key)
+    while len(_SMT_CACHE) > _SMT_CACHE_MAX:
+        _SMT_CACHE.popitem(last=False)
+    return bodies
 
 
 # ---------------------------------------------------------------------------
@@ -365,11 +405,14 @@ def bidirectional_point_hausdorff_mm(pts_a: Sequence[Sequence[float]], pts_b: Se
 # Fusion B-Rep & Assembly Extraction Helpers (Read-Only Safe!)
 # ---------------------------------------------------------------------------
 
-def _body_bbox_mm(body) -> List[float]:
-    try:
-        bb = body.preciseBoundingBox
-    except Exception:
+def _body_bbox_mm(body, *, fast: bool = False) -> List[float]:
+    if fast:
         bb = body.boundingBox
+    else:
+        try:
+            bb = body.preciseBoundingBox
+        except Exception:
+            bb = body.boundingBox
     return [
         round(bb.minPoint.x * 10.0, 4),
         round(bb.minPoint.y * 10.0, 4),
@@ -495,11 +538,19 @@ def _extract_body_feature_points_mm(body) -> List[Tuple[float, float, float]]:
     for ei in range(edges.count):
         e = edges.item(ei)
         try:
+            geom = getattr(e, "geometry", None)
+            is_line = geom is not None and getattr(geom, "curveType", -1) == 0
+            if is_line:
+                sv = getattr(e, "startVertex", None)
+                ev_v = getattr(e, "endVertex", None)
+                if sv is not None and ev_v is not None:
+                    sp = sv.geometry
+                    ep = ev_v.geometry
+                    pts.append(((sp.x + ep.x) * 5.0, (sp.y + ep.y) * 5.0, (sp.z + ep.z) * 5.0))
+                    continue
             ev = e.evaluator
             ok, p0, p1 = ev.getParameterExtents()
             if ok:
-                geom = getattr(e, "geometry", None)
-                is_line = geom is not None and getattr(geom, "curveType", -1) == 0
                 n_samples = 1 if is_line else 8
                 for s in range(1, n_samples + 1):
                     t = p0 + (p1 - p0) * (s / (n_samples + 1.0))
@@ -517,20 +568,25 @@ def _extract_body_feature_points_mm(body) -> List[Tuple[float, float, float]]:
     return pts
 
 
-def _extract_live_body_record(body, comp_name: str, full_path: str, is_visible: bool, is_ref: bool) -> dict:
-    """Capture complete live Tier 0 + Tier 1 + rigid-motion-invariant physical properties BEFORE `.smt` export."""
-    vol_mm3 = round(float(body.volume) * 1000.0, 5)
-    area_mm2 = round(float(body.area) * 100.0, 4)
-    bbox_mm = _body_bbox_mm(body)
-    com_mm = None
-    rog_mm = None
-    mass_g = None
+def _default_phys_accuracy():
+    if adsk is None:
+        return None
+    ca = getattr(getattr(adsk, "fusion", None), "CalculationAccuracy", None)
+    if ca is None:
+        return None
+    return getattr(ca, "MediumCalculationAccuracy", getattr(ca, "VeryHighCalculationAccuracy", None))
+
+
+def _query_body_phys(body, accuracy=None) -> Tuple[Optional[float], Optional[List[float]], Optional[List[float]]]:
+    """Query `(mass_g, com_mm, rog_mm)` from a live Fusion body."""
+    acc = accuracy if accuracy is not None else _default_phys_accuracy()
     try:
-        pp = body.getPhysicalProperties(adsk.fusion.CalculationAccuracy.VeryHighCalculationAccuracy)
+        pp = body.getPhysicalProperties(acc) if acc is not None else body.getPhysicalProperties()
         com = pp.centerOfMass
         com_mm = [round(com.x * 10.0, 4), round(com.y * 10.0, 4), round(com.z * 10.0, 4)]
         mass_kg = float(pp.mass)
         mass_g = round(mass_kg * 1000.0, 4)
+        rog_mm = None
         # CoM-relative principal radii of gyration: sqrt(I_principal / mass) * 10 mm (rigid-motion & density invariant!)
         if mass_kg > 1e-12:
             ok_pm, i1, i2, i3 = pp.getPrincipalMomentsOfInertia()
@@ -540,8 +596,35 @@ def _extract_live_body_record(body, comp_name: str, full_path: str, is_visible: 
                     round(math.sqrt(i2 / mass_kg) * 10.0, 4),
                     round(math.sqrt(i3 / mass_kg) * 10.0, 4),
                 ])
+        return mass_g, com_mm, rog_mm
     except Exception:
-        pass
+        return None, None, None
+
+
+def _extract_live_body_record(
+    body,
+    comp_name: str,
+    full_path: str,
+    is_visible: bool,
+    is_ref: bool,
+    *,
+    include_phys: bool = True,
+    include_tier1: bool = True,
+    accuracy=None,
+    fast_bbox: bool = False,
+    phys_override: Optional[Tuple[Optional[float], Optional[List[float]], Optional[List[float]]]] = None,
+) -> dict:
+    """Capture live Tier 0 + optional Tier 1 + rigid-motion-invariant physical properties BEFORE `.smt` export."""
+    vol_mm3 = round(float(body.volume) * 1000.0, 5)
+    area_mm2 = round(float(body.area) * 100.0, 4)
+    bbox_mm = _body_bbox_mm(body, fast=fast_bbox)
+    com_mm = None
+    rog_mm = None
+    mass_g = None
+    if phys_override is not None:
+        mass_g, com_mm, rog_mm = phys_override
+    elif include_phys:
+        mass_g, com_mm, rog_mm = _query_body_phys(body, accuracy=accuracy)
     mat = getattr(body, "material", None)
     mat_name = mat.name if mat else "None"
     density_g_cm3 = None
@@ -562,17 +645,25 @@ def _extract_live_body_record(body, comp_name: str, full_path: str, is_visible: 
         "bbox_mm": bbox_mm,
         "com_mm": com_mm,
         "radius_of_gyration_mm": rog_mm,
-        "tier1": _body_tier1_signature(body),
+        "tier1": _body_tier1_signature(body) if include_tier1 else {},
     }
 
 
-def _collect_live_custom_and_cots(design):
+def _collect_live_custom_and_cots(
+    design,
+    *,
+    include_phys: bool = True,
+    include_tier1: bool = True,
+    collect_cots: bool = True,
+):
     """
     Walk the live Fusion assembly and partition into:
       - `custom_visible`: list of (live_proxy_body, record_dict)
       - `custom_hidden_ref`: list of (live_proxy_body, record_dict) for REF_/KEEP_OUT_/ENV_/SRF_
       - `custom_hidden_orphan`: list of metadata dicts for non-REF hidden bodies
       - `cots_manifest`: list of dicts (linked external COTS + local_cots_fallback) with URN + 4x4 transform2
+    Caches local `(mass_g, local_com_mm, rog_mm)` per `(comp.entityToken, native_body, material)`
+    across instanced custom occurrences and rigid-transforms CoM by `occ.transform2`.
     """
     import audit_design as _ad
 
@@ -581,29 +672,53 @@ def _collect_live_custom_and_cots(design):
     custom_hidden_ref = []
     custom_hidden_orphan = []
     cots_manifest = []
+    phys_cache: Dict[tuple, Tuple[Optional[float], Optional[List[float]], Optional[List[float]]]] = {}
+    phys_acc = _default_phys_accuracy() if include_phys else None
 
     # O(1) linked document reference lookup by component/document name
     doc_refs = {}
-    try:
-        refs = design.parentDocument.documentReferences
-        for i in range(refs.count):
-            dr = refs.item(i)
-            df = getattr(dr, "referencedDocument", None)
-            dfile = getattr(dr, "dataFile", None)
-            if dfile is not None:
-                doc_refs[dfile.name] = {
-                    "data_file_id": dfile.id,
-                    "version": getattr(dfile, "versionNumber", None),
-                    "name": dfile.name,
-                }
-            if df is not None and getattr(df, "dataFile", None) is not None:
-                doc_refs[df.name] = {
-                    "data_file_id": df.dataFile.id,
-                    "version": getattr(df.dataFile, "versionNumber", None),
-                    "name": df.dataFile.name,
-                }
-    except Exception:
-        pass
+    if collect_cots:
+        try:
+            refs = design.parentDocument.documentReferences
+            for i in range(refs.count):
+                dr = refs.item(i)
+                df = getattr(dr, "referencedDocument", None)
+                dfile = getattr(dr, "dataFile", None)
+                if dfile is not None:
+                    doc_refs[dfile.name] = {
+                        "data_file_id": dfile.id,
+                        "version": getattr(dfile, "versionNumber", None),
+                        "name": dfile.name,
+                    }
+                if df is not None and getattr(df, "dataFile", None) is not None:
+                    doc_refs[df.name] = {
+                        "data_file_id": df.dataFile.id,
+                        "version": getattr(df.dataFile, "versionNumber", None),
+                        "name": df.dataFile.name,
+                    }
+        except Exception:
+            pass
+
+    def _phys_for_occ_body(occ, comp, body, mat_cache_arr):
+        if not include_phys:
+            return None
+        comp_tok = getattr(comp, "entityToken", None)
+        native = getattr(body, "nativeObject", None)
+        if comp_tok and native is not None and mat_cache_arr is not None:
+            mat_obj = getattr(body, "material", None)
+            mat_name = mat_obj.name if mat_obj else "None"
+            ckey = (comp_tok, getattr(native, "entityToken", None) or body.name, mat_name)
+            cached = phys_cache.get(ckey)
+            if cached is None:
+                cached = _query_body_phys(native, accuracy=phys_acc)
+                phys_cache[ckey] = cached
+            mass_g, local_com, rog_mm = cached
+            if local_com is not None:
+                w_com = [round(v, 4) for v in _apply_matrix_pt_mm(local_com, mat_cache_arr)]
+                return (mass_g, w_com, rog_mm)
+            if mass_g is not None:
+                return (mass_g, None, rog_mm)
+        return None
 
     # Root bodies (Rule #1 stray bodies in dirty docs must still be captured for parity!)
     for bi in range(root.bRepBodies.count):
@@ -611,8 +726,16 @@ def _collect_live_custom_and_cots(design):
         if not b.isSolid:
             continue
         is_ref = bool(REF_PREFIX_RE.match(b.name or ""))
-        rec = _extract_live_body_record(b, root.name, "Root", b.isVisible, is_ref)
-        if b.isVisible:
+        vis = bool(b.isVisible)
+        is_orphan = (not vis) and (not is_ref)
+        rec = _extract_live_body_record(
+            b, root.name, "Root", vis, is_ref,
+            include_phys=include_phys and not is_orphan,
+            include_tier1=include_tier1 and not is_orphan,
+            accuracy=phys_acc,
+            fast_bbox=is_orphan or (not include_phys and not include_tier1),
+        )
+        if vis:
             custom_visible.append((b, rec))
         elif is_ref:
             custom_hidden_ref.append((b, rec))
@@ -623,6 +746,50 @@ def _collect_live_custom_and_cots(design):
                 "bbox_mm": rec["bbox_mm"],
                 "reason": "hidden_non_ref_root_body",
             })
+
+    def _collect_custom_occ_bodies(occ):
+        comp = occ.component
+        occ_vis = bool(occ.isVisible and occ.isLightBulbOn)
+        occ_mat = None
+        if include_phys and occ.bRepBodies.count > 0:
+            try:
+                xf = getattr(occ, "transform2", None)
+                if xf is not None:
+                    occ_mat = [float(v) for v in xf.asArray()]
+            except Exception:
+                occ_mat = None
+        for bi in range(occ.bRepBodies.count):
+            b = occ.bRepBodies.item(bi)
+            if not b.isSolid:
+                continue
+            is_ref = bool(REF_PREFIX_RE.match(b.name or "")) or bool(REF_PREFIX_RE.match(comp.name or ""))
+            vis = occ_vis and bool(b.isVisible)
+            is_orphan = (not vis) and (not is_ref)
+            phys_ov = _phys_for_occ_body(occ, comp, b, occ_mat) if (include_phys and not is_orphan) else None
+            rec = _extract_live_body_record(
+                b, comp.name, occ.fullPathName, vis, is_ref,
+                include_phys=include_phys and not is_orphan,
+                include_tier1=include_tier1 and not is_orphan,
+                accuracy=phys_acc,
+                fast_bbox=is_orphan or (not include_phys and not include_tier1),
+                phys_override=phys_ov,
+            )
+            if vis:
+                custom_visible.append((b, rec))
+            elif is_ref:
+                custom_hidden_ref.append((b, rec))
+            else:
+                custom_hidden_orphan.append({
+                    "key": rec["key"],
+                    "volume_mm3": rec["volume_mm3"],
+                    "bbox_mm": rec["bbox_mm"],
+                    "reason": "hidden_occurrence" if not occ_vis else "hidden_non_ref_body",
+                })
+
+    if not collect_cots:
+        for occ in _walk_custom_occs(root):
+            _collect_custom_occ_bodies(occ)
+        return custom_visible, custom_hidden_ref, custom_hidden_orphan, cots_manifest
 
     def _walk(occ):
         comp = occ.component
@@ -679,25 +846,7 @@ def _collect_live_custom_and_cots(design):
             })
             return
 
-        occ_vis = bool(occ.isVisible and occ.isLightBulbOn)
-        for bi in range(occ.bRepBodies.count):
-            b = occ.bRepBodies.item(bi)
-            if not b.isSolid:
-                continue
-            is_ref = bool(REF_PREFIX_RE.match(b.name or "")) or bool(REF_PREFIX_RE.match(comp.name or ""))
-            vis = occ_vis and bool(b.isVisible)
-            rec = _extract_live_body_record(b, comp.name, occ.fullPathName, vis, is_ref)
-            if vis:
-                custom_visible.append((b, rec))
-            elif is_ref:
-                custom_hidden_ref.append((b, rec))
-            else:
-                custom_hidden_orphan.append({
-                    "key": rec["key"],
-                    "volume_mm3": rec["volume_mm3"],
-                    "bbox_mm": rec["bbox_mm"],
-                    "reason": "hidden_occurrence" if not occ_vis else "hidden_non_ref_body",
-                })
+        _collect_custom_occ_bodies(occ)
         for ci in range(occ.childOccurrences.count):
             _walk(occ.childOccurrences.item(ci))
 
@@ -707,16 +856,16 @@ def _collect_live_custom_and_cots(design):
     return custom_visible, custom_hidden_ref, custom_hidden_orphan, cots_manifest
 
 
-def _extract_thread_metadata(design) -> List[dict]:
+def _extract_thread_metadata(design, *, only_comp_ids=None) -> List[dict]:
     """
-    Extract all active cosmetic/modeled ThreadFeatures and tapped HoleFeatures in WORLD SPACE
+    Extract active cosmetic/modeled ThreadFeatures and tapped HoleFeatures in WORLD SPACE
     by walking visible custom occurrences (handling moved parts, instanced occurrences, and
     skipping suppressed features, hidden components, linked COTS, and `local_cots_fallback`).
+    When `only_comp_ids` is provided, scans ONLY matching component IDs (O(1) for per-part checks).
     """
-    import audit_design as _ad
-
     root = design.rootComponent
     threads = []
+    allowed_ids = set(only_comp_ids) if only_comp_ids is not None else None
 
     def _to_world_mm(pt, xform) -> List[float]:
         p = pt.copy()
@@ -789,20 +938,16 @@ def _extract_thread_metadata(design) -> List[dict]:
             pass
 
     # Root-level features (Rule #1 prototypes)
-    _scan_comp(root, "Root", None)
+    if allowed_ids is None or getattr(root, "id", None) in allowed_ids:
+        _scan_comp(root, "Root", None)
 
-    def _walk(occ):
-        if occ.isReferencedComponent or not occ.isVisible or not occ.isLightBulbOn:
-            return
+    for occ in _walk_custom_occs(root):
+        if not getattr(occ, "isVisible", True) or not getattr(occ, "isLightBulbOn", True):
+            continue
         comp = occ.component
-        if _ad._has_comp_tag(comp, "local_cots_fallback"):
-            return
+        if allowed_ids is not None and getattr(comp, "id", None) not in allowed_ids:
+            continue
         _scan_comp(comp, occ.fullPathName, occ.transform2)
-        for ci in range(occ.childOccurrences.count):
-            _walk(occ.childOccurrences.item(ci))
-
-    for oi in range(root.occurrences.count):
-        _walk(root.occurrences.item(oi))
 
     return threads
 
@@ -1135,11 +1280,28 @@ def _inspect_ui_glyph_state(design) -> dict:
             pass
 
     _scan_comp(root)
-    for i in range(root.allOccurrences.count):
-        occ = root.allOccurrences.item(i)
-        if _is_cots_occ(occ) or not occ.isVisible:
-            continue
-        _scan_comp(occ.component)
+    seen_comp_ids = {getattr(root, "id", id(root))}
+    if getattr(root, "occurrences", None) is not None:
+        for occ in _walk_custom_occs(root):
+            if not getattr(occ, "isVisible", True):
+                continue
+            comp = occ.component
+            cid = getattr(comp, "id", id(comp))
+            if cid in seen_comp_ids:
+                continue
+            seen_comp_ids.add(cid)
+            _scan_comp(comp)
+    elif getattr(root, "allOccurrences", None) is not None:
+        for i in range(root.allOccurrences.count):
+            occ = root.allOccurrences.item(i)
+            if _is_cots_occ(occ) or not occ.isVisible:
+                continue
+            comp = occ.component
+            cid = getattr(comp, "id", id(comp))
+            if cid in seen_comp_ids:
+                continue
+            seen_comp_ids.add(cid)
+            _scan_comp(comp)
 
     any_glyphs = bool(joints_vis or origin_vis or construction_vis or sketches_vis)
     return {
@@ -1167,7 +1329,7 @@ def capture_locked_ortho_views(
     shared_bbox_cm: Sequence[float],
     up_axis: Sequence[float] = (0.0, 1.0, 0.0),
     views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
-    tile_size: int = 480,
+    tile_size: int = 320,
     hide_ui_glyphs: bool = True,
     glyph_report: Optional[dict] = None,
 ) -> List[str]:
@@ -1280,9 +1442,11 @@ def compose_parity_triptych(
     views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
     diff_threshold: int = 24,
     gain: float = 8.0,
+    tile_size: Optional[int] = None,
 ) -> dict:
     """
-    Native macOS CoreGraphics 3-row x N-col Parity Triptych (~30 ms, zero pip dependencies!):
+    Native macOS CoreGraphics 3-row x N-col Parity Triptych (~20 ms, zero pip dependencies!;
+    default 320 px tiles yield a vision-aligned 1300x976 4-view triptych):
       - Row 1 (top): Dirty baseline locked orthographic views
       - Row 2 (mid): Clean rebuild locked orthographic views
       - Row 3 (bot): Amplified Difference Heat Map (`kCGBlendModeDifference` + 3x3 cluster
@@ -1326,8 +1490,12 @@ def compose_parity_triptych(
                 cg.CGImageRelease(x)
         return {"triptych_path": None, "error": "failed to load one or more PNG tiles", "views": []}
 
-    tile_w = int(cg.CGImageGetWidth(d_imgs[0]))
-    tile_h = int(cg.CGImageGetHeight(d_imgs[0]))
+    if tile_size is not None:
+        tile_w = int(tile_size)
+        tile_h = int(tile_size)
+    else:
+        tile_w = min(int(cg.CGImageGetWidth(d_imgs[0])), int(cg.CGImageGetWidth(c_imgs[0])))
+        tile_h = min(int(cg.CGImageGetHeight(d_imgs[0])), int(cg.CGImageGetHeight(c_imgs[0])))
     pad = 4
     total_w = n * tile_w + (n + 1) * pad
     total_h = 3 * tile_h + 4 * pad
@@ -1387,13 +1555,12 @@ def compose_parity_triptych(
                 return {"triptych_path": None, "error": "CGBitmapContextGetData returned NULL", "views": []}
             raw_bytes = ctypes.string_at(raw_ptr, tile_h * diff_stride)
 
-            # C-speed zero-scanline-skipping pass: skips identical rows via C memcmp
+            # C-speed zero-scanline + 16px-chunk-skipping pass writing directly into heat_buf (zero copy!)
             n_px = tile_w * tile_h
-            out_mv, raw_diff_px, cluster_diff_px, max_ch = _scan_rgba_diff_heatmap(
-                raw_bytes, tile_w, tile_h, diff_threshold=diff_threshold, gain=gain
+            _, raw_diff_px, cluster_diff_px, max_ch = _scan_rgba_diff_heatmap(
+                raw_bytes, tile_w, tile_h, diff_threshold=diff_threshold, gain=gain, out_buf=heat_buf
             )
 
-            ctypes.memmove(heat_buf, bytes(out_mv), len(out_mv))
             h_img = cg.CGBitmapContextCreateImage(heat_ctx)
             if not h_img:
                 return {"triptych_path": None, "error": "CGBitmapContextCreateImage(heat) returned NULL", "views": []}
@@ -1561,11 +1728,17 @@ def _extract_channel_a_recipe(design) -> Dict[str, dict]:
             }
 
     _walk_comp(root)
-    for i in range(root.allOccurrences.count):
-        occ = root.allOccurrences.item(i)
-        if _is_cots_occ(occ) or not occ.isVisible:
-            continue
-        _walk_comp(occ.component)
+    if getattr(root, "occurrences", None) is not None:
+        for occ in _walk_custom_occs(root):
+            if not getattr(occ, "isVisible", True):
+                continue
+            _walk_comp(occ.component)
+    elif getattr(root, "allOccurrences", None) is not None:
+        for i in range(root.allOccurrences.count):
+            occ = root.allOccurrences.item(i)
+            if _is_cots_occ(occ) or not occ.isVisible:
+                continue
+            _walk_comp(occ.component)
     return recipes
 
 
@@ -2064,41 +2237,66 @@ def extract_part_blueprint(
     vol_mm3 = round(float(tb.volume) * 1000.0, 2)
     area_mm2 = round(float(tb.area) * 100.0, 2)
 
-    # 1. Orientation-agnostic principal frame detection (planes weight=area, cyl/cone weight=0.5*area)
+    # 1. Single-pass face walk: cache face properties once for frame detection AND feature bucketing
+    plane_t = adsk.core.SurfaceTypes.PlaneSurfaceType
+    cyl_t = adsk.core.SurfaceTypes.CylinderSurfaceType
+    cone_t = adsk.core.SurfaceTypes.ConeSurfaceType
+    torus_t = adsk.core.SurfaceTypes.TorusSurfaceType
+
     weighted_dirs = []
     axisym_area_mm2 = 0.0
     total_face_area_mm2 = 0.0
-    for fi in range(tb.faces.count):
-        f = tb.faces.item(fi)
+    cached_faces = []  # (st, fa_round, dir_vec, origin_val, r_mm, half_angle_deg, bb_mm_6, loop_count)
+    faces_coll = tb.faces
+    for fi in range(faces_coll.count):
+        f = faces_coll.item(fi)
         g = f.geometry
         st = int(g.surfaceType)
-        fa = float(f.area) * 100.0
-        total_face_area_mm2 += fa
-        if st == adsk.core.SurfaceTypes.PlaneSurfaceType:
-            weighted_dirs.append(((float(g.normal.x), float(g.normal.y), float(g.normal.z)), fa))
-        elif st in (adsk.core.SurfaceTypes.CylinderSurfaceType, adsk.core.SurfaceTypes.ConeSurfaceType):
-            weighted_dirs.append(((float(g.axis.x), float(g.axis.y), float(g.axis.z)), 0.5 * fa))
-            axisym_area_mm2 += fa
-        elif st == adsk.core.SurfaceTypes.TorusSurfaceType:
+        fa_raw = float(f.area) * 100.0
+        total_face_area_mm2 += fa_raw
+        if st == plane_t:
+            nv = (float(g.normal.x), float(g.normal.y), float(g.normal.z))
+            weighted_dirs.append((nv, fa_raw))
+            fa_r = round(fa_raw, 2)
+            if fa_r >= 0.5:
+                ov_mm = (float(g.origin.x) * 10.0, float(g.origin.y) * 10.0, float(g.origin.z) * 10.0)
+                fbb = f.boundingBox
+                bb_f = (
+                    fbb.minPoint.x * 10.0, fbb.minPoint.y * 10.0, fbb.minPoint.z * 10.0,
+                    fbb.maxPoint.x * 10.0, fbb.maxPoint.y * 10.0, fbb.maxPoint.z * 10.0,
+                )
+                cached_faces.append((st, fa_r, nv, ov_mm, None, None, bb_f, int(f.loops.count)))
+        elif st == cyl_t or st == cone_t:
+            axv = (float(g.axis.x), float(g.axis.y), float(g.axis.z))
+            weighted_dirs.append((axv, 0.5 * fa_raw))
+            axisym_area_mm2 += fa_raw
+            fa_r = round(fa_raw, 2)
+            if fa_r >= 1.0:
+                r_mm = round(float(g.radius) * 10.0, 3)
+                ov = [round(g.origin.x * 10.0, 3), round(g.origin.y * 10.0, 3), round(g.origin.z * 10.0, 3)]
+                half_ang = round(math.degrees(float(g.halfAngle)), 2) if (st == cone_t and hasattr(g, "halfAngle")) else None
+                fbb = f.boundingBox
+                bb_f = (
+                    fbb.minPoint.x * 10.0, fbb.minPoint.y * 10.0, fbb.minPoint.z * 10.0,
+                    fbb.maxPoint.x * 10.0, fbb.maxPoint.y * 10.0, fbb.maxPoint.z * 10.0,
+                )
+                cached_faces.append((st, fa_r, axv, ov, r_mm, half_ang, bb_f, 0))
+        elif st == torus_t:
             if hasattr(g, "axis"):
-                weighted_dirs.append(((float(g.axis.x), float(g.axis.y), float(g.axis.z)), 0.5 * fa))
-            axisym_area_mm2 += fa
+                weighted_dirs.append(((float(g.axis.x), float(g.axis.y), float(g.axis.z)), 0.5 * fa_raw))
+            axisym_area_mm2 += fa_raw
 
     frame = detect_principal_frame(weighted_dirs, bbox_mm=bb_mm)
     u3 = frame["u3"]
+    u3x, u3y, u3z = u3
 
-    def _face_u3_span_mm(face) -> List[float]:
-        fbb = face.boundingBox
-        pts = [
-            (x * 10.0, y * 10.0, z * 10.0)
-            for x in (fbb.minPoint.x, fbb.maxPoint.x)
-            for y in (fbb.minPoint.y, fbb.maxPoint.y)
-            for z in (fbb.minPoint.z, fbb.maxPoint.z)
-        ]
-        vals = [_v_dot(p, u3) for p in pts]
-        return [round(min(vals), 3), round(max(vals), 3)]
+    def _bbox_u3_span_mm(bb_f: Tuple[float, float, float, float, float, float]) -> List[float]:
+        x0, y0, z0, x1, y1, z1 = bb_f
+        mn = (x0 * u3x if u3x >= 0.0 else x1 * u3x) + (y0 * u3y if u3y >= 0.0 else y1 * u3y) + (z0 * u3z if u3z >= 0.0 else z1 * u3z)
+        mx = (x1 * u3x if u3x >= 0.0 else x0 * u3x) + (y1 * u3y if u3y >= 0.0 else y0 * u3y) + (z1 * u3z if u3z >= 0.0 else z0 * u3z)
+        return [round(mn, 3), round(mx, 3)]
 
-    # 2. Walk faces: planar levels, sloped/draft buckets, primary & non-primary cylinders/cones
+    # 2. Bucket cached faces: planar levels, sloped/draft buckets, primary & non-primary cylinders/cones
     planar_levels_map: Dict[float, dict] = {}
     draft_walls: List[dict] = []
     chamfer_45_groups: Dict[tuple, dict] = {}
@@ -2106,23 +2304,18 @@ def extract_part_blueprint(
     non_primary_cyls: List[dict] = []
     primary_cyls: List[dict] = []
 
-    for fi in range(tb.faces.count):
-        f = tb.faces.item(fi)
-        g = f.geometry
-        st = int(g.surfaceType)
-        fa = round(float(f.area) * 100.0, 2)
-        span = _face_u3_span_mm(f)
-
-        if st == adsk.core.SurfaceTypes.PlaneSurfaceType:
-            nv = (float(g.normal.x), float(g.normal.y), float(g.normal.z))
-            ov_mm = (float(g.origin.x) * 10.0, float(g.origin.y) * 10.0, float(g.origin.z) * 10.0)
+    for st, fa, vec, ov_val, r_mm, half_ang, bb_f, loop_cnt in cached_faces:
+        span = _bbox_u3_span_mm(bb_f)
+        if st == plane_t:
+            nv = vec
+            ov_mm = ov_val
             np_abs = abs(_v_dot(nv, u3))
             if np_abs >= 0.9995 and fa >= 0.5:
                 lv = round(_v_dot(ov_mm, u3), 3)
                 ent = planar_levels_map.setdefault(lv, {"coord_mm": lv, "area_mm2": 0.0, "face_count": 0, "loop_count": 0})
                 ent["area_mm2"] = round(ent["area_mm2"] + fa, 2)
                 ent["face_count"] += 1
-                ent["loop_count"] += int(f.loops.count)
+                ent["loop_count"] += loop_cnt
             else:
                 sl = classify_sloped_plane_angle(nv, u3)
                 if sl is not None and fa >= 1.0:
@@ -2153,24 +2346,22 @@ def extract_part_blueprint(
                             grp["sample_normal"] = entry["normal"]
                     else:
                         angled_planes.append(entry)
-        elif st in (adsk.core.SurfaceTypes.CylinderSurfaceType, adsk.core.SurfaceTypes.ConeSurfaceType):
-            axv = (float(g.axis.x), float(g.axis.y), float(g.axis.z))
-            r_mm = round(float(g.radius) * 10.0, 3)
-            ov = [round(g.origin.x * 10.0, 3), round(g.origin.y * 10.0, 3), round(g.origin.z * 10.0, 3)]
+        else:
+            axv = vec
             rec_c = {
-                "t": "Cone" if st == adsk.core.SurfaceTypes.ConeSurfaceType else "Cyl",
+                "t": "Cone" if st == cone_t else "Cyl",
                 "d_mm": round(2.0 * r_mm, 3),
                 "r_mm": r_mm,
-                "o_mm": ov,
+                "o_mm": ov_val,
                 "ax": [round(axv[0], 4), round(axv[1], 4), round(axv[2], 4)],
                 "area": fa,
                 "span": span,
             }
-            if st == adsk.core.SurfaceTypes.ConeSurfaceType and hasattr(g, "halfAngle"):
-                rec_c["half_angle_deg"] = round(math.degrees(float(g.halfAngle)), 2)
-            if abs(_v_dot(axv, u3)) < 0.95 and fa >= 1.0:
+            if half_ang is not None:
+                rec_c["half_angle_deg"] = half_ang
+            if abs(_v_dot(axv, u3)) < 0.95:
                 non_primary_cyls.append(rec_c)
-            elif fa >= 1.0:
+            else:
                 primary_cyls.append(rec_c)
 
     planar_levels = sorted(planar_levels_map.values(), key=lambda r: r["coord_mm"])
@@ -2278,18 +2469,210 @@ def extract_part_blueprint(
     }
 
 
+def _json_compact_bytes(obj) -> int:
+    return len(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
+
+
+def _sample_endpoints(seq: list, k: int) -> list:
+    n = len(seq)
+    if k <= 0 or n == 0:
+        return []
+    if n <= k:
+        return list(seq)
+    if k == 1:
+        return [seq[0]]
+    idxs = [round(i * (n - 1) / (k - 1)) for i in range(k)]
+    out = []
+    seen = set()
+    for idx in idxs:
+        if idx not in seen:
+            seen.add(idx)
+            out.append(seq[idx])
+    return out
+
+
 def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
     """
     Pure-Python compact build-ready 1-screen digest of a Part Blueprint for rapid Phase-2
     reconstruction. Converts 3D slice edges into compact 2D `(u, v)` chained loops
-    (`["L", ...]` / `["A", ...]` / `["C", ...]`) so edge geometry is NEVER silently stripped!
+    (`["L", ...]` / `["A", ...]` / `["C", ...]`) so edge geometry is NEVER silently stripped,
+    and strictly enforces `max_json_bytes` by progressively trimming lower-priority fields
+    while preserving critical structural summary, `truncated=True`, and `blueprint_path`.
     """
+    source_path = None
     if isinstance(bp_or_path, str):
+        source_path = bp_or_path
         with open(bp_or_path, "r", encoding="utf-8") as fh:
             bp = json.load(fh)
     else:
         bp = bp_or_path
-    return _build_compact_blueprint_digest(bp)
+
+    digest = _build_compact_blueprint_digest(bp)
+    if source_path and not digest.get("blueprint_path"):
+        digest["blueprint_path"] = source_path
+
+    budget = max(256, int(max_json_bytes))
+    if _json_compact_bytes(digest) <= budget:
+        return digest
+
+    # Ensure full blueprint JSON is persisted on disk before trimming any fields
+    if not digest.get("blueprint_path"):
+        try:
+            slug = _slugify_part_name(
+                digest.get("component") or digest.get("key") or f"smt_{digest.get('smt_index', 0)}"
+            )
+            fallback_dir = "/tmp/cad_parity_baseline/part_blueprints"
+            os.makedirs(fallback_dir, exist_ok=True)
+            fallback_path = os.path.join(fallback_dir, f"bp_{slug}.json")
+            with open(fallback_path, "w", encoding="utf-8") as fh:
+                json.dump(bp, fh, separators=(",", ":"))
+            digest["blueprint_path"] = fallback_path
+        except Exception:
+            pass
+
+    digest["truncated"] = True
+
+    def _fits() -> bool:
+        return _json_compact_bytes(digest) <= budget
+
+    # Stage 1: Trim secondary cylinder lists, sloped planes, process hints, and interfaces
+    for cyl_key in ("primary_cylinders", "non_primary_cylinders"):
+        val = digest.get(cyl_key)
+        if isinstance(val, list) and len(val) > 0:
+            orig_len = len(bp.get(cyl_key) or val)
+            for cap in (6, 2, 0):
+                if _fits():
+                    return digest
+                digest[f"{cyl_key}_total_count"] = orig_len
+                digest[cyl_key] = val[:cap]
+
+    if not _fits() and isinstance(digest.get("sloped_planes"), dict):
+        sp = digest["sloped_planes"]
+        for cap in (4, 2):
+            if _fits():
+                return digest
+            digest["sloped_planes"] = {k: (v[:cap] if isinstance(v, list) else v) for k, v in sp.items()}
+        if not _fits():
+            digest["sloped_planes"] = {k: (len(v) if isinstance(v, list) else v) for k, v in sp.items()}
+
+    if not _fits() and isinstance(digest.get("process_hints"), list) and len(digest["process_hints"]) > 4:
+        digest["process_hints"] = digest["process_hints"][:4]
+
+    if not _fits() and isinstance(digest.get("interfaces"), dict):
+        ifaces = digest["interfaces"]
+        for cap in (4, 2):
+            if _fits():
+                return digest
+            trimmed_if = {}
+            for k, v in ifaces.items():
+                if isinstance(v, list):
+                    trimmed_if[k] = v[:cap]
+                    if len(v) > cap:
+                        trimmed_if[f"{k}_total_count"] = len(v)
+                else:
+                    trimmed_if[k] = v
+            digest["interfaces"] = trimmed_if
+
+    if _fits():
+        return digest
+
+    # Stage 2: Sample planar_levels (preserving endpoints)
+    if isinstance(digest.get("planar_levels"), list) and digest["planar_levels"]:
+        orig_levels = list(digest["planar_levels"])
+        orig_lv_total = len(bp.get("planar_levels") or orig_levels)
+        for cap in (10, 6, 4, 2):
+            if _fits():
+                return digest
+            if len(orig_levels) > cap:
+                digest["planar_levels_total_count"] = orig_lv_total
+                digest["planar_levels"] = _sample_endpoints(orig_levels, cap)
+
+    # Stage 3: Trim hole_stacks
+    if isinstance(digest.get("hole_stacks"), list) and digest["hole_stacks"]:
+        orig_holes = list(digest["hole_stacks"])
+        orig_h_total = len(bp.get("hole_stacks") or orig_holes)
+        for cap in (16, 10, 6, 4, 2):
+            if _fits():
+                return digest
+            if len(orig_holes) > cap:
+                digest["hole_stacks_total_count"] = orig_h_total
+                digest["hole_stacks"] = orig_holes[:cap]
+
+    # Stage 4: Progressively thin slice faces, inner loops, segment counts, and slice count
+    if isinstance(digest.get("slices"), list) and digest["slices"]:
+        orig_slices = list(digest["slices"])
+        orig_sl_total = len(bp.get("slices") or orig_slices)
+        digest["slices_total_count"] = orig_sl_total
+
+        def _thin_slices(slices_in: list, max_faces: int, max_loops: int, max_segs: int) -> list:
+            out_sl = []
+            for sl in slices_in:
+                faces_out = []
+                for fc in (sl.get("faces") or [])[:max_faces]:
+                    raw_loops = list(fc.get("loops") or [])
+                    # Preserve outer boundary loops first
+                    raw_loops.sort(key=lambda lp: (0 if lp.get("outer") else 1))
+                    loops_out = []
+                    for lp in raw_loops[:max_loops]:
+                        l2d = []
+                        for chain in (lp.get("loops_2d") or []):
+                            if isinstance(chain, list) and len(chain) > max_segs:
+                                l2d.append(chain[:max_segs] + [["...", len(chain)]])
+                            else:
+                                l2d.append(chain)
+                        loops_out.append({"outer": lp.get("outer"), "loops_2d": l2d})
+                    faces_out.append({"area_mm2": fc.get("area_mm2"), "loops": loops_out})
+                out_sl.append({"coord_mm": sl.get("coord_mm"), "gap_mm": sl.get("gap_mm"), "faces": faces_out})
+            return out_sl
+
+        for max_sl, max_fc, max_lp, max_sg in (
+            (len(orig_slices), 2, 3, 24),
+            (6, 2, 2, 16),
+            (4, 1, 2, 12),
+            (4, 1, 1, 8),
+            (2, 1, 1, 6),
+            (1, 1, 1, 4),
+            (0, 0, 0, 0),
+        ):
+            if _fits():
+                return digest
+            sampled = _sample_endpoints(orig_slices, max_sl)
+            digest["slices"] = _thin_slices(sampled, max_fc, max_lp, max_sg) if max_sl > 0 else []
+
+    # Stage 5: Drop secondary metadata fields
+    for drop_key in (
+        "revolve_profile",
+        "interfaces",
+        "sloped_planes",
+        "primary_cylinders",
+        "non_primary_cylinders",
+        "process_hints",
+        "svg_path",
+    ):
+        if _fits():
+            return digest
+        digest.pop(drop_key, None)
+
+    # Stage 6: Hard fallback for very tight budgets — preserve critical structural summary
+    for fallback_key in (
+        "slices",
+        "hole_stacks",
+        "planar_levels",
+        "frame",
+        "material_density_g_cm3",
+        "material",
+        "secondary_axis",
+        "primary_cylinders_total_count",
+        "non_primary_cylinders_total_count",
+        "planar_levels_total_count",
+        "hole_stacks_total_count",
+        "slices_total_count",
+    ):
+        if _fits():
+            return digest
+        digest.pop(fallback_key, None)
+
+    return digest
 
 
 def _resolve_blueprint_target(packet: dict, part_selector) -> Tuple[int, dict]:
@@ -2311,6 +2694,37 @@ def _resolve_blueprint_target(packet: dict, part_selector) -> Tuple[int, dict]:
     raise KeyError(f"No baseline body matching part_selector={part_selector!r} in spec_packet.")
 
 
+def _blueprint_digest_path(bp_path: str) -> str:
+    stem, _ = os.path.splitext(bp_path)
+    return f"{stem}.digest.json"
+
+
+def _write_blueprint_and_digest(
+    bp: dict,
+    bp_path: str,
+    *,
+    max_json_bytes: int = 7800,
+    write_full: bool = True,
+) -> Tuple[str, dict]:
+    """
+    Persist full blueprint JSON `<stem>.json` (when `write_full=True`) AND compact minified 2D `(u,v)`
+    digest `<stem>.digest.json` (`separators=(",", ":")`), exposing `digest_path` on both.
+    """
+    digest_path = _blueprint_digest_path(bp_path)
+    bp["blueprint_path"] = bp_path
+    bp["digest_path"] = digest_path
+    os.makedirs(os.path.dirname(os.path.abspath(bp_path)), exist_ok=True)
+    if write_full:
+        with open(bp_path, "w", encoding="utf-8") as fh:
+            json.dump(bp, fh, indent=2)
+    digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
+    digest["blueprint_path"] = bp_path
+    digest["digest_path"] = digest_path
+    with open(digest_path, "w", encoding="utf-8") as fh:
+        json.dump(digest, fh, separators=(",", ":"))
+    return digest_path, digest
+
+
 def inspect_part_blueprint(
     packet_or_path,
     part_selector,
@@ -2319,17 +2733,21 @@ def inspect_part_blueprint(
     emit_svg_path: Optional[str] = None,
     force_recompute: bool = False,
     compact: bool = True,
+    max_json_bytes: int = 7800,
 ) -> dict:
     """
     Lazy Cached On-Demand Part Blueprint Inspector (`readOnly: true`, `< 150 ms`, `< 8 KB` compact digest!):
       - Accepts `(packet_or_path, part_selector)` where `part_selector` is a part name/key string OR `smt_index` int
         (also accepts direct `(smt_path, smt_index)` when `packet_or_path` ends with `.smt`).
-      - Caches the full exact blueprint JSON (including arc midpoints `"m"` and 5-pt NURBS samples) to
-        `<packet_dir>/part_blueprints/<idx>_<slug>.json` so repeat reads are < 2 ms!
-      - Returns the compact `< 8 KB` digest by default (`compact=True`) with `blueprint_path` pointing
-        to the cached full-precision JSON (or returns the full blueprint if `compact=False`).
+      - Uses the bounded in-process `.smt` LRU cache (`_load_smt_bodies_cached`) so repeat extractions
+        across parts never re-parse `baseline.smt`.
+      - Caches BOTH the full exact blueprint JSON (`<idx>_<slug>.json`) AND the compact minified 2D `(u,v)`
+        digest (`<idx>_<slug>.digest.json`) to `<packet_dir>/part_blueprints/`, exposing `digest_path`.
+      - Returns the compact `< 8 KB` digest by default (`compact=True`) with `blueprint_path` and `digest_path`
+        pointing to the cached JSON files (or returns the full blueprint if `compact=False`).
     """
     cache_path = None
+    packet = {}
     if isinstance(packet_or_path, str) and packet_or_path.lower().endswith(".smt"):
         smt_path = packet_or_path
         smt_idx = int(part_selector)
@@ -2348,8 +2766,10 @@ def inspect_part_blueprint(
 
     slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
     cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
+    digest_path = _blueprint_digest_path(cache_path)
 
     bp = None
+    digest = None
     if not force_recompute and cache_path and os.path.exists(cache_path):
         try:
             with open(cache_path, "r", encoding="utf-8") as fh:
@@ -2357,6 +2777,12 @@ def inspect_part_blueprint(
             if cached.get("schema_version") == "1.2" and (not emit_svg_path or cached.get("svg_path") == emit_svg_path):
                 bp = cached
                 bp["cache_hit"] = True
+                bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
+                bp["digest_path"] = digest_path
+                if not os.path.exists(digest_path):
+                    digest_path, digest = _write_blueprint_and_digest(
+                        bp, cache_path, max_json_bytes=max_json_bytes, write_full=False
+                    )
         except Exception:
             bp = None
 
@@ -2364,10 +2790,10 @@ def inspect_part_blueprint(
         if not smt_path or not os.path.exists(smt_path):
             raise RuntimeError(f"MISSING_SMT_FILE: {smt_path!r}")
         tbm = adsk.fusion.TemporaryBRepManager.get()
-        loaded = tbm.createFromFile(smt_path)
-        if smt_idx < 0 or smt_idx >= loaded.count:
-            raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={loaded.count})")
-        tb = loaded.item(smt_idx)
+        bodies = _load_smt_bodies_cached(tbm, smt_path)
+        if smt_idx < 0 or smt_idx >= len(bodies):
+            raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(bodies)})")
+        tb = bodies[smt_idx]
         bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices, emit_svg_path=emit_svg_path)
         bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
         all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
@@ -2378,27 +2804,150 @@ def inspect_part_blueprint(
             cots_manifest=packet.get("cots_manifest"),
         )
         bp["interfaces"] = _join_part_interfaces(rec, packet)
-        bp["blueprint_path"] = cache_path
         bp["cache_hit"] = False
-        os.makedirs(cache_dir, exist_ok=True)
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(bp, fh, indent=2)
+        digest_path, digest = _write_blueprint_and_digest(
+            bp, cache_path, max_json_bytes=max_json_bytes, write_full=True
+        )
 
     if compact:
-        out = summarize_part_blueprint(bp)
-        out["cache_hit"] = bp.get("cache_hit", False)
-        out["blueprint_path"] = bp.get("blueprint_path", cache_path)
-        return out
+        if digest is None:
+            bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
+            digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
+        digest["cache_hit"] = bp.get("cache_hit", False)
+        digest["blueprint_path"] = bp.get("blueprint_path", cache_path)
+        digest["digest_path"] = digest_path
+        return digest
+    bp["digest_path"] = digest_path
     return bp
+
+
+def inspect_part_blueprints(
+    packet_or_path,
+    selectors=None,
+    *,
+    max_slices: int = 8,
+    force_recompute: bool = False,
+    compact: bool = True,
+    max_json_bytes: int = 7800,
+) -> dict:
+    """
+    Batch Part Blueprint Extractor (`readOnly: true`):
+      - Loads `baseline.smt` AT MOST ONCE via `_load_smt_bodies_cached()` across all requested parts.
+      - Extracts/loads blueprints for `selectors` (or all visible custom parts if `selectors is None`).
+      - Writes BOTH `<idx>_<slug>.json` and compact minified `<idx>_<slug>.digest.json` to
+        `<packet_dir>/part_blueprints/`.
+      - Returns `{count, smt_path, cache_dir, parts: {<part_name_or_slug>: <summary_or_bp>}}`.
+    """
+    packet = _load_packet(packet_or_path)
+    smt_path = packet.get("smt_path")
+    base_dir = (
+        os.path.dirname(os.path.abspath(packet_or_path))
+        if isinstance(packet_or_path, str)
+        else (os.path.dirname(os.path.abspath(smt_path)) if smt_path else "/tmp/cad_parity_baseline")
+    )
+    cache_dir = os.path.join(base_dir, "part_blueprints")
+
+    targets: List[Tuple[int, dict]] = []
+    seen_idxs = set()
+    if selectors is None:
+        for i, rec in enumerate(packet.get("custom_bodies", [])):
+            if not rec.get("is_visible", True):
+                continue
+            idx = int(rec.get("smt_index", i))
+            if idx not in seen_idxs:
+                seen_idxs.add(idx)
+                targets.append((idx, rec))
+    else:
+        sel_list = [selectors] if isinstance(selectors, (str, int)) else list(selectors)
+        for sel in sel_list:
+            idx, rec = _resolve_blueprint_target(packet, sel)
+            if idx not in seen_idxs:
+                seen_idxs.add(idx)
+                targets.append((idx, rec))
+
+    tbm = None
+    loaded_bodies = None
+    parts_out: Dict[str, dict] = {}
+
+    for smt_idx, rec in targets:
+        slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
+        cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
+        digest_path = _blueprint_digest_path(cache_path)
+
+        bp = None
+        digest = None
+        if not force_recompute and os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if cached.get("schema_version") == "1.2":
+                    bp = cached
+                    bp["cache_hit"] = True
+                    bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
+                    bp["digest_path"] = digest_path
+                    if not os.path.exists(digest_path):
+                        digest_path, digest = _write_blueprint_and_digest(
+                            bp, cache_path, max_json_bytes=max_json_bytes, write_full=False
+                        )
+            except Exception:
+                bp = None
+
+        if bp is None:
+            if loaded_bodies is None:
+                if not smt_path or not os.path.exists(smt_path):
+                    raise RuntimeError(f"MISSING_SMT_FILE: {smt_path!r}")
+                tbm = adsk.fusion.TemporaryBRepManager.get()
+                loaded_bodies = _load_smt_bodies_cached(tbm, smt_path)
+            if smt_idx < 0 or smt_idx >= len(loaded_bodies):
+                raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(loaded_bodies)})")
+            tb = loaded_bodies[smt_idx]
+            bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices)
+            bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
+            all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
+            bp["hole_stacks"] = _group_coaxial_hole_stacks(
+                all_cyls,
+                frame=bp.get("frame"),
+                threads=packet.get("threads"),
+                cots_manifest=packet.get("cots_manifest"),
+            )
+            bp["interfaces"] = _join_part_interfaces(rec, packet)
+            bp["cache_hit"] = False
+            digest_path, digest = _write_blueprint_and_digest(
+                bp, cache_path, max_json_bytes=max_json_bytes, write_full=True
+            )
+
+        if compact:
+            if digest is None:
+                bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
+                digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
+            entry = digest
+            entry["cache_hit"] = bp.get("cache_hit", False)
+            entry["blueprint_path"] = bp.get("blueprint_path", cache_path)
+            entry["digest_path"] = digest_path
+        else:
+            bp["digest_path"] = digest_path
+            entry = bp
+
+        part_key = str(rec.get("component") or slug)
+        if part_key in parts_out:
+            part_key = f"{part_key}_{smt_idx:02d}"
+        parts_out[part_key] = entry
+
+    return {
+        "count": len(parts_out),
+        "smt_path": smt_path,
+        "cache_dir": cache_dir,
+        "parts": parts_out,
+    }
 
 
 def extract_forensic_packet(
     design,
     out_dir: str = "/tmp/cad_parity_baseline",
     include_locked_pngs: bool = True,
-    include_part_blueprints: bool = True,
+    include_part_blueprints: bool = False,
     up_axis: Optional[Sequence[float]] = None,
-    tile_size: int = 480,
+    tile_size: int = 320,
 ) -> dict:
     """
     Phase 0 Single-Call Forensic Extraction (`readOnly: true` safe, `< 3 s`!):
@@ -2409,10 +2958,12 @@ def extract_forensic_packet(
          features, AND lightweight live timeline `feature_recipes` walk (<50 ms, ZERO Booleans!).
       3. Snapshots ALL custom visible + hidden-REF solid proxies into ONE lossless native ASM
          `baseline.smt` (via `TemporaryBRepManager.copy(proxy)` + `exportToFile`).
-      4. Defaults `include_part_blueprints=False` (and always skips eager slicing on `CLEAN` triage!)
-         so Phase 0 stays `< 3 s`; use lazy cached `inspect_part_blueprint(packet, part)` on demand in Phase 2.
-      5. Optionally captures 4 pixel-locked orthographic PNG baseline tiles (`dirty_*.png`) with
-         shared `bbox_cm` and read-only UI-glyph state telemetry (never mutates Dirty!).
+      4. Defaults `include_part_blueprints=False` (and only eagerly slices when `include_part_blueprints=True`
+         AND `triage_verdict == "CLEAN_SHEET_REMASTER"` — never on `CLEAN` or `SURGICAL_REWRITE`) so
+         Phase 0 stays `< 3 s`; use lazy cached `inspect_part_blueprint()` / `inspect_part_blueprints()`
+         on demand in Phase 2.
+      5. Optionally captures 4 pixel-locked orthographic PNG baseline tiles (`dirty_*.png`, default 320 px
+         for vision-aligned 1300x976 triptychs) with shared `bbox_cm` and read-only UI-glyph state telemetry.
     """
     import audit_design as _ad
 
@@ -2474,7 +3025,7 @@ def extract_forensic_packet(
 
     part_blueprints = []
     triage_verdict = str((triage or {}).get("verdict") or (triage or {}).get("mode") or "").upper()
-    if include_part_blueprints and export_bodies and triage_verdict != "CLEAN":
+    if include_part_blueprints and export_bodies and triage_verdict == "CLEAN_SHEET_REMASTER":
         bp_dir = os.path.join(out_dir, "part_blueprints")
         os.makedirs(bp_dir, exist_ok=True)
         temp_packet_for_join = {
@@ -2499,9 +3050,7 @@ def extract_forensic_packet(
             bp["interfaces"] = _join_part_interfaces(rec, temp_packet_for_join)
             fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
             fpath = os.path.join(bp_dir, fname)
-            bp["blueprint_path"] = fpath
-            with open(fpath, "w", encoding="utf-8") as fh:
-                json.dump(bp, fh, indent=2)
+            digest_path, _ = _write_blueprint_and_digest(bp, fpath, write_full=True)
             part_blueprints.append({
                 "key": rec.get("key"),
                 "component": rec.get("component"),
@@ -2511,6 +3060,7 @@ def extract_forensic_packet(
                 "hole_count": len(bp["hole_stacks"]),
                 "thread_count": len(bp["interfaces"]["threads"]),
                 "blueprint_path": fpath,
+                "digest_path": digest_path,
             })
 
     # Compute shared bounding box across all visible custom + visible COTS for locked ortho views
@@ -2786,7 +3336,9 @@ def compute_clean_fingerprint(design, custom_records: Optional[Sequence[dict]] =
     except Exception:
         pass
     if custom_records is None:
-        vis, _, _, _ = _collect_live_custom_and_cots(design)
+        vis, _, _, _ = _collect_live_custom_and_cots(
+            design, include_phys=False, include_tier1=False, collect_cots=False
+        )
         custom_records = [r for _, r in vis]
     else:
         custom_records = [r for r in custom_records if r.get("is_visible", True)]
@@ -2812,7 +3364,8 @@ def _compare_body_group_xor(
     """
     ONE shared ASM Boolean XOR + Dual-Metric `t_eff` Sliver Filter + Lazy Edge-Sampled Hausdorff
     comparator used by BOTH `verify_cad_parity()` and `verify_part_parity()`.
-    Skips dense edge sampling when `xor_exact` finishes with `0.0 mm³` residual (unless `always_hausdorff=True`).
+    Skips dense edge sampling when `xor_exact` finishes with `0.0 mm³` residual OR when unwaived
+    exact-XOR defects already decisively fail the part (unless `always_hausdorff=True`).
     """
     parity_method = "xor_exact"
     missing_defects, extra_defects = [], []
@@ -2825,27 +3378,35 @@ def _compare_body_group_xor(
         old_u = _union_transient_bodies(tbm, old_t_bodies)
         new_u = _union_transient_bodies(tbm, new_live_bodies)
 
-        # Missing = Old \ New (always copy BOTH operands; check booleanOperation return!)
+        # Missing = Old \ New (copy BOTH operands so old_u and new_u stay pristine for New \ Old)
         m_res = tbm.copy(old_u)
         if not tbm.booleanOperation(m_res, tbm.copy(new_u), adsk.fusion.BooleanTypes.DifferenceBooleanType):
             raise RuntimeError("booleanOperation(Old \\ New) returned False.")
         missing_vol_mm3 = round(float(m_res.volume) * 1000.0, 5) if m_res.lumps.count > 0 else 0.0
         missing_defects, sl_m = _inspect_xor_residual(m_res, "MISSING", waived_regions)
 
-        # Extra = New \ Old
-        e_res = tbm.copy(new_u)
-        if not tbm.booleanOperation(e_res, tbm.copy(old_u), adsk.fusion.BooleanTypes.DifferenceBooleanType):
+        # Extra = New \ Old (reuse fresh transient copies new_u and old_u directly — zero extra copies!)
+        if not tbm.booleanOperation(new_u, old_u, adsk.fusion.BooleanTypes.DifferenceBooleanType):
             raise RuntimeError("booleanOperation(New \\ Old) returned False.")
-        extra_vol_mm3 = round(float(e_res.volume) * 1000.0, 5) if e_res.lumps.count > 0 else 0.0
-        extra_defects, sl_e = _inspect_xor_residual(e_res, "EXTRA", waived_regions)
+        extra_vol_mm3 = round(float(new_u.volume) * 1000.0, 5) if new_u.lumps.count > 0 else 0.0
+        extra_defects, sl_e = _inspect_xor_residual(new_u, "EXTRA", waived_regions)
         sliver_total_mm3 = sl_m + sl_e
     except Exception as exc:
         parity_method = "hausdorff_fallback"
         xor_error = str(exc)
 
+    grp_defects = missing_defects + extra_defects
+    shifted_pairs = pair_shifted_defects(grp_defects)
+    unwaived_fails = [d for d in grp_defects if d["severity"] == "FAIL" and not d.get("waived")]
+    waived_cnt = sum(1 for d in grp_defects if d.get("waived"))
+    sliver_pct = (sliver_total_mm3 / max(float(old_vol_mm3), 1e-6)) * 100.0
+
     hausdorff_skipped = False
     if parity_method == "xor_exact" and not always_hausdorff and missing_vol_mm3 == 0.0 and extra_vol_mm3 == 0.0:
         hausdorff_mm = 0.0
+        hausdorff_skipped = True
+    elif parity_method == "xor_exact" and not always_hausdorff and unwaived_fails:
+        hausdorff_mm = None
         hausdorff_skipped = True
     else:
         pts_o = []
@@ -2855,12 +3416,6 @@ def _compare_body_group_xor(
         for nb in new_live_bodies:
             pts_n.extend(_extract_body_feature_points_mm(nb))
         hausdorff_mm = round(bidirectional_point_hausdorff_mm(pts_o, pts_n), 4)
-
-    grp_defects = missing_defects + extra_defects
-    shifted_pairs = pair_shifted_defects(grp_defects)
-    unwaived_fails = [d for d in grp_defects if d["severity"] == "FAIL" and not d.get("waived")]
-    waived_cnt = sum(1 for d in grp_defects if d.get("waived"))
-    sliver_pct = (sliver_total_mm3 / max(float(old_vol_mm3), 1e-6)) * 100.0
 
     reasons = []
     if unwaived_fails:
@@ -2897,7 +3452,8 @@ def verify_cad_parity(
     allow_same_document: bool = False,
     hausdorff_tol_mm: float = 0.05,
     build_triptych_path: Optional[str] = None,
-    tile_size: int = 480,
+    tile_size: int = 320,
+    hide_ui_glyphs: bool = True,
     precollected: Optional[dict] = None,
 ) -> dict:
     """
@@ -2937,19 +3493,19 @@ def verify_cad_parity(
             raise RuntimeError(
                 f"MISSING_BASELINE_SMT: spec_packet lists {len(old_recs)} custom body(ies) but smt_path={smt_path!r} is missing."
             )
-        loaded = tbm.createFromFile(smt_path)
-        if loaded.count != len(old_recs):
+        bodies = _load_smt_bodies_cached(tbm, smt_path)
+        if len(bodies) != len(old_recs):
             raise RuntimeError(
-                f"SMT_MANIFEST_MISMATCH: baseline.smt has {loaded.count} bodies but manifest lists {len(old_recs)}."
+                f"SMT_MANIFEST_MISMATCH: baseline.smt has {len(bodies)} bodies but manifest lists {len(old_recs)}."
             )
         t_mat = None
         if has_t_global:
             t_mat = adsk.core.Matrix3D.create()
             t_mat.setWithArray([float(v) for v in t_global])
-        for idx in range(loaded.count):
-            tb = loaded.item(idx)
-            # Optional global rigid frame alignment if user approved re-orienting Dirty -> Clean world frame
+        for idx, tb in enumerate(bodies):
+            # Optional global rigid frame alignment — ALWAYS copy cached tb before transforming in place!
             if t_mat is not None:
+                tb = tbm.copy(tb)
                 tbm.transform(tb, t_mat)
                 old_recs[idx]["bbox_mm"] = _body_bbox_mm(tb)
                 if old_recs[idx].get("com_mm"):
@@ -3197,16 +3753,42 @@ def verify_cad_parity(
                 "location_mm": nt.get("location_mm"),
             })
 
-    # Layer 5: Cross-Part Neighbor Clearances (honors `waived_regions` for user-approved Bucket-1 interference fixes!)
+    # Layer 5: Cross-Part Neighbor Clearances (measure ONLY mapped (na, nb) pairs present in old_clrs!)
     old_clrs = packet.get("neighbor_clearances", [])
-    new_clrs = _extract_neighbor_clearances(clean_design, new_vis, max_dist_mm=5.0)
     old_to_new_key = {}
     for grp in groups:
         if len(grp["old_indices"]) == 1 and len(grp["new_indices"]) == 1:
             old_to_new_key[old_recs[grp["old_indices"][0]]["key"]] = new_recs[grp["new_indices"][0]]["key"]
+    new_vis_by_key = {r["key"]: (b, r) for b, r in new_vis}
     new_clr_map = {}
-    for e in new_clrs:
-        new_clr_map[tuple(sorted((e["a"], e["b"])))] = e["distance_mm"]
+    if old_clrs:
+        app = adsk.core.Application.get()
+        mm = app.measureManager
+        measured_pairs = set()
+        for e in old_clrs:
+            na = old_to_new_key.get(e["a"])
+            nb = old_to_new_key.get(e["b"])
+            if not na or not nb or na == nb:
+                continue
+            pkey = tuple(sorted((na, nb)))
+            if pkey in measured_pairs:
+                continue
+            measured_pairs.add(pkey)
+            pair_a = new_vis_by_key.get(na)
+            pair_b = new_vis_by_key.get(nb)
+            if not pair_a or not pair_b:
+                continue
+            b_a, r_a = pair_a
+            b_b, r_b = pair_b
+            if not _bboxes_within_mm(r_a["bbox_mm"], r_b["bbox_mm"], pad_mm=5.0):
+                continue
+            try:
+                res = mm.measureMinimumDistance(b_a, b_b)
+                d_mm = round(float(res.value) * 10.0, 4)
+                if d_mm <= 5.0:
+                    new_clr_map[pkey] = d_mm
+            except Exception:
+                pass
     clearance_issues = []
     waived_clearances = []
     for e in old_clrs:
@@ -3321,8 +3903,8 @@ def verify_cad_parity(
                 up_axis=up_ax,
                 views=views,
                 tile_size=tile_size,
-                hide_ui_glyphs=True,
-                glyph_report=clean_glyphs,
+                hide_ui_glyphs=hide_ui_glyphs,
+                glyph_report=clean_glyphs if hide_ui_glyphs else None,
             )
             triptych_report = compose_parity_triptych(
                 dirty_tiles,
@@ -3481,8 +4063,8 @@ def _sketch_is_constrained_or_exempt(sk) -> Tuple[bool, bool]:
 def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
     """
     Fast targeted custom-body collector for `verify_part_parity()` / `verify_part_gate()`:
-    Computes `VeryHighCalculationAccuracy` physical properties ONLY on bodies matching
-    `p_selectors` (O(1) per part instead of O(N) across the whole assembly!).
+    Computes physical properties ONLY on bodies matching `p_selectors` (skipping unused Tier-1
+    signatures and descending only into non-COTS custom occurrences via `_walk_custom_occs`).
     """
     root = clean_design.rootComponent
     matches = []
@@ -3506,24 +4088,18 @@ def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
         if probe_rec["key"] in seen_keys:
             return
         seen_keys.add(probe_rec["key"])
-        rec = _extract_live_body_record(b, comp_name, full_path, vis, is_ref)
+        rec = _extract_live_body_record(b, comp_name, full_path, vis, is_ref, include_tier1=False)
         matches.append((b, rec))
 
     for bi in range(root.bRepBodies.count):
         _try_body(root.bRepBodies.item(bi), root.name, "Root", True)
 
-    def _walk(occ):
-        if _is_cots_occ(occ):
-            return
+    for occ in _walk_custom_occs(root):
         comp = occ.component
         occ_vis = bool(occ.isVisible and occ.isLightBulbOn)
         for bi in range(occ.bRepBodies.count):
             _try_body(occ.bRepBodies.item(bi), comp.name, occ.fullPathName, occ_vis)
-        for ci in range(occ.childOccurrences.count):
-            _walk(occ.childOccurrences.item(ci))
 
-    for oi in range(root.occurrences.count):
-        _walk(root.occurrences.item(oi))
     return matches
 
 
@@ -3621,7 +4197,7 @@ def verify_part_parity(
         raise RuntimeError(f"MISSING_BASELINE_SMT: smt_path={smt_path!r} is missing.")
 
     tbm = adsk.fusion.TemporaryBRepManager.get()
-    loaded = tbm.createFromFile(smt_path)
+    bodies = _load_smt_bodies_cached(tbm, smt_path)
     has_t_global = (t_global is not None and len(t_global) == 16 and not _is_identity_matrix(t_global))
     t_mat = None
     if has_t_global:
@@ -3632,10 +4208,12 @@ def verify_part_parity(
     used_smt_idxs = []
     for idx in old_idxs:
         s_idx = int(old_recs[idx].get("smt_index", idx))
-        if s_idx < 0 or s_idx >= loaded.count:
-            raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE for '{old_recs[idx]['key']}': {s_idx} (loaded={loaded.count})")
-        tb = loaded.item(s_idx)
+        if s_idx < 0 or s_idx >= len(bodies):
+            raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE for '{old_recs[idx]['key']}': {s_idx} (loaded={len(bodies)})")
+        tb = bodies[s_idx]
         if t_mat is not None:
+            # ALWAYS copy cached transient body before transforming in place!
+            tb = tbm.copy(tb)
             tbm.transform(tb, t_mat)
             old_recs[idx]["bbox_mm"] = _body_bbox_mm(tb)
             if old_recs[idx].get("com_mm"):
@@ -3753,25 +4331,26 @@ def verify_part_parity(
         expected_threads = []
         for th in packet.get("threads", []):
             loc = th.get("location_mm")
+            loc_clean = (
+                _apply_matrix_pt_mm(loc, t_global)
+                if (has_t_global and loc and len(loc) >= 3)
+                else loc
+            )
             tcomp = str(th.get("component") or "").lower()
             in_comp = any(tcomp == cn.lower() for cn in target_comp_names)
             in_bb = (
-                loc and len(loc) >= 3
-                and part_bb[0] <= float(loc[0]) <= part_bb[3]
-                and part_bb[1] <= float(loc[1]) <= part_bb[4]
-                and part_bb[2] <= float(loc[2]) <= part_bb[5]
+                loc_clean and len(loc_clean) >= 3
+                and part_bb[0] <= float(loc_clean[0]) <= part_bb[3]
+                and part_bb[1] <= float(loc_clean[1]) <= part_bb[4]
+                and part_bb[2] <= float(loc_clean[2]) <= part_bb[5]
             )
             if in_comp or in_bb:
-                expected_threads.append(th)
+                expected_threads.append((th, loc_clean))
         if expected_threads:
-            live_threads = _extract_thread_metadata(clean_design)
-            for eth in expected_threads:
-                eloc = eth.get("location_mm")
-                eloc_clean = eloc
-                if eloc and len(eloc) >= 3 and t_global is not None:
-                    pt = adsk.core.Point3D.create(float(eloc[0]) / 10.0, float(eloc[1]) / 10.0, float(eloc[2]) / 10.0)
-                    pt.transformBy(t_global)
-                    eloc_clean = [pt.x * 10.0, pt.y * 10.0, pt.z * 10.0]
+            live_threads = _extract_thread_metadata(
+                clean_design, only_comp_ids=seen_comps or None
+            )
+            for eth, eloc_clean in expected_threads:
                 edes = str(eth.get("designation") or "").lower().replace("×", "x")
                 ecls = str(eth.get("thread_class") or "").strip().lower()
                 eint = eth.get("is_internal")
@@ -3830,12 +4409,35 @@ def verify_part_parity(
         except Exception as exc:
             warnings.append(f"check_dfm failed: {exc}")
 
-    # 7. Local coaxial hole alignment check vs already-placed mating parts & fasteners
+    # 7. Local coaxial hole alignment check vs already-placed mating parts & fasteners (scoped!)
     coaxial_misalignments = []
     if check_coaxial:
         try:
-            c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(clean_design.rootComponent)
-            coax = _ad.build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
+            focus_bboxes_cm = [
+                [float(v) / 10.0 for v in rec["bbox_mm"]]
+                for _, rec in new_matches
+                if rec.get("bbox_mm") and len(rec["bbox_mm"]) == 6
+            ]
+            try:
+                c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(
+                    clean_design.rootComponent,
+                    focus_bboxes_cm=focus_bboxes_cm,
+                    focus_parts=target_comp_names,
+                )
+            except TypeError:
+                try:
+                    c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(
+                        clean_design.rootComponent,
+                        focus_bboxes_cm=focus_bboxes_cm,
+                    )
+                except TypeError:
+                    c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(clean_design.rootComponent)
+            try:
+                coax = _ad.build_coaxial_alignment_matrix(
+                    c_cyls, cots_cylinders=hw_cyls, focus_parts=target_comp_names
+                )
+            except TypeError:
+                coax = _ad.build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
             for pair in coax.get("misaligned_pairs", []):
                 if pair.get("part_a") in target_comp_names or pair.get("part_b") in target_comp_names:
                     coaxial_misalignments.append(pair)

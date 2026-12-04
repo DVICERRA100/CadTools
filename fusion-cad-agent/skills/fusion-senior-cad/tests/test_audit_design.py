@@ -263,6 +263,31 @@ class TestAuditDesignTriageAndReporting(unittest.TestCase):
         self.assertLessEqual(len(concise["intended_fit_candidates_sample"]), 8)
         self.assertLess(len(json.dumps(concise)), len(json.dumps(big)))
 
+        # Verify caps + *_total_count + failure-first prioritization on all 6 verbose lists
+        huge = dict(big)
+        huge["failures"] = [{"check_id": f"f{i}", "remediation": "fix"} for i in range(25)]
+        huge["warnings"] = [f"warn_{i}" for i in range(22)]
+        huge["interferences"] = [{"body1": f"A{i}", "body2": "B", "volume_mm3": 1.0} for i in range(24)]
+        huge["fastener_crash_interferences"] = [{"body1": f"S{i}", "body2": "H", "volume_mm3": 20.0} for i in range(20)]
+        huge["clearance_checks"] = (
+            [{"a": f"P{i}", "b": "Q", "status": "PASS", "measured_mm": 1.0} for i in range(25)]
+            + [{"a": "LateFail", "b": "Q", "status": "FAIL", "measured_mm": 0.0}]
+        )
+        huge["dfm_findings"] = (
+            [{"kind": "fdm_steep_overhang", "severity": "ADVISORY", "idx": i} for i in range(20)]
+            + [{"kind": "fdm_air_bridged_cavity", "severity": "FAIL", "idx": 99}]
+        )
+        c2 = audit_design.build_concise_report(huge)
+        self.assertTrue(c2["truncated"])
+        self.assertEqual((len(c2["failures"]), c2["failures_total_count"]), (15, 25))
+        self.assertEqual((len(c2["warnings"]), c2["warnings_total_count"]), (15, 22))
+        self.assertEqual((len(c2["interferences"]), c2["interferences_total_count"]), (15, 24))
+        self.assertEqual((len(c2["fastener_crash_interferences"]), c2["fastener_crash_interferences_total_count"]), (15, 20))
+        self.assertEqual((len(c2["clearance_checks"]), c2["clearance_checks_total_count"]), (20, 26))
+        self.assertEqual(c2["clearance_checks"][0]["status"], "FAIL")  # prioritized ahead of PASSes!
+        self.assertEqual((len(c2["dfm_findings"]), c2["dfm_findings_total_count"]), (15, 21))
+        self.assertEqual(c2["dfm_findings"][0]["severity"], "FAIL")  # prioritized ahead of ADVISORY!
+
     def test_expanded_timeline_group_and_human_legible_group_classification(self):
         grp = types.SimpleNamespace(name="ImportedMotor")
         tl_exp = ff.FakeTimeline([ff.FakeTimelineItem("F1", is_group=False, parent_group=grp)])
@@ -373,6 +398,305 @@ class TestAuditDesignTriageAndReporting(unittest.TestCase):
         res = audit_design.classify_fastener_bore_fit("DIN912_M3x14", 1.4, False, overlap_frac=0.05, coaxial_err_mm=0.01)
         self.assertEqual(res["metric_size"], "M3")
         self.assertEqual(res["status"], "SUSPICIOUS_FIT")
+
+    def test_scoped_check_interferences_prunes_disjoint_occs_skips_non_focus_volume_and_avoids_other_pairs(self):
+        """Item 8: focus_tops prunes disjoint top-level occs via occ.boundingBox, skips non-focus volume, and checks only focus x (focus U other)."""
+        vol_reads = {"focus": 0, "near_other": 0}
+
+        class _VolCountingBody:
+            def __init__(self, name, key, vol_cm3, bb_cm, tok):
+                self.name = name
+                self._key = key
+                self._vol = vol_cm3
+                self.isSolid = True
+                self.isVisible = True
+                self.entityToken = tok
+                self.nativeObject = None
+                self.boundingBox = ff.FakeBoundingBox3D(bb_cm[:3], bb_cm[3:])
+
+            @property
+            def volume(self):
+                vol_reads[self._key] = vol_reads.get(self._key, 0) + 1
+                return self._vol
+
+        class _BoomIfDescendedOcc:
+            name = "FarMotor:1"
+            fullPathName = "FarMotor:1"
+            isVisible = True
+            isLightBulbOn = True
+            isReferencedComponent = True
+            component = types.SimpleNamespace(name="FarMotor", attributes=ff.FakeAttributes())
+            boundingBox = ff.FakeBoundingBox3D((50, 50, 50), (60, 60, 60))
+
+            @property
+            def bRepBodies(self):
+                raise AssertionError("Must prune disjoint top-level occ via occ.boundingBox BEFORE descending!")
+
+            @property
+            def childOccurrences(self):
+                raise AssertionError("Must prune disjoint top-level occ BEFORE childOccurrences!")
+
+        b_focus = _VolCountingBody("FocusBody", "focus", 10.0, (0, 0, 0, 2, 2, 2), "tok-f")
+        b_near = _VolCountingBody("NearBody", "near_other", 8.0, (1, 0, 0, 3, 2, 2), "tok-n")
+        occ_focus = types.SimpleNamespace(
+            name="Housing:1", fullPathName="Housing:1", isVisible=True, isLightBulbOn=True,
+            isReferencedComponent=False, boundingBox=ff.FakeBoundingBox3D((0, 0, 0), (2, 2, 2)),
+            component=types.SimpleNamespace(name="Housing", attributes=ff.FakeAttributes()),
+            bRepBodies=ff.FakeCollection([b_focus]), childOccurrences=ff.FakeCollection(),
+        )
+        occ_near = types.SimpleNamespace(
+            name="Cover:1", fullPathName="Cover:1", isVisible=True, isLightBulbOn=True,
+            isReferencedComponent=False, boundingBox=ff.FakeBoundingBox3D((1, 0, 0), (3, 2, 2)),
+            component=types.SimpleNamespace(name="Cover", attributes=ff.FakeAttributes()),
+            bRepBodies=ff.FakeCollection([b_near]), childOccurrences=ff.FakeCollection(),
+        )
+        root = types.SimpleNamespace(
+            name="Root",
+            bRepBodies=ff.FakeCollection(),
+            occurrences=ff.FakeCollection([occ_focus, occ_near, _BoomIfDescendedOcc()]),
+        )
+        captured_batches = []
+        des = types.SimpleNamespace(
+            rootComponent=root,
+            createInterferenceInput=lambda col: (
+                captured_batches.append([col.item(i).name for i in range(col.count)])
+                or types.SimpleNamespace(areCoincidentFacesIncluded=True)
+            ),
+            analyzeInterference=lambda inp: ff.FakeCollection([]),
+        )
+        with ff.patch_adsk([audit_design], ff.build_fake_adsk()):
+            out = audit_design.check_interferences(des, focus_tops=["Housing"])
+        self.assertEqual(len(captured_batches), 1)
+        self.assertEqual(set(captured_batches[0]), {"FocusBody", "NearBody"})
+        self.assertEqual(vol_reads["near_other"], 0)  # non-focus volume skipped!
+        self.assertEqual(out["checked_bodies"], 2)
+
+        # Also verify when `body_records` IS provided: non-focus x non-focus overlapping pairs are NOT checked!
+        b_o1 = _VolCountingBody("Other1", "o1", 5.0, (20, 0, 0, 22, 2, 2), "tok-o1")
+        b_o2 = _VolCountingBody("Other2", "o2", 5.0, (21, 0, 0, 23, 2, 2), "tok-o2")
+        pre_recs = [
+            {"body": b_focus, "top": "Housing:1", "comp": "Housing", "path": "Housing:1/FocusBody", "bbox": (0, 0, 0, 2, 2, 2), "vol_mm3": 10000.0, "is_hw_leaf": False, "is_custom": True},
+            {"body": b_o1, "top": "FarA:1", "comp": "FarA", "path": "FarA:1/Other1", "bbox": (20, 0, 0, 22, 2, 2), "vol_mm3": None, "is_hw_leaf": False, "is_custom": True},
+            {"body": b_o2, "top": "FarB:1", "comp": "FarB", "path": "FarB:1/Other2", "bbox": (21, 0, 0, 23, 2, 2), "vol_mm3": None, "is_hw_leaf": False, "is_custom": True},
+        ]
+        captured_batches.clear()
+        with ff.patch_adsk([audit_design], ff.build_fake_adsk()):
+            out2 = audit_design.check_interferences(des, focus_tops=["Housing"], body_records=pre_recs)
+        self.assertEqual(captured_batches, [])
+        self.assertEqual(out2["batches"], 0)
+
+    def test_coaxial_collector_single_bbox_focus_pruning_and_matrix_focus_parts(self):
+        """Item 8: `_collect_live_cylinders_for_coaxial` reads `f.boundingBox` once, prunes by `focus_bboxes_cm`, and `build_coaxial_alignment_matrix` filters by `focus_parts`."""
+        bbox_reads = [0]
+
+        class _CylFace:
+            def __init__(self, ori_cm, radius_cm, bb_min_cm, bb_max_cm, area_cm2):
+                self.geometry = types.SimpleNamespace(
+                    surfaceType=2,
+                    origin=ff.FakePoint3D(*ori_cm),
+                    axis=ff.FakeVector3D(0.0, 1.0, 0.0),
+                    radius=radius_cm,
+                )
+                self._bb = ff.FakeBoundingBox3D(bb_min_cm, bb_max_cm)
+                self.pointOnFace = ff.FakePoint3D(ori_cm[0] + radius_cm, ori_cm[1] + 0.5, ori_cm[2])
+                self.area = area_cm2
+                # Inward normal (-1, 0, 0) for concave bore
+                self.evaluator = types.SimpleNamespace(
+                    getNormalAtPoint=lambda pt: (True, ff.FakeVector3D(-1.0, 0.0, 0.0))
+                )
+
+            @property
+            def boundingBox(self):
+                bbox_reads[0] += 1
+                return self._bb
+
+        cyl_face = _CylFace((1.0, 0.0, 0.0), 0.16, (0.84, 0.0, -0.16), (1.16, 1.0, 0.16), math.pi * 0.32 * 1.0)
+        body_near = types.SimpleNamespace(
+            name="NearB", isSolid=True, isVisible=True,
+            boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, -1.0), (2.0, 1.0, 1.0)),
+            faces=ff.FakeCollection([cyl_face]),
+        )
+        occ_near = types.SimpleNamespace(
+            name="Housing:1", isVisible=True, isLightBulbOn=True, isReferencedComponent=False,
+            boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, -1.0), (2.0, 1.0, 1.0)),
+            component=types.SimpleNamespace(name="Housing", attributes=ff.FakeAttributes()),
+            bRepBodies=ff.FakeCollection([body_near]),
+            childOccurrences=ff.FakeCollection(),
+        )
+
+        class _FarOcc:
+            name = "FarPlate:1"
+            isVisible = True
+            isLightBulbOn = True
+            isReferencedComponent = False
+            boundingBox = ff.FakeBoundingBox3D((30.0, 0.0, 0.0), (35.0, 1.0, 1.0))
+            component = types.SimpleNamespace(name="FarPlate", attributes=ff.FakeAttributes())
+            childOccurrences = ff.FakeCollection()
+
+            @property
+            def bRepBodies(self):
+                raise AssertionError("Disjoint occurrence must be pruned by focus_bboxes_cm!")
+
+        root = types.SimpleNamespace(
+            occurrences=ff.FakeCollection([occ_near, _FarOcc()]),
+        )
+        fake_adsk = ff.build_fake_adsk()
+        fake_adsk.core.SurfaceTypes = types.SimpleNamespace(CylinderSurfaceType=2)
+        fake_adsk.core.Cylinder = types.SimpleNamespace(cast=lambda g: g)
+        with ff.patch_adsk([audit_design], fake_adsk):
+            c_cyls, hw_cyls = audit_design._collect_live_cylinders_for_coaxial(
+                root, focus_bboxes_cm=[(0.0, 0.0, -1.0, 2.0, 1.0, 1.0)]
+            )
+        self.assertEqual(len(c_cyls), 1)
+        self.assertEqual(len(hw_cyls), 0)
+        self.assertEqual(bbox_reads[0], 1)  # NO duplicate f.boundingBox read!
+
+        # Verify `build_coaxial_alignment_matrix(focus_parts=...)` checks ONLY pairs touching focus_parts
+        cyls = [
+            {"part": "Housing", "body": "H", "origin_mm": (10.0, 0.0, 0.0), "axis": (0, 1, 0), "dia_mm": 3.2, "axial_span_mm": (0.0, 10.0)},
+            {"part": "Cover", "body": "C", "origin_mm": (10.5, 10.0, 0.0), "axis": (0, 1, 0), "dia_mm": 3.2, "axial_span_mm": (10.0, 15.0)},
+            {"part": "FarA", "body": "FA", "origin_mm": (90.0, 0.0, 0.0), "axis": (0, 1, 0), "dia_mm": 3.2, "axial_span_mm": (0.0, 10.0)},
+            {"part": "FarB", "body": "FB", "origin_mm": (90.6, 10.0, 0.0), "axis": (0, 1, 0), "dia_mm": 3.2, "axial_span_mm": (10.0, 15.0)},
+        ]
+        full_mat = audit_design.build_coaxial_alignment_matrix(cyls)
+        self.assertEqual(full_mat["misaligned_count"], 2)
+        scoped_mat = audit_design.build_coaxial_alignment_matrix(cyls, focus_parts=["Housing"])
+        self.assertEqual(scoped_mat["misaligned_count"], 1)
+        self.assertEqual(scoped_mat["misaligned_pairs"][0]["part_a"], "Housing")
+        self.assertEqual(scoped_mat["misaligned_pairs"][0]["part_b"], "Cover")
+
+    def test_single_pass_fdm_static_dfm_scan_and_cots_pruned_walk(self):
+        """Items 8 & 10: FDM `_static_dfm_scan` visits `body.faces` strictly ONCE, defers sacrificial CB resolution, and prunes COTS subtrees."""
+        class _CountingFaces(ff.FakeCollection):
+            def __init__(self, items):
+                super().__init__(items)
+                self.item_reads = 0
+
+            def item(self, index):
+                self.item_reads += 1
+                return super().item(index)
+
+        class _Vec(ff.FakeVector3D):
+            @property
+            def length(self):
+                return math.sqrt(self.x ** 2 + self.y ** 2 + self.z ** 2)
+
+            def dotProduct(self, other):
+                return self.x * other.x + self.y * other.y + self.z * other.z
+
+            def crossProduct(self, other):
+                return _Vec(
+                    self.y * other.z - self.z * other.y,
+                    self.z * other.x - self.x * other.z,
+                    self.x * other.y - self.y * other.x,
+                )
+
+        def _planar_face(normal_xyz, pt_cm, bb_min_cm, bb_max_cm, area_cm2):
+            n = _Vec(*normal_xyz)
+            return types.SimpleNamespace(
+                geometry=types.SimpleNamespace(surfaceType=0),
+                pointOnFace=ff.FakePoint3D(*pt_cm),
+                boundingBox=ff.FakeBoundingBox3D(bb_min_cm, bb_max_cm),
+                area=area_cm2,
+                edges=ff.FakeCollection(),
+                evaluator=types.SimpleNamespace(getNormalAtPoint=lambda p: (True, _Vec(n.x, n.y, n.z))),
+            )
+
+        # Order matters: sacrificial CB down-face appears BEFORE its matching up-face (+0.2 mm above)
+        f_cb_down = _planar_face((0, -1, 0), (1.0, 1.0, 1.0), (0.7, 1.0, 0.7), (1.3, 1.0, 1.3), 0.28)
+        f_air_cavity = _planar_face((0, -1, 0), (5.0, 1.5, 5.0), (4.0, 1.5, 4.0), (6.0, 1.5, 6.0), 4.0)
+        f_cb_up = _planar_face((0, 1, 0), (1.0, 1.02, 1.0), (0.7, 1.02, 0.7), (1.3, 1.02, 1.3), 0.28)
+        faces = _CountingFaces([f_cb_down, f_air_cavity, f_cb_up])
+
+        body = types.SimpleNamespace(
+            name="MountBody", isSolid=True, isVisible=True,
+            boundingBox=ff.FakeBoundingBox3D((0, 0, 0), (8, 3, 8)),
+            faces=faces,
+        )
+        comp = types.SimpleNamespace(name="Mount", attributes=ff.FakeAttributes(), bRepBodies=ff.FakeCollection([body]))
+        occ_custom = types.SimpleNamespace(
+            name="Mount:1", isVisible=True, isLightBulbOn=True, isReferencedComponent=False,
+            component=comp, bRepBodies=ff.FakeCollection([body]), childOccurrences=ff.FakeCollection(),
+        )
+
+        class _LinkedCotsOcc:
+            name = "BigMotor:1"
+            isVisible = True
+            isLightBulbOn = True
+            isReferencedComponent = True
+            component = types.SimpleNamespace(name="BigMotor", attributes=ff.FakeAttributes())
+
+            @property
+            def childOccurrences(self):
+                raise AssertionError("Must NOT descend into linked COTS subtree!")
+
+        class _RootNoAllOccs:
+            name = "Root"
+            occurrences = ff.FakeCollection([occ_custom, _LinkedCotsOcc()])
+            bRepBodies = ff.FakeCollection()
+
+            @property
+            def allOccurrences(self):
+                raise AssertionError("_static_dfm_scan must use top-down _walk_custom_occs, NEVER root.allOccurrences!")
+
+        fake_adsk = ff.build_fake_adsk()
+        fake_adsk.core.Vector3D = _Vec
+        fake_adsk.core.SurfaceTypes = types.SimpleNamespace(PlaneSurfaceType=0, CylinderSurfaceType=2, TorusSurfaceType=4)
+        brief = {"parts": {"Mount": {"process": "fdm", "primary_axis": [0, 1, 0]}}}
+
+        with ff.patch_adsk([audit_design], fake_adsk):
+            findings = audit_design._static_dfm_scan(_RootNoAllOccs(), brief)
+
+        # Strictly ONE pass over `body.faces`!
+        self.assertEqual(faces.item_reads, faces.count)
+        # Sacrificial CB exempted despite appearing before up-face; real air cavity flagged!
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["kind"], "fdm_air_bridged_cavity")
+        self.assertEqual(findings[0]["severity"], "FAIL")
+
+    def test_evaluate_brief_clearances_uses_one_pass_index_and_resolved_pairs_cache(self):
+        """Items 8 & 10: `_evaluate_brief_clearances` resolves via 1-pass index and honors `resolved_pairs`."""
+        occ_a = types.SimpleNamespace(name="Housing:1", fullPathName="Housing:1", component=types.SimpleNamespace(name="Housing"))
+        occ_b = types.SimpleNamespace(name="Rotor:1", fullPathName="Motor:1+Rotor:1", component=types.SimpleNamespace(name="Rotor"))
+
+        class _CountingColl(ff.FakeCollection):
+            def __init__(self, items):
+                super().__init__(items)
+                self.reads = 0
+
+            def item(self, i):
+                self.reads += 1
+                return super().item(i)
+
+        all_occs = _CountingColl([occ_a, occ_b])
+        root = types.SimpleNamespace(
+            occurrences=ff.FakeCollection([occ_a]),
+            allOccurrences=all_occs,
+            bRepBodies=ff.FakeCollection(),
+        )
+        fake_adsk = ff.build_fake_adsk()
+        fake_adsk.core.Application.get().measureManager = types.SimpleNamespace(
+            measureMinimumDistance=lambda a, b: types.SimpleNamespace(value=0.12)  # 1.2 mm
+        )
+        brief = {
+            "clearances": [
+                {"a": "Housing", "b": "Motor:1+Rotor:1", "min_mm": 0.5},
+                {"a": "Housing:1", "b": "Rotor", "min_mm": 0.5},
+            ]
+        }
+        cache = {}
+        with ff.patch_adsk([audit_design], fake_adsk):
+            checks, viols = audit_design._evaluate_brief_clearances(root, brief, resolved_pairs=cache)
+            # 1-pass index built once (2 items read, NOT 4x per spec!)
+            self.assertEqual(all_occs.reads, 2)
+            self.assertEqual(len(viols), 0)
+            self.assertEqual(len(checks), 2)
+            self.assertEqual(len(cache), 2)
+            # Second call with populated `resolved_pairs` does ZERO occurrence reads!
+            checks2, viols2 = audit_design._evaluate_brief_clearances(root, brief, resolved_pairs=cache)
+            self.assertEqual(all_occs.reads, 2)
+            self.assertEqual(len(viols2), 0)
+            self.assertEqual(len(checks2), 2)
 
 
 if __name__ == "__main__":

@@ -389,81 +389,142 @@ def scan_rgba_diff_heatmap(
     tile_h: int,
     diff_threshold: int = 24,
     gain: float = 8.0,
-) -> Tuple[bytearray, int, int, int]:
+    out_buf=None,
+) -> Tuple[object, int, int, int]:
     """
-    C-speed zero-scanline-skipping difference heatmap scanner for RGBA `kCGBlendModeDifference`
-    buffers. Because `bytes == zero_row` runs in C `memcmp`, clean parity views skip 95-100% of
-    scanlines in < 3 ms while producing byte-identical output and cluster counts!
-    Returns `(out_rgba_bytearray, raw_diff_px, cluster_diff_px, max_channel_diff)`.
+    C-speed zero-scanline & 16-pixel-chunk-skipping difference heatmap scanner for RGBA
+    `kCGBlendModeDifference` buffers. Uses zero-copy `memoryview` slices so clean parity views
+    skip 95-100% of scanlines and identical 64-byte chunks in C `memcmp` while producing
+    byte-identical output and cluster counts.
+    When `out_buf` is provided (e.g. a ctypes `c_ubyte` array or preallocated `bytearray`),
+    writes directly into `memoryview(out_buf)` with zero intermediate copy and returns `out_buf`.
+    Returns `(out_rgba_buffer, raw_diff_px, cluster_diff_px, max_channel_diff)`.
     """
     stride = tile_w * 4
+    n_px = tile_w * tile_h
+    total_bytes = n_px * 4
     # CoreGraphics kCGBlendModeDifference on opaque RGBA leaves identical pixels as (0, 0, 0, 255)
     zero_row_opaque = b"\x00\x00\x00\xff" * tile_w
     zero_row_clear = b"\x00\x00\x00\x00" * tile_w
-    bg_row = bytes((20, 22, 26, 255)) * tile_w
+    chunk_px = 16
+    chunk_bytes = chunk_px * 4
+    zero_chunk_opaque = b"\x00\x00\x00\xff" * chunk_px
+    zero_chunk_clear = b"\x00\x00\x00\x00" * chunk_px
+    bg_full = bytes((20, 22, 26, 255)) * n_px
 
-    out_mv = bytearray(bg_row * tile_h)
-    exceeds = bytearray(tile_w * tile_h)
+    if out_buf is None:
+        result_buf = bytearray(bg_full)
+        out_view = memoryview(result_buf)
+    else:
+        result_buf = out_buf
+        out_view = memoryview(out_buf).cast("B")
+        out_view[:total_bytes] = bg_full
+
+    raw_view = memoryview(raw_bytes).cast("B")
+    exceeds = bytearray(n_px)
     max_ch = 0
     raw_diff_px = 0
     active_rows = []
+    can_skip_chunks = diff_threshold > 0
+    limit_chunk = tile_w - chunk_px
 
-    for y in range(tile_h):
-        r0 = y * stride
-        r1 = r0 + stride
-        row = raw_bytes[r0:r1]
-        if row == zero_row_opaque or row == zero_row_clear:
-            continue
-        row_px_off = y * tile_w
-        row_has_exceed = False
-        for x in range(tile_w):
-            off = x * 4
-            dr = row[off]
-            dg = row[off + 1]
-            db = row[off + 2]
-            m = dr if dr >= dg else dg
-            if db > m:
-                m = db
-            if m > max_ch:
-                max_ch = m
-            g_off = r0 + off
-            if m >= diff_threshold:
-                exceeds[row_px_off + x] = 1
-                raw_diff_px += 1
-                row_has_exceed = True
-                amp = min(255, int(m * gain))
-                out_mv[g_off] = 255
-                out_mv[g_off + 1] = max(40, 255 - amp // 2)
-                out_mv[g_off + 2] = amp
-                out_mv[g_off + 3] = 255
-            elif m > 0:
-                out_mv[g_off] = 20 + (dr >> 2)
-                out_mv[g_off + 1] = 22 + (dg >> 2)
-                out_mv[g_off + 2] = 26 + (db >> 2)
-                out_mv[g_off + 3] = 255
-        if row_has_exceed:
-            active_rows.append(y)
-
-    cluster_diff_px = 0
-    if raw_diff_px > 0:
-        w = tile_w
-        for y in active_rows:
-            if y <= 0 or y >= tile_h - 1:
+    try:
+        for y in range(tile_h):
+            r0 = y * stride
+            row = raw_view[r0 : r0 + stride]
+            if row == zero_row_opaque or row == zero_row_clear:
                 continue
-            row_off = y * w
-            for x in range(1, w - 1):
-                if exceeds[row_off + x]:
-                    nb = (
-                        exceeds[row_off - w + x - 1] + exceeds[row_off - w + x] + exceeds[row_off - w + x + 1]
-                        + exceeds[row_off + x - 1] + exceeds[row_off + x + 1]
-                        + exceeds[row_off + w + x - 1] + exceeds[row_off + w + x] + exceeds[row_off + w + x + 1]
-                    )
-                    if nb >= 3:
-                        cluster_diff_px += 1
-                        off = (row_off + x) * 4
-                        out_mv[off] = 255
-                        out_mv[off + 1] = 35
-                        out_mv[off + 2] = 140
-                        out_mv[off + 3] = 255
+            row_px_off = y * tile_w
+            row_has_exceed = False
+            x = 0
+            if can_skip_chunks:
+                while x <= limit_chunk:
+                    c_off = x * 4
+                    chunk = row[c_off : c_off + chunk_bytes]
+                    if chunk == zero_chunk_opaque or chunk == zero_chunk_clear:
+                        x += chunk_px
+                        continue
+                    end_x = x + chunk_px
+                    while x < end_x:
+                        off = x * 4
+                        dr = row[off]
+                        dg = row[off + 1]
+                        db = row[off + 2]
+                        m = dr if dr >= dg else dg
+                        if db > m:
+                            m = db
+                        if m > max_ch:
+                            max_ch = m
+                        if m >= diff_threshold:
+                            exceeds[row_px_off + x] = 1
+                            raw_diff_px += 1
+                            row_has_exceed = True
+                            amp = min(255, int(m * gain))
+                            g_off = r0 + off
+                            out_view[g_off] = 255
+                            out_view[g_off + 1] = max(40, 255 - amp // 2)
+                            out_view[g_off + 2] = amp
+                            out_view[g_off + 3] = 255
+                        elif m > 0:
+                            g_off = r0 + off
+                            out_view[g_off] = 20 + (dr >> 2)
+                            out_view[g_off + 1] = 22 + (dg >> 2)
+                            out_view[g_off + 2] = 26 + (db >> 2)
+                            out_view[g_off + 3] = 255
+                        x += 1
+            while x < tile_w:
+                off = x * 4
+                dr = row[off]
+                dg = row[off + 1]
+                db = row[off + 2]
+                m = dr if dr >= dg else dg
+                if db > m:
+                    m = db
+                if m > max_ch:
+                    max_ch = m
+                if m >= diff_threshold:
+                    exceeds[row_px_off + x] = 1
+                    raw_diff_px += 1
+                    row_has_exceed = True
+                    amp = min(255, int(m * gain))
+                    g_off = r0 + off
+                    out_view[g_off] = 255
+                    out_view[g_off + 1] = max(40, 255 - amp // 2)
+                    out_view[g_off + 2] = amp
+                    out_view[g_off + 3] = 255
+                elif m > 0:
+                    g_off = r0 + off
+                    out_view[g_off] = 20 + (dr >> 2)
+                    out_view[g_off + 1] = 22 + (dg >> 2)
+                    out_view[g_off + 2] = 26 + (db >> 2)
+                    out_view[g_off + 3] = 255
+                x += 1
+            if row_has_exceed:
+                active_rows.append(y)
 
-    return out_mv, raw_diff_px, cluster_diff_px, max_ch
+        cluster_diff_px = 0
+        if raw_diff_px > 0:
+            w = tile_w
+            for y in active_rows:
+                if y <= 0 or y >= tile_h - 1:
+                    continue
+                row_off = y * w
+                for x in range(1, w - 1):
+                    if exceeds[row_off + x]:
+                        nb = (
+                            exceeds[row_off - w + x - 1] + exceeds[row_off - w + x] + exceeds[row_off - w + x + 1]
+                            + exceeds[row_off + x - 1] + exceeds[row_off + x + 1]
+                            + exceeds[row_off + w + x - 1] + exceeds[row_off + w + x] + exceeds[row_off + w + x + 1]
+                        )
+                        if nb >= 3:
+                            cluster_diff_px += 1
+                            off = (row_off + x) * 4
+                            out_view[off] = 255
+                            out_view[off + 1] = 35
+                            out_view[off + 2] = 140
+                            out_view[off + 3] = 255
+    finally:
+        out_view.release()
+        raw_view.release()
+
+    return result_buf, raw_diff_px, cluster_diff_px, max_ch

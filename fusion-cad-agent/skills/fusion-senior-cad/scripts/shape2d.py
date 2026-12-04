@@ -79,20 +79,31 @@ def _safe_eval_ast(node, params: Dict[str, float], ast_mod) -> float:
     raise ValueError(f"Unsupported expression syntax: {ast_mod.dump(node)}")
 
 
-def eval_mm(val: Val, params: Optional[Dict[str, float]] = None, design=None) -> float:
-    """Evaluate a literal mm float/int or an `fx` expression string to mm."""
+def eval_mm(
+    val: Val,
+    params: Optional[Dict[str, float]] = None,
+    design=None,
+    eval_cache: Optional[Dict[str, float]] = None,
+) -> float:
+    """Evaluate a literal mm float/int or an `fx` expression string to mm (with optional per-call cache)."""
     if isinstance(val, (int, float)):
         return float(val)
     s = str(val).strip()
+    if eval_cache is not None and s in eval_cache:
+        return eval_cache[s]
     if design is not None:
-        return float(design.unitsManager.evaluateExpression(s, "mm")) * 10.0
-    # Strip trailing 'mm' unit for pure-Python evaluation
-    cleaned = s[:-2].strip() if s.lower().endswith(" mm") or (s.lower().endswith("mm") and len(s) > 2 and s[-3].isdigit()) else s
-    try:
-        return float(cleaned)
-    except ValueError:
-        import ast as _ast
-        return _safe_eval_ast(_ast.parse(cleaned, mode="eval"), params or {}, _ast)
+        res = float(design.unitsManager.evaluateExpression(s, "mm")) * 10.0
+    else:
+        # Strip trailing 'mm' unit for pure-Python evaluation
+        cleaned = s[:-2].strip() if s.lower().endswith(" mm") or (s.lower().endswith("mm") and len(s) > 2 and s[-3].isdigit()) else s
+        try:
+            res = float(cleaned)
+        except ValueError:
+            import ast as _ast
+            res = _safe_eval_ast(_ast.parse(cleaned, mode="eval"), params or {}, _ast)
+    if eval_cache is not None:
+        eval_cache[s] = res
+    return res
 
 
 def to_expr(val: Val) -> str:
@@ -235,7 +246,7 @@ class Shape2D:
     def bounds(self, params: Optional[Dict[str, float]] = None, design=None) -> Tuple[float, float, float, float]:
         raise NotImplementedError
 
-    def bake(self, params: Optional[Dict[str, float]] = None, design=None) -> "Shape2D":
+    def bake(self, params: Optional[Dict[str, float]] = None, design=None, eval_cache: Optional[Dict[str, float]] = None) -> "Shape2D":
         """Pre-resolve all fx expressions and bitangent quads once for ultra-fast repeated `contains()` queries."""
         return self
 
@@ -257,8 +268,10 @@ class Union(Shape2D):
         bs = [c.bounds(params, design) for c in self.children]
         return (min(b[0] for b in bs), min(b[1] for b in bs), max(b[2] for b in bs), max(b[3] for b in bs))
 
-    def bake(self, params=None, design=None) -> "Union":
-        return Union(*(c.bake(params, design) for c in self.children))
+    def bake(self, params=None, design=None, eval_cache=None) -> "Union":
+        if eval_cache is None and design is not None:
+            eval_cache = {}
+        return Union(*(c.bake(params, design, eval_cache=eval_cache) for c in self.children))
 
     def iter_leaves(self):
         for c in self.children:
@@ -278,8 +291,13 @@ class Subtract(Shape2D):
     def bounds(self, params=None, design=None):
         return self.base.bounds(params, design)
 
-    def bake(self, params=None, design=None) -> "Subtract":
-        return Subtract(self.base.bake(params, design), *(c.bake(params, design) for c in self.cutters))
+    def bake(self, params=None, design=None, eval_cache=None) -> "Subtract":
+        if eval_cache is None and design is not None:
+            eval_cache = {}
+        return Subtract(
+            self.base.bake(params, design, eval_cache=eval_cache),
+            *(c.bake(params, design, eval_cache=eval_cache) for c in self.cutters),
+        )
 
     def iter_leaves(self):
         yield from self.base.iter_leaves()
@@ -298,8 +316,10 @@ class Intersect(Shape2D):
         bs = [c.bounds(params, design) for c in self.children]
         return (max(b[0] for b in bs), max(b[1] for b in bs), min(b[2] for b in bs), min(b[3] for b in bs))
 
-    def bake(self, params=None, design=None) -> "Intersect":
-        return Intersect(*(c.bake(params, design) for c in self.children))
+    def bake(self, params=None, design=None, eval_cache=None) -> "Intersect":
+        if eval_cache is None and design is not None:
+            eval_cache = {}
+        return Intersect(*(c.bake(params, design, eval_cache=eval_cache) for c in self.children))
 
     def iter_leaves(self):
         for c in self.children:
@@ -318,8 +338,13 @@ class Xor(Shape2D):
         ba, bb = self.a.bounds(params, design), self.b.bounds(params, design)
         return (min(ba[0], bb[0]), min(ba[1], bb[1]), max(ba[2], bb[2]), max(ba[3], bb[3]))
 
-    def bake(self, params=None, design=None) -> "Xor":
-        return Xor(self.a.bake(params, design), self.b.bake(params, design))
+    def bake(self, params=None, design=None, eval_cache=None) -> "Xor":
+        if eval_cache is None and design is not None:
+            eval_cache = {}
+        return Xor(
+            self.a.bake(params, design, eval_cache=eval_cache),
+            self.b.bake(params, design, eval_cache=eval_cache),
+        )
 
     def iter_leaves(self):
         yield from self.a.iter_leaves()
@@ -417,8 +442,12 @@ class Circle(Shape2D):
         self.cy = cy
         self.r = r
 
-    def bake(self, params=None, design=None) -> _BakedCircle:
-        return _BakedCircle(eval_mm(self.cx, params, design), eval_mm(self.cy, params, design), eval_mm(self.r, params, design))
+    def bake(self, params=None, design=None, eval_cache=None) -> _BakedCircle:
+        return _BakedCircle(
+            eval_mm(self.cx, params, design, eval_cache=eval_cache),
+            eval_mm(self.cy, params, design, eval_cache=eval_cache),
+            eval_mm(self.r, params, design, eval_cache=eval_cache),
+        )
 
     def contains(self, x, y, params=None, design=None) -> bool:
         cx = eval_mm(self.cx, params, design)
@@ -448,11 +477,11 @@ class Rect(Shape2D):
         self.w = w
         self.h = h
 
-    def bake(self, params=None, design=None) -> _BakedRect:
-        cx = eval_mm(self.cx, params, design)
-        cy = eval_mm(self.cy, params, design)
-        hw = 0.5 * eval_mm(self.w, params, design)
-        hh = 0.5 * eval_mm(self.h, params, design)
+    def bake(self, params=None, design=None, eval_cache=None) -> _BakedRect:
+        cx = eval_mm(self.cx, params, design, eval_cache=eval_cache)
+        cy = eval_mm(self.cy, params, design, eval_cache=eval_cache)
+        hw = 0.5 * eval_mm(self.w, params, design, eval_cache=eval_cache)
+        hh = 0.5 * eval_mm(self.h, params, design, eval_cache=eval_cache)
         return _BakedRect(cx - hw, cy - hh, cx + hw, cy + hh)
 
     def contains(self, x, y, params=None, design=None) -> bool:
@@ -493,14 +522,18 @@ class TangentHull(Shape2D):
             pairs.append((n - 1, 0))
         return pairs
 
-    def _resolved_nodes(self, params=None, design=None) -> List[Tuple[float, float, float]]:
+    def _resolved_nodes(self, params=None, design=None, eval_cache=None) -> List[Tuple[float, float, float]]:
         return [
-            (eval_mm(cx, params, design), eval_mm(cy, params, design), eval_mm(r, params, design))
+            (
+                eval_mm(cx, params, design, eval_cache=eval_cache),
+                eval_mm(cy, params, design, eval_cache=eval_cache),
+                eval_mm(r, params, design, eval_cache=eval_cache),
+            )
             for cx, cy, r in self.nodes
         ]
 
-    def bake(self, params=None, design=None) -> _BakedTangentHull:
-        return _BakedTangentHull(self._resolved_nodes(params, design), self._pairs(), self.closed)
+    def bake(self, params=None, design=None, eval_cache=None) -> _BakedTangentHull:
+        return _BakedTangentHull(self._resolved_nodes(params, design, eval_cache=eval_cache), self._pairs(), self.closed)
 
     def contains(self, x, y, params=None, design=None) -> bool:
         pts = self._resolved_nodes(params, design)
@@ -561,11 +594,14 @@ class Polygon(Shape2D):
             raise ValueError("Polygon requires at least 3 vertices.")
         self.points = list(points)
 
-    def _resolved(self, params=None, design=None) -> List[Tuple[float, float]]:
-        return [(eval_mm(x, params, design), eval_mm(y, params, design)) for x, y in self.points]
+    def _resolved(self, params=None, design=None, eval_cache=None) -> List[Tuple[float, float]]:
+        return [
+            (eval_mm(x, params, design, eval_cache=eval_cache), eval_mm(y, params, design, eval_cache=eval_cache))
+            for x, y in self.points
+        ]
 
-    def bake(self, params=None, design=None) -> _BakedPolygon:
-        return _BakedPolygon(self._resolved(params, design))
+    def bake(self, params=None, design=None, eval_cache=None) -> _BakedPolygon:
+        return _BakedPolygon(self._resolved(params, design, eval_cache=eval_cache))
 
     def contains(self, x, y, params=None, design=None) -> bool:
         return point_in_polygon(x, y, self._resolved(params, design))
@@ -667,16 +703,16 @@ class RoundedRect(Shape2D):
     def __init__(self, cx: Val, cy: Val, w: Val, h: Val, r: Val):
         self.cx, self.cy, self.w, self.h, self.r = cx, cy, w, h, r
 
-    def _eval(self, params=None, design=None) -> Tuple[float, float, float, float, float]:
-        cx = eval_mm(self.cx, params, design)
-        cy = eval_mm(self.cy, params, design)
-        w = eval_mm(self.w, params, design)
-        h = eval_mm(self.h, params, design)
-        r = min(eval_mm(self.r, params, design), 0.5 * min(w, h) - 1e-6)
+    def _eval(self, params=None, design=None, eval_cache=None) -> Tuple[float, float, float, float, float]:
+        cx = eval_mm(self.cx, params, design, eval_cache=eval_cache)
+        cy = eval_mm(self.cy, params, design, eval_cache=eval_cache)
+        w = eval_mm(self.w, params, design, eval_cache=eval_cache)
+        h = eval_mm(self.h, params, design, eval_cache=eval_cache)
+        r = min(eval_mm(self.r, params, design, eval_cache=eval_cache), 0.5 * min(w, h) - 1e-6)
         return cx, cy, w, h, max(0.0, r)
 
-    def bake(self, params=None, design=None) -> "RoundedRect":
-        cx, cy, w, h, r = self._eval(params, design)
+    def bake(self, params=None, design=None, eval_cache=None) -> "RoundedRect":
+        cx, cy, w, h, r = self._eval(params, design, eval_cache=eval_cache)
         return RoundedRect(cx, cy, w, h, r)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
@@ -718,18 +754,22 @@ class RoundedPoly(Shape2D):
             for v in vertices
         ]
 
-    def _eval_verts(self, params=None, design=None) -> List[Tuple[float, float, float]]:
+    def _eval_verts(self, params=None, design=None, eval_cache=None) -> List[Tuple[float, float, float]]:
         return [
-            (eval_mm(x, params, design), eval_mm(y, params, design), max(0.0, eval_mm(r, params, design)))
+            (
+                eval_mm(x, params, design, eval_cache=eval_cache),
+                eval_mm(y, params, design, eval_cache=eval_cache),
+                max(0.0, eval_mm(r, params, design, eval_cache=eval_cache)),
+            )
             for x, y, r in self.vertices
         ]
 
-    def to_loop2d(self, params=None, design=None) -> "Loop2D":
-        segs = _rounded_poly_segments(self._eval_verts(params, design))
+    def to_loop2d(self, params=None, design=None, eval_cache=None) -> "Loop2D":
+        segs = _rounded_poly_segments(self._eval_verts(params, design, eval_cache=eval_cache))
         return Loop2D(segs)
 
-    def bake(self, params=None, design=None) -> "Loop2D":
-        return self.to_loop2d(params, design)
+    def bake(self, params=None, design=None, eval_cache=None) -> "Loop2D":
+        return self.to_loop2d(params, design, eval_cache=eval_cache)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
         return self.to_loop2d(params, design).contains(x, y)
@@ -757,11 +797,11 @@ class Loop2D(Shape2D):
         self.anchor_params = dict(anchor_params or {})
         self._cached_ring: Optional[List[Tuple[float, float]]] = None
 
-    def _eval_segments(self, params=None, design=None) -> List[list]:
+    def _eval_segments(self, params=None, design=None, eval_cache=None) -> List[list]:
         out = []
         for s in self.segments:
             kind = str(s[0]).upper()
-            vals = [eval_mm(v, params, design) for v in s[1:]]
+            vals = [eval_mm(v, params, design, eval_cache=eval_cache) for v in s[1:]]
             out.append([kind] + vals)
         return out
 
@@ -798,8 +838,8 @@ class Loop2D(Shape2D):
             self._cached_ring = ring
         return ring
 
-    def bake(self, params=None, design=None) -> "Loop2D":
-        return Loop2D(self._eval_segments(params, design), self.anchor_params)
+    def bake(self, params=None, design=None, eval_cache=None) -> "Loop2D":
+        return Loop2D(self._eval_segments(params, design, eval_cache=eval_cache), self.anchor_params)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
         cspec = self._circle_spec(params, design)
@@ -944,10 +984,18 @@ def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: floa
                 raise
 
 
-def _draw_circle_constrained(sk, cx_val: Val, cy_val: Val, r_val: Val, design, cache: dict):
-    cx = eval_mm(cx_val, design=design)
-    cy = eval_mm(cy_val, design=design)
-    r = eval_mm(r_val, design=design)
+def _draw_circle_constrained(
+    sk,
+    cx_val: Val,
+    cy_val: Val,
+    r_val: Val,
+    design,
+    cache: dict,
+    eval_cache: Optional[Dict[str, float]] = None,
+):
+    cx = eval_mm(cx_val, design=design, eval_cache=eval_cache)
+    cy = eval_mm(cy_val, design=design, eval_cache=eval_cache)
+    r = eval_mm(r_val, design=design, eval_cache=eval_cache)
     key = (round(cx, 3), round(cy, 3), round(r, 3))
     if key in cache:
         return cache[key], cx, cy, r
@@ -963,19 +1011,25 @@ def _draw_circle_constrained(sk, cx_val: Val, cy_val: Val, r_val: Val, design, c
     return c, cx, cy, r
 
 
-def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
+def _draw_leaf_into_sketch(
+    sk,
+    leaf: Shape2D,
+    design,
+    circle_cache: dict,
+    eval_cache: Optional[Dict[str, float]] = None,
+):
     gc = sk.geometricConstraints
     dims = sk.sketchDimensions
     lines = sk.sketchCurves.sketchLines
 
     if isinstance(leaf, Circle):
-        _draw_circle_constrained(sk, leaf.cx, leaf.cy, leaf.r, design, circle_cache)
+        _draw_circle_constrained(sk, leaf.cx, leaf.cy, leaf.r, design, circle_cache, eval_cache=eval_cache)
 
     elif isinstance(leaf, Rect):
-        cx = eval_mm(leaf.cx, design=design)
-        cy = eval_mm(leaf.cy, design=design)
-        w = eval_mm(leaf.w, design=design)
-        h = eval_mm(leaf.h, design=design)
+        cx = eval_mm(leaf.cx, design=design, eval_cache=eval_cache)
+        cy = eval_mm(leaf.cy, design=design, eval_cache=eval_cache)
+        w = eval_mm(leaf.w, design=design, eval_cache=eval_cache)
+        h = eval_mm(leaf.h, design=design, eval_cache=eval_cache)
         x0, y0 = cx - 0.5 * w, cy - 0.5 * h
         x1, y1 = cx + 0.5 * w, cy + 0.5 * h
         p0 = adsk.core.Point3D.create(x0 * MM, y0 * MM, 0)
@@ -1011,7 +1065,7 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
         sk_circles = []
         resolved = []
         for cx_v, cy_v, r_v in leaf.nodes:
-            c, cx, cy, r = _draw_circle_constrained(sk, cx_v, cy_v, r_v, design, circle_cache)
+            c, cx, cy, r = _draw_circle_constrained(sk, cx_v, cy_v, r_v, design, circle_cache, eval_cache=eval_cache)
             sk_circles.append(c)
             resolved.append((cx, cy, r))
         for i, j in leaf._pairs():
@@ -1032,7 +1086,10 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
                 gc.addTangent(ln, sk_circles[j])
 
     elif isinstance(leaf, Polygon):
-        pts_mm = [(eval_mm(xv, design=design), eval_mm(yv, design=design)) for xv, yv in leaf.points]
+        pts_mm = [
+            (eval_mm(xv, design=design, eval_cache=eval_cache), eval_mm(yv, design=design, eval_cache=eval_cache))
+            for xv, yv in leaf.points
+        ]
         prev_pt = adsk.core.Point3D.create(pts_mm[0][0] * MM, pts_mm[0][1] * MM, 0)
         first_sk_pt = None
         sk_pts = []
@@ -1049,9 +1106,9 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
 
     elif isinstance(leaf, RoundedRect):
         # Compile natively with 4 H/V lines + 4 tangent quarter arcs preserving fx expressions!
-        cx_mm, cy_mm, w_mm, h_mm, r_mm = leaf._eval(design=design)
+        cx_mm, cy_mm, w_mm, h_mm, r_mm = leaf._eval(design=design, eval_cache=eval_cache)
         if r_mm <= 1e-4:
-            _draw_leaf_into_sketch(sk, Rect(leaf.cx, leaf.cy, leaf.w, leaf.h), design, circle_cache)
+            _draw_leaf_into_sketch(sk, Rect(leaf.cx, leaf.cy, leaf.w, leaf.h), design, circle_cache, eval_cache=eval_cache)
             return
         arcs = sk.sketchCurves.sketchArcs
         x0, x1 = cx_mm - 0.5 * w_mm, cx_mm + 0.5 * w_mm
@@ -1094,11 +1151,15 @@ def _draw_leaf_into_sketch(sk, leaf: Shape2D, design, circle_cache: dict):
 
     elif isinstance(leaf, (RoundedPoly, Loop2D)):
         arcs = sk.sketchCurves.sketchArcs
-        segs = leaf.to_loop2d(design=design)._eval_segments() if isinstance(leaf, RoundedPoly) else leaf._eval_segments(design=design)
+        segs = (
+            leaf.to_loop2d(design=design, eval_cache=eval_cache)._eval_segments()
+            if isinstance(leaf, RoundedPoly)
+            else leaf._eval_segments(design=design, eval_cache=eval_cache)
+        )
         if not segs:
             return
         if len(segs) == 1 and segs[0][0] == "C":
-            _draw_circle_constrained(sk, segs[0][1], segs[0][2], segs[0][3], design, circle_cache)
+            _draw_circle_constrained(sk, segs[0][1], segs[0][2], segs[0][3], design, circle_cache, eval_cache=eval_cache)
             return
 
         def _pick_endpoint(sk_arc, target_x_mm: float, target_y_mm: float):
@@ -1196,6 +1257,19 @@ def _profile_rings_mm(prof) -> Tuple[List[Tuple[float, float]], List[List[Tuple[
     return outer, inners
 
 
+def _profile_area_props(prof):
+    """Evaluate `prof.areaProperties(...)` using `LowCalculationAccuracy` when available for speed."""
+    if adsk is not None:
+        calc_acc = getattr(getattr(adsk, "fusion", None), "CalculationAccuracy", None)
+        low = getattr(calc_acc, "LowCalculationAccuracy", None) if calc_acc is not None else None
+        if low is not None:
+            try:
+                return prof.areaProperties(low)
+            except TypeError:
+                pass
+    return prof.areaProperties()
+
+
 def compose_sketch_profiles(
     sk,
     shape: Shape2D,
@@ -1212,29 +1286,54 @@ def compose_sketch_profiles(
     if design is None:
         design = sk.parentComponent.parentDesign
 
+    eval_cache: Dict[str, float] = {}
     was_deferred = sk.isComputeDeferred
     sk.isComputeDeferred = True
     try:
         circle_cache: dict = {}
         for leaf in shape.iter_leaves():
-            _draw_leaf_into_sketch(sk, leaf, design, circle_cache)
+            _draw_leaf_into_sketch(sk, leaf, design, circle_cache, eval_cache=eval_cache)
     finally:
         sk.isComputeDeferred = was_deferred
 
     if constrain_check and not sk.isFullyConstrained:
+        unconstrained = []
+        try:
+            import cad_sdk as _sdk
+            unconstrained = _sdk._describe_unconstrained_entities(sk)
+        except Exception:
+            pass
+        detail_str = f" Unconstrained entities (mm): {unconstrained}." if unconstrained else ""
         raise RuntimeError(
-            f"Composed sketch '{sk.name}' is not fully constrained after compiling Shape2D. "
+            f"Composed sketch '{sk.name}' is not fully constrained after compiling Shape2D.{detail_str} "
             "Check for degenerate/coincident polygon vertices or overlapping tangent hubs."
         )
 
-    # Pre-resolve all expressions & bitangent quads ONCE before classifying every Fusion profile
-    baked = shape.bake(design=design)
+    # Pre-resolve all expressions & bitangent quads ONCE (sharing eval_cache!) before classifying profiles
+    baked = shape.bake(design=design, eval_cache=eval_cache)
+    shape_bounds = None
+    try:
+        shape_bounds = baked.bounds()
+    except Exception:
+        shape_bounds = None
     matched = adsk.core.ObjectCollection.create()
     debug_pts = []
     circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
     profiles = sk.profiles
     for pi in range(profiles.count):
         prof = profiles.item(pi)
+        # Fast-reject profiles whose sketch-space boundingBox is disjoint from the baked Shape2D bounds
+        if shape_bounds is not None:
+            bb = getattr(prof, "boundingBox", None)
+            if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
+                sx0, sy0, sx1, sy1 = shape_bounds
+                if (
+                    bb.maxPoint.x * 10.0 < sx0 - 1e-2
+                    or bb.minPoint.x * 10.0 > sx1 + 1e-2
+                    or bb.maxPoint.y * 10.0 < sy0 - 1e-2
+                    or bb.minPoint.y * 10.0 > sy1 + 1e-2
+                ):
+                    continue
         loops = prof.profileLoops
         # Fast-path: single-loop pure circle -> center is strictly interior (0 stroking!)
         if loops.count == 1:
@@ -1253,7 +1352,7 @@ def compose_sketch_profiles(
             continue
         hint = None
         try:
-            c = prof.areaProperties().centroid
+            c = _profile_area_props(prof).centroid
             hint = (c.x * 10.0, c.y * 10.0)
         except Exception:
             pass
@@ -1274,6 +1373,15 @@ def find_profile_containing(sk, x_mm: float, y_mm: float):
     """Deterministically pick the single Fusion `Profile` containing sketch point `(x_mm, y_mm)`."""
     for pi in range(sk.profiles.count):
         prof = sk.profiles.item(pi)
+        bb = getattr(prof, "boundingBox", None)
+        if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
+            if (
+                x_mm < bb.minPoint.x * 10.0 - 1e-2
+                or x_mm > bb.maxPoint.x * 10.0 + 1e-2
+                or y_mm < bb.minPoint.y * 10.0 - 1e-2
+                or y_mm > bb.maxPoint.y * 10.0 + 1e-2
+            ):
+                continue
         outer, inners = _profile_rings_mm(prof)
         if len(outer) >= 3 and point_in_polygon(x_mm, y_mm, outer) and not any(point_in_polygon(x_mm, y_mm, h) for h in inners):
             return prof
@@ -1287,7 +1395,7 @@ def find_largest_profile(sk):
     for pi in range(sk.profiles.count):
         p = sk.profiles.item(pi)
         try:
-            a = p.areaProperties().area
+            a = _profile_area_props(p).area
         except Exception:
             a = 0.0
         if a > best_a:

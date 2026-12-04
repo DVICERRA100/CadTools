@@ -1,6 +1,6 @@
 ---
 name: fusion-cad-cleanup
-description: Cleans up, refactors, or re-masters a messy/prototype Autodesk Fusion CAD file and its design history into a clean, fully parametric, properly grouped assembly with mathematically and visually proven final CAD parity (7-layer ASM B-Rep XOR + Hausdorff + COTS/clearance/thread/kinematic verification + pixel-locked difference triptych). Use when the user asks to clean up a dirty Fusion file, fix CAD history/timeline hygiene, convert a prototype into a clean parametric assembly, or re-master a Fusion design while preserving exact geometry.
+description: Cleans up, refactors, or re-masters a messy/prototype Autodesk Fusion CAD file and its entire design history into a clean, fully parametric, properly grouped assembly with mathematically and visually proven final CAD parity (7-layer ASM B-Rep XOR + Hausdorff + COTS/clearance/thread/kinematic verification + pixel-locked difference triptych). Use when the user asks to clean up a dirty Fusion file, fix CAD history/timeline hygiene, convert a prototype or STEP/Direct model into a clean parametric assembly, or re-master a Fusion design while preserving exact geometry. Do NOT use for targeted edits to an already-clean parametric feature (`fusion-cad-edit`), greenfield builds (`fusion-senior-cad`), or read-only reviews (`fusion-cad-review`).
 ---
 
 # Fusion CAD Cleanup & Re-Mastering (R&D Parity Engine)
@@ -20,7 +20,7 @@ Turn a messy prototype Autodesk Fusion file into a clean, fully parametric, coll
 
 ## Phase 0 — Turn-1 Parallel Forensic Extraction + Build-Ready Blueprints (`readOnly: true`)
 
-On Turn 1, run **ONE** `fusion_mcp_execute(..., readOnly=True)` script on the open Dirty document **in parallel** with `Read(reference.md)` (do **not** `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds — `reference.md` is the authoritative API contract!):
+On Turn 1, run **ONE** `fusion_mcp_execute(..., readOnly=True)` script on the open Dirty document **in parallel** with `Read(../fusion-senior-cad/reference.md)` + `Read(../fusion-senior-cad/reference-cleanup.md)` (do **not** `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds — `reference.md` + `reference-cleanup.md` are the authoritative API contract!):
 
 ```python
 import sys, os, json
@@ -37,18 +37,18 @@ def run(_context: str):
         des,
         out_dir="/tmp/cad_parity_baseline",
         include_locked_pngs=True,
-        include_part_blueprints=True,  # default True; skips on CLEAN triage
+        include_part_blueprints=False,  # lazy default; batch-extract via cp.inspect_part_blueprints() in Phase 2 (or pass True)
     )
-    return json.dumps(summary, indent=2)
+    print(json.dumps(summary, separators=(",", ":")))
 ```
 
 What Phase 0 produces automatically in `< 3 s` (eliminating ~100 follow-up exploratory B-Rep queries):
 - `triage.verdict`: **`CLEAN`** | **`SURGICAL_REWRITE`** | **`CLEAN_SHEET_REMASTER`**
   - If **`CLEAN`**: stop immediately and tell the user the file already passes every structural & parametric gate (offer optional polish only if requested).
 - `/tmp/cad_parity_baseline/baseline.smt`: bit-exact native ASM B-Rep snapshot of every custom visible + `REF_`/`KEEP_OUT_` solid (world-baked proxies, volume-verified).
-- `/tmp/cad_parity_baseline/part_blueprints/<idx>_<slug>.json`: build-ready Phase-0 part blueprints storing exact 3D section slices, grouped coaxial `hole_stacks` (with joined ISO threads & mating COTS), `sloped_planes`, `material_density_g_cm3`, and pre-sliced per-part `interfaces` (`neighbor_clearances`, `kinematic_joints`, `threads`, `bucket1_hard_bugs`). Call `sdk.summarize_part_blueprint(path)` (or `cad_parity.inspect_part_blueprint(..., compact=True)`) to get compact 2D `(u, v)` chained loops (`["L", ...]` / `["A", ...]` / `["C", ...]` ready for `sdk.Loop2D`).
+- `/tmp/cad_parity_baseline/part_blueprints/<idx>_<slug>.digest.json` (generated on demand via `cp.inspect_part_blueprints(packet_path)` or when `include_part_blueprints=True`): minified 2D `(u, v)` chained loops (`["L", ...]` / `["A", ...]` / `["C", ...]` ready for `sdk.Loop2D`), grouped coaxial `hole_stacks` (with joined ISO threads & mating COTS), `sloped_planes`, `material_density_g_cm3`, and pre-sliced `interfaces` (`neighbor_clearances`, `kinematic_joints`, `threads`, `bucket1_hard_bugs`). Always `Read()` `part_blueprints/*.digest.json` (or call `cp.inspect_part_blueprints(...)` for batch extraction) instead of raw 25–90 KB `part_blueprints/*.json` (only fall back to raw `.json` for splines/freeform).
 - `/tmp/cad_parity_baseline/spec_packet.json`: full Tier 0/1 feature inventory, linked/local COTS manifest (full-precision 4×4 `transform2_cm` + URN), Thread/Tapped-Hole metadata, neighbor clearance graph (`<= 5 mm`), coaxial stacks, kinematic joints & limits, hidden orphans, and `special_features`.
-- `/tmp/cad_parity_baseline/dirty_*.png`: 4 pixel-locked orthographic PNGs (`isFitView = False`, shared `shared_bbox_cm`) for the Phase-3 Visual Diff Triptych.
+- `/tmp/cad_parity_baseline/dirty_*.png`: 4 pixel-locked orthographic PNGs (`tile_size=320`, `isFitView = False`, shared `shared_bbox_cm`) for the Phase-3 Visual Diff Triptych.
 
 **Special-Feature Escalation Check:** If `special_features` flags `is_configured`, `has_derives`, `sheet_metal_components`, `mesh_bodies > 0`, or `form_features > 0`, surface them explicitly in Phase 1 before writing a single feature (preserve organic seeds with `sdk.tag_component(comp, "organic_seed_fallback")` only if user approves).
 
@@ -69,9 +69,9 @@ Present one concise confirmation (use `AskQuestion` when discrete choices apply)
 
 ## Phase 2 — Fast 1-Call-Per-Part Rebuild (`cad_sdk.py` + `cad_compiler.py`)
 
-Work **only** in the Clean document inside `with sdk.cleanup_stage(CLEAN_CID, DIRTY_CID):` (follow `fusion-senior-cad` modeling discipline and Gold-Standard timeline order):
+Work **only** in the Clean document inside `with sdk.cleanup_stage(CLEAN_CID, DIRTY_CID):`. **Do NOT read `fusion-senior-cad/SKILL.md` or `standards.md` during cleanup unless fixing a user-approved Bucket-2 DFM item.** For mutating scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries, and invoke via the fail-closed 3-line loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Persist compact state after milestones via `sdk.save_session_state(CLEAN_CID, ...)` and re-hydrate in 1 line (`st = sdk.load_session_state(CLEAN_CID) or {}`).
 1. **Stage 0 + Base Hardware & Datums (1–2 calls):** Record `CLEAN_CID`, call `sdk.declare_brief(design, brief)` (including `"strict_1to1_overrides"` for preserved Bucket-2 R&D geometry), `sdk.ensure_user_params(design, {...})`, replay base linked COTS via **`sdk.rehydrate_cots_manifest(root, packet["cots_manifest"], ...)`** (NEVER raw `occurrences.addExistingComponent`!), and create `Master Datums`.
-2. **1-Call Atomic Part-by-Part Loop (`<Part Name>`):** Read each part's pre-extracted Phase-0 blueprint JSON (`part_blueprints/<idx>_<slug>.json`, zero extra Fusion calls!), then compile **1 part per MCP call** using **`sdk.compile_part(root, spec, packet_path=spec_packet_path, verify=True, waived_regions=[...])`** (or `with sdk.checkpoint(design, op_name):` + inline `sdk.verify_part_gate()` at the tail of the SAME build script — zero separate `readOnly` parity round-trips!):
+2. **1-Call Atomic Part-by-Part Loop (`<Part Name>`):** `Read()` each part's minified 2D `(u, v)` digest (`part_blueprints/<idx>_<slug>.digest.json`) — or call **`cp.inspect_part_blueprints(spec_packet_path)`** once for batch extraction — instead of reading raw 25–90 KB `part_blueprints/*.json` (only fall back to raw `.json` for splines/freeform). Compile **1 part per MCP call** using **`sdk.compile_part(root, spec, packet_path=spec_packet_path, verify=True, waived_regions=[...])`** (or batch multiple parts with `sdk.compile_parts(...)` / `with sdk.checkpoint(design, op_name):` + inline `sdk.verify_part_gate()` at the tail of the SAME build script — zero separate `readOnly` parity round-trips!):
    - Use **`sdk.Loop2D` / `sdk.RoundedRect` / `sdk.RoundedPoly`**, **`sdk.add_tapped_holes()` / `sdk.add_thread()`**, and **`sdk.assign_material(..., fallback_base=..., density_g_cm3=..., strict=True)`** inside every part — never defer materials or threads!
    - Nested `sdk.checkpoint()` commits completed ops `#1..#(k-1)` if op `#k` fails so you only fix `#k` in 1 tiny follow-up call.
    - **Shift-Left `< 500 ms` Inline Gate (`sdk.verify_part_gate()`):** Immediately checks exact ASM XOR (with blueprint-attributed `blueprint_hint` centroids!), material parity, baseline thread parity, `< 30 ms` scoped neighbor interferences, FDM air-bridged cavities/overhangs, local coaxial alignment, and sketch/feature health. **DO NOT start the next part until `verdict == "PASS"`!**
@@ -106,13 +106,13 @@ def run(_context: str):
             waived_regions=[...],                 # ONLY user-approved Bucket 1/2 edits
             approved_dropped_orphans=[...],       # ONLY user-approved orphan drops
         )
-        return json.dumps(res, indent=2)
+        print(json.dumps(res, separators=(",", ":")))
 ```
 
 What `sdk.full_signoff_bundle()` proves in **1 call**:
 1. Glyph-free viewport (`set_clean_viewport_state`), batch parametric stress test (`require_sensitivity=True`), and non-aborting moving-only 5-pose kinematic sweep (`run_kinematic_sweep`, pruning static↔static pairs).
 2. Single-pass `audit_design.audit()` (3-bucket interference, coaxial alignment matrix, FDM air-bridged cavity/overhang scan, brief material enforcement, verified vs suspicious hardware fits) + **all 7 `cad_parity` layers** (`1_brep_xor_hausdorff` through `7_kinematic_joints`) stamped with ONE byte-identical `clean_fingerprint`.
-3. 2×2 composite JPEG (`iso`, `iso_rear_bottom`, `internal/top`, `hatched_section` via auto mid-plane) + 3×4 pixel-locked CoreGraphics `parity_triptych.jpg`.
+3. Non-duplicate `1×2` `clean_sheet.jpg` (`768×384`, internal/top + hatched mid-plane section; `2×2` when no parity packet) + 3×4 pixel-locked CoreGraphics `parity_triptych.jpg` (`tile_size=320`).
 
 **Final 2-Step Sign-Off:**
 1. In parallel, **`Read(composite_sheet_path)`** AND **`Read(parity_triptych_path)`** — confirm zero unwaived magenta clusters or red crosshairs and `verdict == "PASS"`.

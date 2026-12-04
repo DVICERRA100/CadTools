@@ -3,14 +3,14 @@
 Apply the section matching the confirmed manufacturing process declared per part in `sdk.declare_brief()`. Hybrid assemblies are standard—declare process, material, and primary orientation **per component** (including *both* post-split halves).
 
 ## Contents
-1. [Process Selection Gate](#1-process-selection-gate)
-2. [FDM 3D Printing](#2-fdm-3d-printing-pa6-cf-pa12-cf-pet-cf-petg-cf-absasa-tpu-pla)
-3. [CNC Milling & Turning](#3-cnc-milling--turning-aluminum-60617075-steel-delrinpom-brass)
-4. [SLS / MJF & SLA Resin](#4-sls--mjf-pa12--sla-resin)
-5. [Sheet Metal & Laser / Waterjet Plate](#5-sheet-metal--laser--waterjet-cut-plate)
-6. [Injection Molding & Die Casting](#6-injection-molding--die-casting)
-7. [Bearings, 3-2-1 Exact Constraint & Bolted Joint Mechanics](#7-bearings-3-2-1-exact-constraint--bolted-joint-mechanics)
-8. [Tolerance Stack-Up, Kinematics, Thermal & Cable Packaging](#8-tolerance-stack-up-kinematics-thermal--cable-packaging)
+1. [Process Selection Gate](#1-process-selection-gate) *(L17–21)*
+2. [FDM 3D Printing](#2-fdm-3d-printing-pa6-cf-pa12-cf-pet-cf-petg-cf-absasa-tpu-pla) *(L25–39)*
+3. [CNC Milling & Turning](#3-cnc-milling--turning-aluminum-60617075-steel-delrinpom-brass) *(L43–53)*
+4. [SLS / MJF & SLA Resin](#4-sls--mjf-pa12--sla-resin) *(L57–61)*
+5. [Sheet Metal & Laser / Waterjet Plate](#5-sheet-metal--laser--waterjet-cut-plate) *(L65–70)*
+6. [Injection Molding & Die Casting](#6-injection-molding--die-casting) *(L74–78)*
+7. [Bearings, 3-2-1 Exact Constraint & Bolted Joint Mechanics](#7-bearings-3-2-1-exact-constraint--bolted-joint-mechanics) *(L82–91)*
+8. [Tolerance Stack-Up, Kinematics, Thermal & Cable Packaging](#8-tolerance-stack-up-kinematics-thermal--cable-packaging) *(L95–100)*
 
 ---
 
