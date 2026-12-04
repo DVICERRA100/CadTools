@@ -41,6 +41,9 @@ def run(_context: str):
 ```python
 # Session, Brief, Parameters, Components & Materials
 sdk.stage(expected_creation_id)                             # contextmanager -> (doc, design, root); auto-rollback
+sdk.cleanup_stage(clean_creation_id, dirty_creation_id)     # contextmanager -> proves Dirty untouched; auto-rollback Clean
+sdk.save_new_clean_document(clean_doc, name, folder, dirty_creation_id)  # initial saveAs for brand-new Clean doc only
+sdk.tag_component(comp, tag_name, value="1")                # tag local_cots_fallback / organic_seed_fallback
 sdk.edit_sketch(sketch, require_constrained=False, allow_spline_or_text=True)  # pauses 2D solver until exit
 sdk.declare_brief(design, brief) -> dict                    # validates + persists in design.attributes
 sdk.ensure_user_param(design, name, expr, units=None, comment="")
@@ -105,10 +108,17 @@ sdk.mate_coaxial_rigid(parent_comp, moving_occ, moving_circle_edge, target_circl
 sdk.add_as_built_joint(root, occ1, occ2, motion, name, pivot_edge=None, min_deg=None, max_deg=None)  # motion: rigid|revolute|cylindrical|slider
 sdk.rig_planar_loop(root, frame_occ, pivot_specs)           # [(occ1, occ2, bore_edge, name, min_deg, max_deg), ...]
 sdk.sweep_joint_and_check(design, joint, deltas_deg, check_fn, refresh_ui=False)
-sdk.stress_test_params_batch(design, deltas_by_name, checks=None, refresh_ui=False)
+sdk.stress_test_params_batch(design, deltas_by_name, checks=None, refresh_ui=False, require_sensitivity=True)
 sdk.capture_contact_sheet(out_path, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480, hide_occs=None)
 sdk.capture_composite_sheet(design, out_path, up_axis=(0,1,0), tile_size=480, hide_occs=None, section_plane=None, section_offset_mm=0.0, section_flip=False)
 sdk.verify_and_capture(design, out_path, up_axis=None, stress_deltas=None, sweep_spec=None, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, tile_size=480, detailed=False) -> dict
+
+# CAD Cleanup & 7-Layer Parity Engine (`cad_parity.py`, lazily re-exported on `sdk`)
+cad_parity.extract_forensic_packet(design, out_dir="/tmp/cad_parity_baseline", include_locked_pngs=True, up_axis=None, tile_size=480) -> dict
+cad_parity.verify_cad_parity(clean_design, packet_or_path, t_global=None, waived_regions=None, approved_dropped_orphans=None, approved_material_changes=None, allow_same_document=False, hausdorff_tol_mm=0.05, build_triptych_path=None, tile_size=480) -> dict
+cad_parity.capture_locked_ortho_views(design, out_prefix, shared_bbox_cm, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480) -> list
+cad_parity.compose_parity_triptych(dirty_tiles, clean_tiles, out_path, xor_defects_mm=None, shared_bbox_cm=None, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), diff_threshold=24, gain=8.0) -> dict
+audit_design.forensic_triage(design, report=None) -> dict   # CLEAN | SURGICAL_REWRITE | CLEAN_SHEET_REMASTER
 ```
 
 ## 3. Native Fusion MCP Tools (Call Directly — Don't Script in Python!)

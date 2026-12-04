@@ -64,9 +64,25 @@ def _get_shape2d():
     return _SHAPE2D_MOD
 
 
+_PARITY_EXPORTS = frozenset({
+    "extract_forensic_packet",
+    "verify_cad_parity",
+    "capture_locked_ortho_views",
+    "compose_parity_triptych",
+    "classify_xor_lump",
+    "compute_t_eff_mm",
+})
+
+
 def __getattr__(name: str):
     if name in _SHAPE2D_EXPORTS:
         return getattr(_get_shape2d(), name)
+    if name in _PARITY_EXPORTS:
+        import cad_parity as _cp
+        return getattr(_cp, name)
+    if name in ("forensic_triage", "classify_cleanup_triage"):
+        import audit_design as _ad
+        return getattr(_ad, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -253,6 +269,146 @@ def stage(expected_creation_id: str):
     except Exception:
         rollback_stage(design, marker)
         raise
+
+
+def tag_component(comp: adsk.fusion.Component, tag_name: str, value: str = "1") -> None:
+    """
+    Tag a component with a persistent `senior_cad` attribute (e.g., `local_cots_fallback` for
+    isolated local-only STEP COTS or `organic_seed_fallback` for user-approved T-Spline/Mesh seeds).
+    Recognized by `audit_design.py`, `cad_parity.py`, and `cad_sdk.py`.
+    """
+    if not tag_name or not tag_name.strip():
+        raise CADRuleError("tag_component requires a non-empty tag_name.")
+    comp.attributes.add(ATTR_GROUP, tag_name.strip(), str(value))
+
+
+def _doc_immutability_fingerprint(doc: adsk.core.Document) -> tuple:
+    """Capture (isModified, timeline_count, total_all_comp_bodies, occ_count, user_params_hash)."""
+    try:
+        des = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+        if des is None:
+            return (bool(doc.isModified), -1, -1, -1, "")
+        is_param = des.designType == adsk.fusion.DesignTypes.ParametricDesignType
+        tl_cnt = des.timeline.count if is_param else -1
+        rc = des.rootComponent
+        o_cnt = rc.occurrences.count if rc else -1
+        total_bodies = 0
+        try:
+            for ci in range(des.allComponents.count):
+                c = des.allComponents.item(ci)
+                if getattr(c, "parentDesign", None) == des:
+                    total_bodies += c.bRepBodies.count
+        except Exception:
+            total_bodies = rc.bRepBodies.count if rc else -1
+        param_sig = ""
+        if is_param:
+            try:
+                ups = des.userParameters
+                pairs = sorted((ups.item(i).name, ups.item(i).expression) for i in range(ups.count))
+                param_sig = "|".join(f"{k}={v}" for k, v in pairs)
+            except Exception:
+                param_sig = ""
+        return (bool(doc.isModified), tl_cnt, total_bodies, o_cnt, param_sig)
+    except Exception:
+        return (None, -1, -1, -1, "")
+
+
+@contextmanager
+def cleanup_stage(clean_creation_id: str, dirty_creation_id: str):
+    """
+    Transactional Clean-Sheet / Cleanup stage context manager:
+      1. Refuses `clean_creation_id == dirty_creation_id` (Dirty source is strictly read-only!).
+      2. Snapshots Dirty document's `(isModified, timeline.count, total_bodies, occs, params)` before entry.
+      3. Verifies active document is `clean_creation_id` and snapshots Clean timeline marker.
+      4. Rolls back Clean on exception AND asserts Dirty is still open and byte-identical in `finally`.
+    Recognized by `fusion-cad-guard` in place of `sdk.stage(...)`.
+    """
+    if not clean_creation_id or not dirty_creation_id:
+        raise CADRuleError("cleanup_stage requires both clean_creation_id and dirty_creation_id.")
+    if clean_creation_id == dirty_creation_id:
+        raise CADRuleError(
+            "CLEANUP_ISOLATION_VIOLATION: clean_creation_id == dirty_creation_id. "
+            "Never mutate the original Dirty source document — work only in a clean sibling/copy."
+        )
+    app = adsk.core.Application.get()
+    dirty_doc = None
+    dirty_name = dirty_creation_id
+    for i in range(app.documents.count):
+        d = app.documents.item(i)
+        if getattr(d, "creationId", None) == dirty_creation_id:
+            dirty_doc = d
+            dirty_name = getattr(d, "name", dirty_creation_id)
+            break
+    dirty_before = _doc_immutability_fingerprint(dirty_doc) if dirty_doc is not None else None
+
+    doc = assert_active_document(clean_creation_id)
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    if design is None:
+        raise CADRuleError("Active clean document is not a Fusion Design.")
+    marker = begin_stage(design)
+    try:
+        yield doc, design, design.rootComponent
+    except Exception:
+        rollback_stage(design, marker)
+        raise
+    finally:
+        if dirty_doc is not None:
+            still_open = None
+            for i in range(app.documents.count):
+                d = app.documents.item(i)
+                if getattr(d, "creationId", None) == dirty_creation_id:
+                    still_open = d
+                    break
+            if still_open is None:
+                raise CADRuleError(
+                    f"DIRTY_DOCUMENT_MUTATED: Dirty source '{dirty_name}' was closed during cleanup_stage!"
+                )
+            dirty_after = _doc_immutability_fingerprint(still_open)
+            if dirty_after != dirty_before:
+                raise CADRuleError(
+                    f"DIRTY_DOCUMENT_MUTATED: Dirty source '{dirty_name}' changed during cleanup_stage! "
+                    f"before={dirty_before}, after={dirty_after}"
+                )
+
+
+def save_new_clean_document(
+    clean_doc: adsk.core.Document,
+    name: str,
+    folder,
+    dirty_creation_id: str,
+) -> bool:
+    """
+    Save a brand-new, never-previously-saved Clean document to a Fusion project folder
+    so linked COTS (`insert_cots(..., linked=True)`) can be inserted cleanly.
+    Hard-refuses to save the Dirty document, overwrite any already-saved document, or collide
+    with an existing file of the same name in `folder`!
+    """
+    if not dirty_creation_id:
+        raise CADRuleError("save_new_clean_document requires dirty_creation_id for isolation verification.")
+    if getattr(clean_doc, "creationId", None) == dirty_creation_id:
+        raise CADRuleError("REFUSED: Attempted to save the original Dirty source document.")
+    if document_is_saved(clean_doc):
+        raise CADRuleError(
+            f"REFUSED: Document '{clean_doc.name}' is already saved (dataFile exists). "
+            "save_new_clean_document only performs initial saveAs on a brand-new unsaved clean document."
+        )
+    if folder is None:
+        raise CADRuleError("save_new_clean_document requires a valid target DataFolder (got None).")
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise CADRuleError("save_new_clean_document requires a non-empty document name.")
+    # Prevent overwriting any existing file with the same name in the destination folder
+    dfs = getattr(folder, "dataFiles", None)
+    if dfs is not None:
+        target_low = clean_name.lower()
+        for i in range(dfs.count):
+            existing = dfs.item(i)
+            if (getattr(existing, "name", "") or "").strip().lower() == target_low:
+                raise CADRuleError(
+                    f"REFUSED: Folder already contains a file named '{existing.name}'. "
+                    "Choose a unique Clean document name to avoid overwriting existing data."
+                )
+    return bool(clean_doc.saveAs(clean_name, folder, "Clean parametric re-master (initial save for linked COTS)", ""))
 
 
 @contextmanager
@@ -1675,6 +1831,12 @@ def _check_fillet_dfm(comp: adsk.fusion.Component, edge_list: list, radius_expr:
         raise CADRuleError("apply_fillet called with empty edge set.")
     design = comp.parentDesign
     body = edge_list[0].body
+    brief = load_brief(design) or {}
+    overrides = brief.get("strict_1to1_overrides") or {}
+    if isinstance(overrides, dict) and (comp.name in overrides or body.name in overrides):
+        return
+    if isinstance(overrides, list) and (comp.name in overrides or body.name in overrides):
+        return
     spec = _part_spec(design, body) or _part_spec(design, comp)
     if not spec:
         return
@@ -2291,20 +2453,126 @@ def _component_body_counts(design: adsk.fusion.Design) -> dict:
     return out
 
 
+def _is_local_cots_comp(comp) -> bool:
+    try:
+        attrs = getattr(comp, "attributes", None)
+        return attrs is not None and attrs.itemByName(ATTR_GROUP, "local_cots_fallback") is not None
+    except Exception:
+        return False
+
+
+def _body_centroid_mm(body) -> tuple:
+    try:
+        pp = body.physicalProperties
+        c = pp.centerOfMass
+        return (float(c.x) * 10.0, float(c.y) * 10.0, float(c.z) * 10.0)
+    except Exception:
+        bb = body.boundingBox
+        return (
+            0.5 * (bb.minPoint.x + bb.maxPoint.x) * 10.0,
+            0.5 * (bb.minPoint.y + bb.maxPoint.y) * 10.0,
+            0.5 * (bb.minPoint.z + bb.maxPoint.z) * 10.0,
+        )
+
+
+def _custom_geometry_signature(design: adsk.fusion.Design) -> tuple:
+    """
+    Recursively compute `(total_custom_vol_mm3, union_bbox_mm, per_body_sigs)` across ALL
+    visible custom solid bodies (including nested sub-assemblies, skipping linked COTS and
+    `local_cots_fallback`). Including per-body `(vol, bbox, com)` ensures moving an internal
+    through-hole, slot, or bolt circle inside an unchanged outer envelope still registers as live!
+    """
+    root = design.rootComponent
+    total_vol = 0.0
+    mn = [float("inf")] * 3
+    mx = [float("-inf")] * 3
+    body_sigs = []
+
+    def _acc(body, key_prefix: str):
+        nonlocal total_vol
+        if not body.isSolid or not body.isVisible:
+            return
+        v_mm3 = float(body.volume) * 1000.0
+        total_vol += v_mm3
+        bb = body.boundingBox
+        p0, p1 = bb.minPoint, bb.maxPoint
+        b_mm = (p0.x * 10.0, p0.y * 10.0, p0.z * 10.0, p1.x * 10.0, p1.y * 10.0, p1.z * 10.0)
+        for k in range(3):
+            if b_mm[k] < mn[k]:
+                mn[k] = b_mm[k]
+            if b_mm[k + 3] > mx[k]:
+                mx[k] = b_mm[k + 3]
+        com_mm = _body_centroid_mm(body)
+        body_sigs.append((f"{key_prefix}/{body.name}", v_mm3, b_mm, com_mm))
+
+    def _walk(occ):
+        if occ.isReferencedComponent or not occ.isVisible or not occ.isLightBulbOn:
+            return
+        if _is_local_cots_comp(occ.component):
+            return
+        prefix = getattr(occ, "fullPathName", None) or occ.name
+        for bi in range(occ.bRepBodies.count):
+            _acc(occ.bRepBodies.item(bi), prefix)
+        children = getattr(occ, "childOccurrences", None)
+        if children is not None:
+            for ci in range(children.count):
+                _walk(children.item(ci))
+
+    for bi in range(root.bRepBodies.count):
+        _acc(root.bRepBodies.item(bi), "Root")
+    for oi in range(root.occurrences.count):
+        _walk(root.occurrences.item(oi))
+
+    body_sigs.sort(key=lambda x: x[0])
+    if mn[0] == float("inf"):
+        return (0.0, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), ())
+    return (total_vol, tuple(mn + mx), tuple(body_sigs))
+
+
+def _signature_delta_exceeds(
+    sig_a: tuple,
+    sig_b: tuple,
+    vol_tol_mm3: float = 1e-3,
+    bb_tol_mm: float = 1e-3,
+    com_tol_mm: float = 1e-3,
+) -> bool:
+    vol_diff = abs(sig_a[0] - sig_b[0])
+    bb_diff = max(abs(a - b) for a, b in zip(sig_a[1], sig_b[1]))
+    if (vol_diff > vol_tol_mm3) or (bb_diff > bb_tol_mm):
+        return True
+    # Also inspect per-body (vol, bbox, CoM) so internal hole/slot shifts pass cleanly!
+    bodies_a = sig_a[2] if len(sig_a) > 2 else ()
+    bodies_b = sig_b[2] if len(sig_b) > 2 else ()
+    if len(bodies_a) != len(bodies_b):
+        return True
+    for ba, bb in zip(bodies_a, bodies_b):
+        if abs(ba[1] - bb[1]) > vol_tol_mm3:
+            return True
+        if max(abs(x - y) for x, y in zip(ba[2], bb[2])) > bb_tol_mm:
+            return True
+        if max(abs(x - y) for x, y in zip(ba[3], bb[3])) > com_tol_mm:
+            return True
+    return False
+
+
 def stress_test_param(
     design: adsk.fusion.Design,
     name: str,
     delta_expr: str,
     checks: Optional[Callable[[], None]] = None,
     refresh_ui: bool = False,
+    require_sensitivity: bool = True,
 ) -> None:
     """
-    4-Invariant parametric stress test:
+    5-Invariant parametric stress test:
       0. Refuses to perturb `pose_*` parameters once 3D joints exist (use sweep_joint_and_check instead).
       1. Zero new unhealthy timeline items (both bumped & restored).
       2. Identical solid body count per component (catches silent body splits/collapses).
-      3. Optional `checks()` (interferences + clearances) passes at bumped value.
-      4. Clean restoration to nominal expression.
+      3. Geometric sensitivity (when `require_sensitivity=True` for dimensional params): proves the
+         knob has downstream dependents AND actually drives solid geometry (volume, bbox, or CoM
+         changes > 0.001 mm³/mm — kills 'parametric theater' while allowing internal hole/slot shifts).
+      4. Optional `checks()` (interferences + clearances) passes at bumped value.
+      5. Clean restoration to nominal expression.
     """
     root = design.rootComponent
     if name.startswith("pose_") and (root.joints.count > 0 or root.asBuiltJoints.count > 0):
@@ -2316,8 +2584,16 @@ def stress_test_param(
     if param is None:
         raise CADRuleError(f"User parameter '{name}' not found in design.userParameters.")
 
+    check_sens = bool(require_sensitivity) and not name.startswith("pose_") and ("deg" not in str(delta_expr).lower())
+    deps = getattr(param, "dependentParameters", None)
+    if check_sens and deps is not None and deps.count == 0:
+        raise CADRuleError(
+            f"DEAD_PARAMETER_FAILURE: User parameter '{name}' has 0 dependentParameters (not wired to any sketch/feature)."
+        )
+
     nominal = param.expression
     before_counts = _component_body_counts(design)
+    sig_before = _custom_geometry_signature(design) if check_sens else None
     try:
         param.expression = f"({nominal}) + ({delta_expr})"
         if refresh_ui:
@@ -2330,6 +2606,14 @@ def stress_test_param(
             raise CADRuleError(
                 f"Stress test '{name} + {delta_expr}' changed body counts: before={before_counts}, after={after_counts}"
             )
+        if check_sens and sig_before is not None and sig_before[0] > 0.0:
+            sig_after = _custom_geometry_signature(design)
+            if not _signature_delta_exceeds(sig_before, sig_after):
+                raise CADRuleError(
+                    f"DEAD_PARAMETER_FAILURE: Bumping '{name}' by '{delta_expr}' produced zero custom geometry change "
+                    f"(vol_before={sig_before[0]:.3f} mm³, vol_after={sig_after[0]:.3f} mm³). "
+                    "Wire this fx parameter to the driving sketch/feature or remove dead parameters."
+                )
         if checks:
             checks()
     finally:
@@ -2346,25 +2630,43 @@ def stress_test_params_batch(
     deltas_by_name: dict,
     checks: Optional[Callable[[], None]] = None,
     refresh_ui: bool = False,
+    require_sensitivity: bool = True,
 ) -> None:
     """
     Atomic multi-parameter worst-case stack-up stress test using native `Design.modifyParameters`
-    (evaluates all bumped knobs in ONE compute cycle, checks 4 invariants, and restores atomically).
+    (evaluates all bumped knobs in ONE compute cycle, checks 5 invariants including per-parameter
+    dependency wiring + geometric sensitivity, and restores atomically).
     """
     root = design.rootComponent
     has_joints = root.joints.count > 0 or root.asBuiltJoints.count > 0
     params, bumped_vals, orig_vals = [], [], []
+    has_dimensional = False
+    dead_params = []
     for name, delta_expr in deltas_by_name.items():
         if name.startswith("pose_") and has_joints:
             raise SequenceViolationError(f"Refusing to batch stress-test pose param '{name}' after joints exist.")
         p = design.userParameters.itemByName(name)
         if p is None:
             raise CADRuleError(f"User parameter '{name}' not found.")
+        is_dim = (not name.startswith("pose_")) and ("deg" not in str(delta_expr).lower())
+        if is_dim:
+            has_dimensional = True
+            deps = getattr(p, "dependentParameters", None)
+            if require_sensitivity and deps is not None and deps.count == 0:
+                dead_params.append(name)
         params.append(p)
         orig_vals.append(adsk.core.ValueInput.createByString(p.expression))
         bumped_vals.append(adsk.core.ValueInput.createByString(f"({p.expression}) + ({delta_expr})"))
 
+    if dead_params:
+        raise CADRuleError(
+            f"DEAD_PARAMETER_FAILURE: Batch contains unwired dimensional parameter(s) with 0 dependentParameters: {dead_params}. "
+            "Wire every promoted fx knob to its driving sketch/feature or remove dead parameters."
+        )
+
     before_counts = _component_body_counts(design)
+    check_sens = bool(require_sensitivity) and has_dimensional
+    sig_before = _custom_geometry_signature(design) if check_sens else None
     try:
         ok = design.modifyParameters(params, bumped_vals)
         if refresh_ui:
@@ -2377,6 +2679,13 @@ def stress_test_params_batch(
         after_counts = _component_body_counts(design)
         if after_counts != before_counts:
             raise CADRuleError(f"Batch stress test changed body counts: before={before_counts}, after={after_counts}")
+        if check_sens and sig_before is not None and sig_before[0] > 0.0:
+            sig_after = _custom_geometry_signature(design)
+            if not _signature_delta_exceeds(sig_before, sig_after):
+                raise CADRuleError(
+                    f"DEAD_PARAMETER_FAILURE: Batch bump {deltas_by_name} produced zero custom geometry change "
+                    f"(vol_before={sig_before[0]:.3f} mm³, vol_after={sig_after[0]:.3f} mm³)."
+                )
         if checks:
             checks()
     finally:
@@ -2476,8 +2785,24 @@ def _load_macos_cg():
         cg.CGColorSpaceRelease.restype = None
         cg.CGBitmapContextCreate.argtypes = [c_void_p, c_size_t, c_size_t, c_size_t, c_size_t, c_void_p, c_uint32]
         cg.CGBitmapContextCreate.restype = c_void_p
+        cg.CGBitmapContextGetData.argtypes = [c_void_p]
+        cg.CGBitmapContextGetData.restype = c_void_p
+        cg.CGContextSetBlendMode.argtypes = [c_void_p, c_int]
+        cg.CGContextSetBlendMode.restype = None
         cg.CGContextSetRGBFillColor.argtypes = [c_void_p, c_double, c_double, c_double, c_double]
         cg.CGContextSetRGBFillColor.restype = None
+        cg.CGContextSetRGBStrokeColor.argtypes = [c_void_p, c_double, c_double, c_double, c_double]
+        cg.CGContextSetRGBStrokeColor.restype = None
+        cg.CGContextSetLineWidth.argtypes = [c_void_p, c_double]
+        cg.CGContextSetLineWidth.restype = None
+        cg.CGContextStrokeEllipseInRect.argtypes = [c_void_p, CGRect]
+        cg.CGContextStrokeEllipseInRect.restype = None
+        cg.CGContextMoveToPoint.argtypes = [c_void_p, c_double, c_double]
+        cg.CGContextMoveToPoint.restype = None
+        cg.CGContextAddLineToPoint.argtypes = [c_void_p, c_double, c_double]
+        cg.CGContextAddLineToPoint.restype = None
+        cg.CGContextStrokePath.argtypes = [c_void_p]
+        cg.CGContextStrokePath.restype = None
         cg.CGContextFillRect.argtypes = [c_void_p, CGRect]
         cg.CGContextFillRect.restype = None
         cg.CGContextDrawImage.argtypes = [c_void_p, CGRect, c_void_p]
@@ -3161,3 +3486,4 @@ def verify_and_capture(
         "kinematic_sweep": sweep_result,
         "audit": audit_report,
     }
+

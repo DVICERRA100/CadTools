@@ -469,6 +469,7 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
 
     def test_reference_signature_card_matches_cad_sdk(self):
         import inspect, re
+        import cad_parity
         ref_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "reference.md"))
         with open(ref_path, encoding="utf-8") as f:
             text = f.read()
@@ -476,29 +477,41 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
         m = re.search(r"## 2\. Exact `cad_sdk`.*?```python\n(.*?)```", text, re.S)
         self.assertIsNotNone(m, "Missing Section 2 typed signature card in reference.md")
         block = m.group(1)
+        mods = {"sdk": cad_sdk, "cad_parity": cad_parity, "audit_design": audit_design}
         checked = 0
         for line in block.splitlines():
             code = line.split("#", 1)[0].strip()
             if not code:
                 continue
-            for call_m in re.finditer(r"sdk\.([A-Za-z_]\w*)\(([^)]*)\)", code):
-                name, raw_args = call_m.group(1), call_m.group(2).strip()
-                self.assertTrue(hasattr(cad_sdk, name), f"reference.md documents missing sdk.{name}")
-                fn = getattr(cad_sdk, name)
+            for call_m in re.finditer(r"\b(sdk|cad_parity|audit_design)\.([A-Za-z_]\w*)\(", code):
+                mod_name, name = call_m.group(1), call_m.group(2)
+                mod = mods[mod_name]
+                self.assertTrue(hasattr(mod, name), f"reference.md documents missing {mod_name}.{name}")
+                fn = getattr(mod, name)
                 checked += 1
+                # Balanced-paren extraction (handles nested tuple defaults like up_axis=(0,1,0))
+                start = call_m.end()
+                depth = 1
+                pos = start
+                while pos < len(code) and depth > 0:
+                    if code[pos] == "(":
+                        depth += 1
+                    elif code[pos] == ")":
+                        depth -= 1
+                    pos += 1
+                raw_args = code[start:pos - 1].strip()
                 if "..." in raw_args or "[" in raw_args:
                     continue
                 sig_params = list(inspect.signature(fn).parameters.keys())
-                # Split top-level args (ignoring commas inside tuple defaults like (0,1,0))
                 doc_args = []
-                depth = 0
+                d2 = 0
                 cur = []
                 for ch in raw_args:
                     if ch in "([{":
-                        depth += 1
+                        d2 += 1
                     elif ch in ")]}":
-                        depth -= 1
-                    elif ch == "," and depth == 0:
+                        d2 -= 1
+                    elif ch == "," and d2 == 0:
                         doc_args.append("".join(cur).strip())
                         cur = []
                         continue
@@ -507,8 +520,8 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
                     doc_args.append("".join(cur).strip())
                 doc_names = [a.split("=", 1)[0].strip() for a in doc_args if a]
                 for dn in doc_names:
-                    self.assertIn(dn, sig_params, f"reference.md arg `{dn}` not in sdk.{name}({sig_params})")
-        self.assertGreaterEqual(checked, 40)
+                    self.assertIn(dn, sig_params, f"reference.md arg `{dn}` not in {mod_name}.{name}({sig_params})")
+        self.assertGreaterEqual(checked, 48)
 
     def test_cad_sdk_has_no_unbound_shape2d_globals(self):
         """PEP 562 module __getattr__ does not intercept internal LOAD_GLOBAL inside cad_sdk.py."""
@@ -516,7 +529,7 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
         sdk_path = os.path.join(SCRIPTS_DIR, "cad_sdk.py")
         with open(sdk_path, encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename=sdk_path)
-        lazy_names = set(cad_sdk._SHAPE2D_EXPORTS)
+        lazy_names = set(cad_sdk._SHAPE2D_EXPORTS) | set(cad_sdk._PARITY_EXPORTS)
         defined_top = set()
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -674,6 +687,400 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
         g = cad_sdk.safe_group_timeline(tl_clean, 0, 2, "GRP_02_Part")
         self.assertEqual(g.name, "GRP_02_Part")
         self.assertTrue(g.isCollapsed)
+
+
+class TestCleanupAndParityStack(unittest.TestCase):
+    @staticmethod
+    def _load_guard():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fusion_cad_guard_mod", HOOK_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_hook_blocks_short_var_save_and_close_allows_non_doc_receivers(self):
+        guard = self._load_guard()
+        bad_save = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.stage("cid-1"):
+        d.save("oops")
+        src.close(False)
+"""
+        viols = guard.lint_fusion_script(bad_save)
+        msgs = " ".join(v["msg"] for v in viols)
+        self.assertIn("Document `save()`", msgs)
+        self.assertIn("Document `close()`", msgs)
+
+        ok_file_img = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.stage("cid-1"):
+        img.save("/tmp/out.png")
+        f.close()
+"""
+        self.assertEqual(guard.lint_fusion_script(ok_file_img), [])
+
+    def test_hook_cleanup_stage_and_anti_cheat_bans(self):
+        guard = self._load_guard()
+        # cleanup_stage requires >= 2 args
+        one_arg = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.cleanup_stage("clean-only"):
+        pass
+"""
+        self.assertTrue(any("assert_active_document" in v["msg"] for v in guard.lint_fusion_script(one_arg)))
+
+        two_args_ok = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.cleanup_stage("clean-cid", "dirty-cid"):
+        pass
+"""
+        self.assertEqual(guard.lint_fusion_script(two_args_ok), [])
+
+        cheat_script = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.cleanup_stage("clean-cid", "dirty-cid"):
+        tbm = adsk.fusion.TemporaryBRepManager.get()
+        bf = comp.features.baseFeatures.add()
+        app.importManager.importToTarget(opts, root)
+"""
+        viols = guard.lint_fusion_script(cheat_script)
+        joined = " ".join(v["msg"] for v in viols)
+        self.assertIn("baseFeatures", joined)
+        self.assertIn("TemporaryBRepManager", joined)
+        self.assertIn("importToTarget", joined)
+
+        waived_script = "# ALLOW_BASE_FEATURE_FALLBACK\n# ALLOW_LOCAL_COTS_IMPORT\n" + cheat_script
+        self.assertEqual(guard.lint_fusion_script(waived_script), [])
+
+    def test_triage_classifier_clean_surgical_and_clean_sheet(self):
+        base = {
+            "design_type": "Parametric",
+            "imported_history_groups": {},
+            "snapshots": [],
+            "move_or_copy_features": [],
+            "duplicate_timeline_groups": [],
+            "non_parametric_base_features": [],
+            "rule1_root_bodies": 0,
+            "top_level_occurrences": [{"name": "A:1"}],
+            "banned_features": [],
+            "unhealthy_features": [],
+            "floating_occurrences": [],
+            "interferences": [],
+            "fastener_crash_interferences": [],
+            "ungrouped_timeline_items": [],
+            "hidden_occurrences": [],
+            "hidden_custom_bodies": [],
+            "sliver_or_surface_bodies": [],
+            "user_parameters": [{"name": "wall_t"}],
+            "timeline_leaf_count": 12,
+            "custom_scope": {"sketches_total": 4, "unconstrained_sketches": [], "fixed_sketch_entities": [], "default_named": []},
+            "failures": [],
+        }
+        self.assertEqual(audit_design.classify_cleanup_triage(base)["verdict"], "CLEAN")
+
+        # Localized issue -> SURGICAL_REWRITE
+        surg = dict(base)
+        surg["ungrouped_timeline_items"] = [{"name": "Extrude1"}]
+        surg["floating_occurrences"] = ["Cover:1"]
+        self.assertEqual(audit_design.classify_cleanup_triage(surg)["verdict"], "SURGICAL_REWRITE")
+
+        # Hard triggers -> CLEAN_SHEET_REMASTER
+        for mut in (
+            {"design_type": "Direct"},
+            {"imported_history_groups": {"Motor": 30}},
+            {"snapshots": [{"name": "Snap1"}]},
+            {"non_parametric_base_features": [{"name": "BaseFeature1"}]},
+            {"duplicate_timeline_groups": [{"kind": "duplicate_group_name", "name": "GRP_01"}]},
+            {"rule1_root_bodies": 2},
+        ):
+            dirty = dict(base)
+            dirty.update(mut)
+            tr = audit_design.classify_cleanup_triage(dirty)
+            self.assertEqual(tr["verdict"], "CLEAN_SHEET_REMASTER", f"Expected CLEAN_SHEET_REMASTER for {mut}")
+            self.assertTrue(len(tr["hard_triggers"]) >= 1)
+
+    def test_expanded_timeline_group_child_resolved_by_iter_timeline(self):
+        class _G:
+            name = "ImportedMotor"
+        class _Item:
+            isGroup = False
+            parentGroup = _G()
+        class _TL:
+            count = 1
+            def item(self, i):
+                return _Item()
+        rows = list(audit_design._iter_timeline(_TL()))
+        self.assertEqual(rows[0][2], "ImportedMotor")
+
+    def test_parity_dual_metric_sliver_filter_catches_chamfer_fillet_ignores_kernel_dust(self):
+        import cad_parity as cp
+
+        # 1. 0.5 µm ASM kernel sliver over 100 mm² -> t_eff ~ 0.0005 mm -> SLIVER_WARN (never FAIL!)
+        sliver = cp.classify_xor_lump(0.05, 200.0, [0, 0, 0, 10, 10, 0.0005], kind="EXTRA", face_types={"Nurbs": 2})
+        self.assertNotEqual(sliver["severity"], "FAIL")
+        self.assertLess(sliver["t_eff_mm"], 0.001)
+
+        # 2. 0.5 mm chamfer along 20 mm edge (V = 2.5 mm³, A = 34.14 mm², t_eff = 0.146 mm) -> HARD FAIL!
+        chamfer = cp.classify_xor_lump(2.5, 34.14, [0, 0, 0, 20, 0.5, 0.5], kind="EXTRA", face_types={"Plane": 5})
+        self.assertEqual(chamfer["severity"], "FAIL")
+        self.assertEqual(chamfer["category"], "missing_or_wrong_chamfer")
+        self.assertAlmostEqual(chamfer["t_eff_mm"], 0.14646, places=3)
+
+        # 3. R0.5 mm fillet along 20 mm edge (V = 1.073 mm³, A = 35.7 mm², t_eff = 0.060 mm) -> HARD FAIL!
+        fillet = cp.classify_xor_lump(1.073, 35.7, [0, 0, 0, 20, 0.5, 0.5], kind="MISSING", face_types={"Cylinder": 1, "Plane": 4})
+        self.assertEqual(fillet["severity"], "FAIL")
+        self.assertEqual(fillet["category"], "missing_or_wrong_fillet")
+
+        # 4. Missing Ø3.0 x 10 mm bolt hole -> HARD FAIL (missing_hole_or_cutout)!
+        hole = cp.classify_xor_lump(70.69, 108.38, [0, 0, 0, 3.0, 3.0, 10.0], kind="EXTRA", face_types={"Cylinder": 1, "Plane": 2})
+        self.assertEqual(hole["severity"], "FAIL")
+        self.assertEqual(hole["category"], "missing_hole_or_cutout")
+
+    def test_parity_shifted_pair_waiver_hausdorff_and_matrix_delta(self):
+        import cad_parity as cp
+
+        # Equal-volume MISSING + EXTRA pair -> shifted_feature with exact delta_mm
+        defects = [
+            {"kind": "MISSING", "severity": "FAIL", "volume_mm3": 12.0, "center_mm": [10.0, 20.0, 0.0]},
+            {"kind": "EXTRA", "severity": "FAIL", "volume_mm3": 12.1, "center_mm": [10.5, 20.0, 0.0]},
+        ]
+        pairs = cp.pair_shifted_defects(defects)
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["delta_mm"], [0.5, 0.0, 0.0])
+        self.assertEqual(defects[0]["category"], "shifted_feature")
+
+        # Waiver sphere check
+        waivers = [{"center_mm": [10.0, 20.0, 0.0], "radius_mm": 1.0, "reason": "Bucket1 fix"}]
+        self.assertEqual(cp.is_defect_waived([10.5, 20.0, 0.0], waivers), "Bucket1 fix")
+        self.assertIsNone(cp.is_defect_waived([25.0, 20.0, 0.0], waivers))
+
+        # Exact bidirectional Hausdorff
+        pts_a = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]
+        pts_b = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (10.0, 10.35, 0.0)]
+        self.assertAlmostEqual(cp.bidirectional_point_hausdorff_mm(pts_a, pts_a), 0.0, places=6)
+        self.assertAlmostEqual(cp.bidirectional_point_hausdorff_mm(pts_a, pts_b), 0.35, places=4)
+
+        # 4x4 matrix pose delta (0.5 mm X translation + 2.0 deg Z rotation)
+        import math
+        c, s = math.cos(math.radians(2.0)), math.sin(math.radians(2.0))
+        ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        moved = [c, -s, 0, 0.05, s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        t_mm, r_deg = cp._matrix_delta(ident, moved)
+        self.assertAlmostEqual(t_mm, 0.5, places=4)
+        self.assertAlmostEqual(r_deg, 2.0, places=4)
+
+    def test_save_new_clean_document_isolation_and_dead_param_signature(self):
+        class _Doc:
+            def __init__(self, cid, data_file=None):
+                self.creationId = cid
+                self.dataFile = data_file
+                self.name = "CleanDoc"
+                self.saved = False
+            def saveAs(self, *args):
+                self.saved = True
+                return True
+
+        class _FakeFolder:
+            def __init__(self, names=()):
+                self.dataFiles = self
+                self._names = list(names)
+                self.count = len(self._names)
+            def item(self, i):
+                return type("DF", (), {"name": self._names[i]})()
+
+        # Refuses Dirty doc
+        with self.assertRaises(cad_sdk.CADRuleError):
+            cad_sdk.save_new_clean_document(_Doc("dirty-1"), "Clean", _FakeFolder(), "dirty-1")
+        # Refuses already-saved doc
+        with self.assertRaises(cad_sdk.CADRuleError):
+            cad_sdk.save_new_clean_document(_Doc("clean-1", data_file=object()), "Clean", _FakeFolder(), "dirty-1")
+        # Refuses None folder
+        with self.assertRaises(cad_sdk.CADRuleError):
+            cad_sdk.save_new_clean_document(_Doc("clean-1"), "Clean", None, "dirty-1")
+        # Refuses filename collision in folder (case-insensitive)
+        with self.assertRaises(cad_sdk.CADRuleError):
+            cad_sdk.save_new_clean_document(_Doc("clean-1"), "my clean", _FakeFolder(["My Clean"]), "dirty-1")
+        # Allows brand-new unsaved clean doc in non-colliding folder
+        fresh = _Doc("clean-1", data_file=None)
+        self.assertTrue(cad_sdk.save_new_clean_document(fresh, "My Clean", _FakeFolder(["Other"]), "dirty-1"))
+        self.assertTrue(fresh.saved)
+
+        # Geometric sensitivity delta detector (catches unchanged AND allows internal hole shift via CoM!)
+        s0 = (1000.0, (0.0, 0.0, 0.0, 10.0, 10.0, 10.0), (("A/B", 1000.0, (0, 0, 0, 10, 10, 10), (5.0, 5.0, 5.0)),))
+        s_hole_shifted = (1000.0, (0.0, 0.0, 0.0, 10.0, 10.0, 10.0), (("A/B", 1000.0, (0, 0, 0, 10, 10, 10), (5.2, 5.0, 5.0)),))
+        self.assertFalse(cad_sdk._signature_delta_exceeds(s0, s0))
+        self.assertTrue(cad_sdk._signature_delta_exceeds(s0, s_hole_shifted))
+        self.assertTrue(cad_sdk._signature_delta_exceeds(s0, (1005.0, (0.0, 0.0, 0.0, 10.0, 10.0, 10.0), ())))
+
+    def test_adversarial_audit_regression_guards(self):
+        import cad_parity as cp
+        guard = self._load_guard()
+
+        # 1. Six AST bypasses MUST ALL be blocked!
+        bypass_cases = [
+            ("spoof_assert", "def run(_):\n    foo.assert_active_document('x')\n"),
+            ("alias_baseFeatures", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        bf = comp.features.baseFeatures\n        bf.add()\n"),
+            ("import_tbm_alias", "from adsk.fusion import TemporaryBRepManager as T\nimport cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        T.get()\n"),
+            ("tainted_non_doc_var", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        out = app.activeDocument\n        out.save('boom')\n"),
+            ("ungated_save_new_clean", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        sdk.save_new_clean_document(doc, 'x', fld, 'd')\n"),
+            ("kwarg_sketch_offset", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        sk.offset(curves=c, directionPoint=pt, offset=0.2)\n"),
+            ("four_arg_sketch_offset", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        sk.offset(curves, pt, 0.2, True)\n"),
+            ("stage_as_f_save", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c') as (f, d, r):\n        f.save('boom')\n"),
+            ("assert_doc_to_f_save", "import cad_sdk as sdk\ndef run(_):\n    f = sdk.assert_active_document('c')\n    f.save('boom')\n"),
+            ("tuple_unpack_doc_save", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        a, f = 1, app.activeDocument\n        f.save('boom')\n"),
+            ("import_save_new_clean_alias", "from cad_sdk import save_new_clean_document as snc\nimport cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        snc(doc, 'x', fld, 'd')\n"),
+            ("alias_import_to_target", "import cad_sdk as sdk\ndef run(_):\n    with sdk.stage('c'):\n        fn = app.importManager.importToTarget\n        fn(opts, root)\n"),
+        ]
+        for label, src in bypass_cases:
+            viols = guard.lint_fusion_script(src)
+            self.assertTrue(len(viols) >= 1, f"Hook failed to block bypass case '{label}'")
+
+        # Ensure NO false positive on `f = open(f"/tmp/{doc.name}.json", "w"); f.close()`!
+        ok_open_f = """
+import cad_sdk as sdk
+def run(_):
+    with sdk.stage('c') as (doc, des, root):
+        f = open(f"/tmp/{doc.name}.json", "w")
+        f.close()
+"""
+        self.assertEqual(guard.lint_fusion_script(ok_open_f), [])
+
+        # Layer 7 kinematic joint axis-invariant origin + signed-axis limit flip checks!
+        j_old = {"name": "J1", "motion": "RevoluteJointMotion", "origin_mm": [0, 0, 0], "axis": [0, 0, 1], "limits_deg": {"min": 0.0, "max": 45.0}}
+        # Same bore shifted +15 mm along axis, same sign -> PASS
+        j_shift_along = {"name": "J1", "motion": "RevoluteJointMotion", "origin_mm": [0, 0, 15.0], "axis": [0, 0, 1], "limits_deg": {"min": 0.0, "max": 45.0}}
+        self.assertEqual(cp._compare_kinematic_joint_pair(j_old, j_shift_along), [])
+        # Flipped axis with unflipped limits -> MUST FAIL!
+        j_flip_bad = {"name": "J1", "motion": "RevoluteJointMotion", "origin_mm": [0, 0, 0], "axis": [0, 0, -1], "limits_deg": {"min": 0.0, "max": 45.0}}
+        self.assertTrue(len(cp._compare_kinematic_joint_pair(j_old, j_flip_bad)) >= 1)
+        # Flipped axis with properly negated/swapped limits (-45..0) -> PASS!
+        j_flip_ok = {"name": "J1", "motion": "RevoluteJointMotion", "origin_mm": [0, 0, 10.0], "axis": [0, 0, -1], "limits_deg": {"min": -45.0, "max": 0.0}}
+        self.assertEqual(cp._compare_kinematic_joint_pair(j_old, j_flip_ok), [])
+
+        # Native document saveAs must prompt "ask"
+        res_saveas = _run_hook({
+            "tool_name": "fusion_mcp_execute",
+            "tool_input": {"featureType": "document", "object": {"operation": "saveAs"}},
+        })
+        self.assertEqual(res_saveas.get("permission"), "ask")
+
+        # 2. Exact spatial-hash Hausdorff nearest-neighbor across shells (must return 2.0200, not 4.0497!)
+        h_val = cp.bidirectional_point_hausdorff_mm(
+            [(0.99, 0.5, 0.5), (2.99, 2.99, 2.99)],
+            [(3.01, 0.5, 0.5), (2.99, 2.99, 2.99)],
+        )
+        self.assertAlmostEqual(h_val, 2.02, places=4)
+
+        # 3. Small 1:N split tab inside large housing MUST match via containment ratio!
+        old_r = [{"key": "Root/Big", "body_name": "Big", "is_ref": False, "volume_mm3": 4000000.0, "bbox_mm": [0, 0, 0, 200, 200, 100]}]
+        new_r = [
+            {"key": "Main:1/Main", "body_name": "Main", "is_ref": False, "volume_mm3": 3998000.0, "bbox_mm": [0, 0, 0, 200, 200, 100]},
+            {"key": "Tab:1/Tab", "body_name": "Tab", "is_ref": False, "volume_mm3": 2000.0, "bbox_mm": [10, 10, 0, 30, 30, 5]},
+        ]
+        grps, uo, un = cp._match_old_to_new_bodies(old_r, new_r)
+        self.assertEqual(len(uo), 0)
+        self.assertEqual(len(un), 0)
+        self.assertEqual(len(grps), 1)
+        self.assertEqual(grps[0]["new_indices"], [0, 1])
+
+        # 4. Small local COTS import (<25 leaves, <3 groups) -> SURGICAL_REWRITE (not forced CLEAN_SHEET)
+        base_clean = {
+            "design_type": "Parametric",
+            "imported_history_groups": {"SmallBracket": 6},
+            "snapshots": [], "move_or_copy_features": [], "duplicate_timeline_groups": [],
+            "non_parametric_base_features": [], "rule1_root_bodies": 0,
+            "top_level_occurrences": [{"name": "A:1"}], "banned_features": [],
+            "unhealthy_features": [], "floating_occurrences": [], "interferences": [],
+            "fastener_crash_interferences": [], "ungrouped_timeline_items": [],
+            "hidden_occurrences": [], "hidden_custom_bodies": [], "sliver_or_surface_bodies": [],
+            "user_parameters": [{"name": "w"}], "timeline_leaf_count": 10,
+            "custom_scope": {"sketches_total": 3, "unconstrained_sketches": [], "fixed_sketch_entities": [], "default_named": []},
+            "failures": [],
+        }
+        self.assertEqual(audit_design.classify_cleanup_triage(base_clean)["verdict"], "SURGICAL_REWRITE")
+
+        # 5. CoreGraphics NULL-handle safety: valid PNGs with directory out_path exercises CGImageDestinationCreateWithURL -> NULL without crashing!
+        if sys.platform == "darwin":
+            import tempfile
+            cg_pack = cad_sdk._load_macos_cg()
+            ctypes, cf, cg, iio, CGPoint, CGSize, CGRect, uti_jpg, uti_png, *_ = cg_pack
+            with tempfile.TemporaryDirectory() as td:
+                p_ok = os.path.join(td, "valid.png")
+                cs = cg.CGColorSpaceCreateDeviceRGB()
+                ctx = cg.CGBitmapContextCreate(None, 16, 16, 8, 64, cs, 1)
+                img = cg.CGBitmapContextCreateImage(ctx)
+                url = cf.CFURLCreateFromFileSystemRepresentation(None, os.fsencode(p_ok), len(os.fsencode(p_ok)), False)
+                dst = iio.CGImageDestinationCreateWithURL(url, uti_png, 1, None)
+                iio.CGImageDestinationAddImage(dst, img, None)
+                iio.CGImageDestinationFinalize(dst)
+                cf.CFRelease(dst); cf.CFRelease(url); cg.CGImageRelease(img); cg.CGContextRelease(ctx); cg.CGColorSpaceRelease(cs)
+
+                # Passing directory `td` as out_path forces CGImageDestinationCreateWithURL -> NULL!
+                r_err = cp.compose_parity_triptych([p_ok], [p_ok], td, views=["iso"])
+                self.assertIsNone(r_err["triptych_path"])
+                self.assertIn("CGImageDestination", r_err.get("error", ""))
+
+    @unittest.skipUnless(sys.platform == "darwin", "CoreGraphics parity triptych requires macOS")
+    def test_coregraphics_parity_triptych_identical_vs_modified(self):
+        import tempfile
+        import cad_parity as cp
+
+        cg_pack = cad_sdk._load_macos_cg()
+        self.assertTrue(cg_pack)
+        ctypes, cf, cg, iio, CGPoint, CGSize, CGRect, uti_jpg, uti_png, qual_key, key_cbs, val_cbs = cg_pack
+
+        def _write_test_png(path, draw_patch=False):
+            w, h = 96, 96
+            cs = cg.CGColorSpaceCreateDeviceRGB()
+            ctx = cg.CGBitmapContextCreate(None, w, h, 8, w * 4, cs, 1)
+            cg.CGContextSetRGBFillColor(ctx, 0.85, 0.85, 0.85, 1.0)
+            cg.CGContextFillRect(ctx, CGRect(CGPoint(0, 0), CGSize(w, h)))
+            cg.CGContextSetRGBFillColor(ctx, 0.2, 0.4, 0.7, 1.0)
+            cg.CGContextFillRect(ctx, CGRect(CGPoint(16, 16), CGSize(64, 64)))
+            if draw_patch:
+                cg.CGContextSetRGBFillColor(ctx, 0.9, 0.1, 0.1, 1.0)
+                cg.CGContextFillRect(ctx, CGRect(CGPoint(36, 36), CGSize(20, 20)))
+            img = cg.CGBitmapContextCreateImage(ctx)
+            pb = os.fsencode(path)
+            url = cf.CFURLCreateFromFileSystemRepresentation(None, pb, len(pb), False)
+            dest = iio.CGImageDestinationCreateWithURL(url, uti_png, 1, None)
+            iio.CGImageDestinationAddImage(dest, img, None)
+            iio.CGImageDestinationFinalize(dest)
+            cf.CFRelease(dest)
+            cf.CFRelease(url)
+            cg.CGImageRelease(img)
+            cg.CGContextRelease(ctx)
+            cg.CGColorSpaceRelease(cs)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_a = os.path.join(td, "a.png")
+            p_b = os.path.join(td, "b.png")
+            p_c = os.path.join(td, "c.png")
+            out_same = os.path.join(td, "trip_same.jpg")
+            out_diff = os.path.join(td, "trip_diff.jpg")
+            _write_test_png(p_a, draw_patch=False)
+            _write_test_png(p_b, draw_patch=False)
+            _write_test_png(p_c, draw_patch=True)
+
+            r_same = cp.compose_parity_triptych([p_a], [p_b], out_same, views=["iso"])
+            self.assertEqual(r_same["total_cluster_diff_px"], 0)
+            self.assertTrue(os.path.exists(out_same))
+
+            r_diff = cp.compose_parity_triptych(
+                [p_a],
+                [p_c],
+                out_diff,
+                xor_defects_mm=[{"severity": "FAIL", "waived": False, "center_mm": [0.0, 0.0, 0.0]}],
+                shared_bbox_cm=[-5, -5, -5, 5, 5, 5],
+                views=["iso"],
+            )
+            self.assertGreater(r_diff["total_cluster_diff_px"], 200)
+            self.assertTrue(os.path.exists(out_diff))
 
 
 if __name__ == "__main__":

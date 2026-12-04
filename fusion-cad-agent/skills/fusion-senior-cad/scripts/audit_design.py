@@ -50,6 +50,7 @@ _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 def _iter_timeline(tl):
+    """Yield `(loc, item, grp_name)` for every leaf timeline item, handling BOTH collapsed AND expanded groups."""
     for i in range(tl.count):
         item = tl.item(i)
         if item.isGroup:
@@ -57,11 +58,27 @@ def _iter_timeline(tl):
             for k in range(grp.count):
                 yield f"{i}.{k}", grp.item(k), grp.name
         else:
-            yield str(i), item, None
+            pg = getattr(item, "parentGroup", None)
+            yield str(i), item, (pg.name if pg is not None else None)
 
 
 def _imported_group_names(tl):
+    """Identify local-import COTS TimelineGroups whether collapsed or expanded."""
     names = {}
+    tgs = getattr(tl, "timelineGroups", None)
+    if tgs is not None:
+        for gi in range(tgs.count):
+            grp = tgs.item(gi)
+            if not grp or grp.name.startswith("GRP_") or grp.count == 0:
+                continue
+            try:
+                first = grp.item(0).entity
+            except Exception:
+                first = None
+            if first is not None and first.objectType.endswith("Occurrence"):
+                names[grp.name] = grp.count
+        return names
+    # Fallback for mocks without timelineGroups
     for i in range(tl.count):
         item = tl.item(i)
         if not item.isGroup:
@@ -76,6 +93,50 @@ def _imported_group_names(tl):
         if first is not None and first.objectType.endswith("Occurrence"):
             names[grp.name] = grp.count
     return names
+
+
+def _detect_duplicate_timeline_groups(tl):
+    """Detect duplicate group names or overlapping member ranges in tl.timelineGroups."""
+    issues = []
+    tgs = getattr(tl, "timelineGroups", None)
+    if tgs is None:
+        return issues
+    seen_names = defaultdict(list)
+    seen_items = {}
+    for gi in range(tgs.count):
+        grp = tgs.item(gi)
+        if not grp:
+            continue
+        seen_names[grp.name].append(gi)
+        for k in range(grp.count):
+            try:
+                it = grp.item(k)
+                ent = getattr(it, "entity", None)
+                tok = getattr(ent, "entityToken", None) if ent is not None else None
+                if not tok:
+                    continue
+                if tok in seen_items and seen_items[tok] != grp.name:
+                    issues.append({
+                        "kind": "overlapping_group",
+                        "groups": [seen_items[tok], grp.name],
+                        "item_name": getattr(it, "name", ""),
+                    })
+                else:
+                    seen_items[tok] = grp.name
+            except Exception:
+                pass
+    for gname, idxs in seen_names.items():
+        if len(idxs) > 1:
+            issues.append({"kind": "duplicate_group_name", "name": gname, "count": len(idxs)})
+    return issues
+
+
+def _has_comp_tag(comp, tag_name: str) -> bool:
+    try:
+        attrs = comp.attributes
+        return attrs is not None and attrs.itemByName("senior_cad", tag_name) is not None
+    except Exception:
+        return False
 
 
 def _top_level_occ(occ):
@@ -154,8 +215,8 @@ def _collect_all_solids(root, report):
     def _walk(occ, top_name):
         if not occ.isLightBulbOn or not occ.isVisible:
             return
-        is_custom = not occ.isReferencedComponent
-        cname = occ.component.name
+        is_custom = (not occ.isReferencedComponent) and (not _has_comp_tag(occ.component, "local_cots_fallback"))
+        cname = getattr(occ, "fullPathName", None) or occ.component.name
         bodies = occ.bRepBodies
         for bi in range(bodies.count):
             _add(bodies.item(bi), top_name, cname, is_custom)
@@ -751,6 +812,9 @@ def build_concise_report(report: dict) -> dict:
             "timeline_items": report["timeline_count"],
             "timeline_leaves": report["timeline_leaf_count"],
             "timeline_groups": report["timeline_groups"],
+            "ungrouped_timeline_items": len(report.get("ungrouped_timeline_items", [])),
+            "duplicate_timeline_groups": len(report.get("duplicate_timeline_groups", [])),
+            "non_parametric_base_features": len(report.get("non_parametric_base_features", [])),
             "user_parameters": len(report["user_parameters"]),
             "sketches_custom": cs.get("sketches_total", 0),
             "sketches_constrained": cs.get("fully_constrained", 0),
@@ -828,6 +892,8 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         "timeline_leaf_count": 0,
         "timeline_groups": 0,
         "ungrouped_timeline_items": [],
+        "duplicate_timeline_groups": [],
+        "non_parametric_base_features": [],
         "imported_history_groups": {},
         "unhealthy_features": [],
         "imported_unhealthy_features": [],
@@ -943,6 +1009,7 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         tl = design.timeline
         report["timeline_count"] = tl.count
         report["timeline_groups"] = tl.timelineGroups.count
+        report["duplicate_timeline_groups"] = _detect_duplicate_timeline_groups(tl)
         imported = _imported_group_names(tl)
         report["imported_history_groups"] = imported
         feat_counts = Counter()
@@ -1003,6 +1070,17 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
                     })
             elif etype in ("MoveFeature", "CopyPasteBody"):
                 report["move_or_copy_features"].append({"loc": loc, "type": etype, "name": item.name})
+            elif etype == "BaseFeature":
+                comp = getattr(ent, "parentComponent", None) if ent else None
+                is_exempt = comp is not None and (
+                    _has_comp_tag(comp, "local_cots_fallback") or _has_comp_tag(comp, "organic_seed_fallback")
+                )
+                if not is_exempt:
+                    report["non_parametric_base_features"].append({
+                        "loc": loc,
+                        "name": item.name,
+                        "component": comp.name if comp else "Root",
+                    })
             elif etype == "ConstructionPlane" and ent:
                 cp = adsk.fusion.ConstructionPlane.cast(ent)
                 if cp and cp.definition and cp.definition.objectType.endswith("OffsetConstructionPlaneDefinition"):
@@ -1124,7 +1202,18 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         sample = [u["name"] for u in report["ungrouped_timeline_items"][:6]]
         _fail("ungrouped_timeline", n, 0,
               f"{n} ungrouped custom timeline item(s) left dangling outside GRP_* groups: {sample}.",
-              "Group all contiguous stage/component/joint features into collapsed GRP_* groups with sdk.safe_group_timeline(..., collapse=True) after every build or edit.")
+              "Group contiguous custom features into collapsed GRP_* groups with sdk.safe_group_timeline(..., collapse=True). (Fusion forbids 1-item groups, so fold any single trailing node into its adjacent GRP_* group.)")
+    if report["duplicate_timeline_groups"]:
+        n = len(report["duplicate_timeline_groups"])
+        _fail("duplicate_timeline_groups", n, 0,
+              f"{n} duplicate or overlapping TimelineGroup definition(s): {report['duplicate_timeline_groups'][:4]}.",
+              "Remove duplicate/overlapping timeline groups so every custom feature belongs to exactly one clean GRP_* group.")
+    if report["non_parametric_base_features"]:
+        n = len(report["non_parametric_base_features"])
+        sample = [b["name"] for b in report["non_parametric_base_features"][:6]]
+        _fail("non_parametric_base_features", n, 0,
+              f"{n} non-parametric custom BaseFeature node(s) found: {sample}.",
+              "Rebuild custom solid geometry parametrically via sketches and sdk.* verbs (only exempt approved organic seeds or local COTS fallbacks).")
     if report["banned_features"]:
         n = len(report["banned_features"])
         _fail("banned_direct_edits", n, 0,
@@ -1217,7 +1306,146 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
 
     if fr:
         report["verdict"] = "FAIL"
-    return report if detailed else build_concise_report(report)
+    report["cleanup_triage"] = classify_cleanup_triage(report)
+    if not detailed:
+        concise = build_concise_report(report)
+        concise["cleanup_triage"] = report["cleanup_triage"]
+        return concise
+    return report
+
+
+def classify_cleanup_triage(report: dict) -> dict:
+    """
+    Deterministic Cleanup Triage Classifier (pure-Python, offline unit-testable).
+    Decides between:
+      - `CLEAN`: already passes all structural/parametric gates (no rewrite needed).
+      - `SURGICAL_REWRITE`: localized hygiene/feature issues safe to fix on a copy.
+      - `CLEAN_SHEET_REMASTER`: architectural debt makes in-place surgery riskier/slower
+        than building a clean parametric sibling file and proving 7-layer CAD parity.
+    """
+    hard_triggers = []
+    surgical_targets = []
+
+    if report.get("design_type") != "Parametric":
+        hard_triggers.append("direct_modeling_no_timeline")
+
+    imported_groups = report.get("imported_history_groups") or {}
+    imported_leaves = sum(imported_groups.values()) if isinstance(imported_groups, dict) else 0
+    if imported_leaves >= 25 or len(imported_groups) >= 3:
+        hard_triggers.append(f"unlinked_cots_history_bloat({len(imported_groups)} groups, {imported_leaves} leaves)")
+    elif imported_groups:
+        surgical_targets.append(f"replace_{len(imported_groups)}_local_cots_import_with_linked")
+
+    snaps = report.get("snapshots") or []
+    moves = report.get("move_or_copy_features") or []
+    if snaps:
+        hard_triggers.append(f"position_snapshots({len(snaps)})")
+    if len(moves) >= 2:
+        hard_triggers.append(f"multiple_move_or_copy_features({len(moves)})")
+    elif moves:
+        surgical_targets.append(f"replace_{len(moves)}_move_or_copy_feature")
+
+    dup_grps = report.get("duplicate_timeline_groups") or []
+    if dup_grps:
+        hard_triggers.append(f"duplicate_or_overlapping_timeline_groups({len(dup_grps)})")
+
+    base_feats = report.get("non_parametric_base_features") or []
+    if base_feats:
+        hard_triggers.append(f"non_parametric_base_features({len(base_feats)})")
+
+    rule1 = int(report.get("rule1_root_bodies", 0) or 0)
+    top_occs = report.get("top_level_occurrences") or []
+    if rule1 > 0 and len(top_occs) >= 1:
+        hard_triggers.append(f"rule1_stray_root_bodies({rule1})")
+
+    banned = report.get("banned_features") or []
+    if len(banned) >= 3:
+        hard_triggers.append(f"widespread_banned_direct_edits({len(banned)})")
+    elif banned:
+        surgical_targets.append(f"remove_{len(banned)}_banned_direct_edits")
+
+    cs = report.get("custom_scope") or {}
+    unhealthy = report.get("unhealthy_features") or []
+    unconstrained = cs.get("unconstrained_sketches") or []
+    fixed_sk = cs.get("fixed_sketch_entities") or []
+    sk_total = int(cs.get("sketches_total", 0) or 0)
+    floating = report.get("floating_occurrences") or []
+    interferences = report.get("interferences") or []
+    crashes = report.get("fastener_crash_interferences") or []
+    ungrouped = report.get("ungrouped_timeline_items") or []
+    hidden_occs = report.get("hidden_occurrences") or []
+    hidden_bodies = report.get("hidden_custom_bodies") or []
+    slivers = report.get("sliver_or_surface_bodies") or []
+    user_params = report.get("user_parameters") or []
+    default_named = cs.get("default_named") or []
+
+    # High unconstrained sketch fraction or widespread timeline red/yellow
+    if len(unhealthy) >= 5:
+        hard_triggers.append(f"widespread_unhealthy_features({len(unhealthy)})")
+    elif unhealthy:
+        surgical_targets.append(f"repair_{len(unhealthy)}_unhealthy_features")
+
+    if sk_total >= 4 and (len(unconstrained) / max(1, sk_total)) >= 0.50:
+        hard_triggers.append(f"majority_unconstrained_sketches({len(unconstrained)}/{sk_total})")
+    elif unconstrained:
+        surgical_targets.append(f"constrain_{len(unconstrained)}_sketches")
+
+    if fixed_sk:
+        if len(fixed_sk) >= 3:
+            hard_triggers.append(f"widespread_isFixed_cheats({len(fixed_sk)})")
+        else:
+            surgical_targets.append(f"replace_{len(fixed_sk)}_isFixed_sketches")
+
+    if sk_total >= 4 and len(user_params) == 0:
+        hard_triggers.append("zero_fx_parameters_on_complex_model")
+
+    if floating:
+        surgical_targets.append(f"anchor_{len(floating)}_floating_occurrences")
+    if interferences or crashes:
+        surgical_targets.append(f"resolve_{len(interferences)}_interferences_{len(crashes)}_crashes")
+    if ungrouped and int(report.get("timeline_leaf_count", 0) or 0) >= 6:
+        surgical_targets.append(f"group_{len(ungrouped)}_ungrouped_timeline_items")
+    if hidden_occs or hidden_bodies:
+        surgical_targets.append(f"triage_{len(hidden_occs)}_hidden_occs_{len(hidden_bodies)}_hidden_bodies")
+    if slivers:
+        surgical_targets.append(f"clean_{len(slivers)}_slivers_or_surfaces")
+    if len(default_named) >= 10:
+        surgical_targets.append(f"rename_{len(default_named)}_default_features")
+
+    failures = report.get("failures") or []
+    if hard_triggers:
+        verdict = "CLEAN_SHEET_REMASTER"
+    elif failures or surgical_targets:
+        verdict = "SURGICAL_REWRITE"
+    else:
+        verdict = "CLEAN"
+
+    return {
+        "verdict": verdict,
+        "hard_triggers": hard_triggers,
+        "surgical_targets": surgical_targets,
+        "metrics": {
+            "timeline_leaves": int(report.get("timeline_leaf_count", 0) or 0),
+            "imported_cots_leaves": imported_leaves,
+            "user_parameters": len(user_params),
+            "sketches_total": sk_total,
+            "unconstrained_sketches": len(unconstrained),
+            "unhealthy_custom": len(unhealthy),
+            "snapshots": len(snaps),
+            "move_or_copy": len(moves),
+            "banned_features": len(banned),
+            "base_features": len(base_feats),
+            "interferences": len(interferences),
+            "fastener_crashes": len(crashes),
+            "hidden_items": len(hidden_occs) + len(hidden_bodies),
+        },
+    }
+
+
+def forensic_triage(design, report=None) -> dict:
+    """Run (or reuse) full audit and return deterministic CLEAN / SURGICAL_REWRITE / CLEAN_SHEET_REMASTER triage."""
+    rep = report if report is not None else audit(design, detailed=True)
+    return rep.get("cleanup_triage") or classify_cleanup_triage(rep)
 
 
 def run(_context: str = "", detailed: bool = False):

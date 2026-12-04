@@ -55,7 +55,7 @@ Inspect the caller's 2×2 composite JPEG (`sdk.capture_composite_sheet()` / `sdk
 
 If no sheet was attached (standalone mode), use read-only `fusion_mcp_read(queryType="screenshot", direction=..., width=640, height=640)`—never mutate visibility or add/delete `SectionAnalysis` under `readOnly: true`. Inspect for floating bodies, chamfer/fillet artifacts, accidental cut-throughs, misaligned bolt patterns, and knife edges.
 
-*(Calibration note: If the user is recreating a physically print-proven part, distinguish genuine assembly/crash defects from textbook FDM conservatism so the user can choose which DFM tweaks to take.)*
+*(Calibration note: If the user is recreating or cleaning up a physically print-proven / R&D part — e.g. via `fusion-cad-cleanup` with a `verify_cad_parity()` `PASS` receipt and `brief["strict_1to1_overrides"]` — confirm that the 7-layer parity receipt passed (zero unwaived XOR/Hausdorff/COTS/clearance/thread/kinematic regressions, zero custom `BaseFeature` cheats, zero `DEAD_PARAMETER_FAILURE`) and treat textbook DFM notes on explicitly preserved R&D geometry as **MINOR/ADVISORY** rather than sign-off blockers.)*
 
 ## 4. Verdict Format
 

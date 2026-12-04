@@ -20,36 +20,56 @@ This toolkit moves those rules out of long prompt text and into **executable cod
 Python SDK, a pre-execution AST hook that blocks unsafe scripts before Fusion sees them, a
 read-only B-Rep auditor, and a separate review skill for independent sign-off.
 
-## What's inside (the 4 pieces)
+## What's inside (the 5 pieces)
 
 1. **Build skill + modeling SDK (`skills/fusion-senior-cad/`)**
    - `SKILL.md`, `standards.md`, and `reference.md` guide the agent through a staged workflow:
      inspect existing hardware first → set parameters & datums → build primary geometry → add
      pockets/holes/clearances → assign materials & organize timeline groups → verify.
-   - `scripts/cad_sdk.py` provides safe wrappers (`stage`, `edit_sketch`, `ensure_user_params`,
-     `extrude_distance`, `apply_fillet`, `apply_chamfer`, `add_simple_holes`,
-     `add_counterbored_holes`, `circular_pattern_features`, `assert_clearance`,
-     `capture_contact_sheet`, `capture_composite_sheet`, `stress_test_params_batch`,
-     `verify_and_capture`, etc.) that verify every step actually worked (checking that holes
-     removed material instead of drilling into air, confirming every sketch is 100% constrained,
-     computing exact B-Rep coedge convexity in-process, and stitching contact sheets via native
-     CoreGraphics).
+   - `scripts/cad_sdk.py` provides safe wrappers (`stage`, `cleanup_stage`, `save_new_clean_document`,
+     `tag_component`, `edit_sketch`, `ensure_user_params`, `extrude_distance`, `apply_fillet`,
+     `apply_chamfer`, `add_simple_holes`, `add_counterbored_holes`, `circular_pattern_features`,
+     `assert_clearance`, `capture_contact_sheet`, `capture_composite_sheet`,
+     `stress_test_params_batch`, `verify_and_capture`, etc.) that verify every step actually worked
+     (checking that holes removed material instead of drilling into air, confirming every sketch is
+     100% constrained, checking geometric sensitivity so dead `fx` knobs fail loudly, computing exact
+     B-Rep coedge convexity in-process, and stitching contact sheets via native CoreGraphics).
    - `scripts/shape2d.py` is a pure-Python 2D profile helper (boolean unions/cuts, circle
      bitangents, SVG preview) for tricky sketches.
+   - `scripts/cad_parity.py` is the shared read-only **7-Layer CAD Parity & Visual Diff Engine**
+     (`extract_forensic_packet`, `verify_cad_parity`, `capture_locked_ortho_views`,
+     `compose_parity_triptych`): snapshots baseline custom solids to lossless native ASM `.smt`,
+     runs bidirectional `TemporaryBRepManager` Boolean XOR with a scale-independent hydraulic-thickness
+     sliver filter (`t_eff = 2·V/A`) + dense edge-sampled Hausdorff fallback, checks COTS linkage/URNs/4×4
+     poses, conservation of bodies, world-space thread metadata, neighbor clearances, coaxial bolt stacks,
+     and kinematic joint axes/limits, and renders a 3×4 macOS CoreGraphics difference heatmap triptych
+     with projected red XOR defect crosshairs (zero pip dependencies).
 
-2. **Pre-execution AST guard (`hooks/fusion-cad-guard.py` + `hooks.json`)**
+2. **Cleanup & re-mastering skill (`skills/fusion-cad-cleanup/`)**
+   - Takes a messy prototype Fusion file and cleans up or re-masters its design history into a clean,
+     fully parametric, collapsed-timeline assembly **without ever touching the original Dirty file**
+     (`with sdk.cleanup_stage(CLEAN_CID, DIRTY_CID):`).
+   - Runs 1-call Phase-0 forensic triage (`CLEAN` | `SURGICAL_REWRITE` | `CLEAN_SHEET_REMASTER`),
+     confirms exact-parity vs fix buckets + promoted `fx` knobs in one step, rebuilds parametrically
+     from `spec_packet.json` with zero tab-switching, and proves final CAD parity across all 7 layers
+     plus the pixel-locked visual diff triptych.
+
+3. **Pre-execution AST guard (`hooks/fusion-cad-guard.py` + `hooks.json`)**
    - Runs automatically as a Cursor `preToolUse` hook whenever the agent calls `fusion_mcp_execute`.
    - Parses the Python script with `ast.parse()` (so comments/strings don't cause false positives).
-   - **Always allows `readOnly: true` scripts** immediately for inspection.
-   - **Blocks mutating scripts** that forget `with sdk.stage(...)` / `sdk.assert_active_document(...)`,
-     try to save/close a document without asking, or call banned raw APIs (`filletFeatures.add`,
-     `deleteFaceFeatures`, `snapshots.add`, `ValueInput.createByReal`, `isFixed = True`, etc.)—and
-     returns an exact fix message pointing the agent to the right `cad_sdk` function.
+   - **Always allows `readOnly: true` scripts** immediately for inspection & parity diffing.
+   - **Blocks mutating scripts** that forget `with sdk.stage(...)` / `with sdk.cleanup_stage(...)` /
+     `sdk.assert_active_document(...)`, try to save/close a document without asking (including aliased
+     or unpacked doc variables), attempt B-Rep copy-paste cheats (`baseFeatures`, `TemporaryBRepManager`,
+     `importToTarget*`), or call banned raw APIs (`filletFeatures.add`, `deleteFaceFeatures`,
+     `snapshots.add`, `ValueInput.createByReal`, `sketch.offset`, `isFixed = True`, etc.)—and returns
+     an exact fix message pointing the agent to the right `cad_sdk` function.
 
-3. **Automated read-only auditor (`skills/fusion-senior-cad/scripts/audit_design.py`)**
-   - Runs inside Fusion (read-only or in-process via `audit_design.audit(design)`) and outputs a
-     structured `PASS` / `FAIL` JSON report covering:
-     - Timeline health across every feature (including inside collapsed timeline groups).
+4. **Automated read-only auditor & triage engine (`skills/fusion-senior-cad/scripts/audit_design.py`)**
+   - Runs inside Fusion (read-only or in-process via `audit_design.audit(design)` / `forensic_triage(design)`)
+     and outputs a structured `PASS` / `FAIL` JSON report plus deterministic cleanup triage covering:
+     - Timeline health across every feature (including inside collapsed & expanded timeline groups),
+       ungrouped custom items, duplicate/overlapping timeline groups, and non-parametric custom `BaseFeature`s.
      - Zero-intra-COTS cross-component B-Rep interference checking (occurrence-AABB gate +
        X-axis sweep-and-prune + Jordan–Brouwer hollow-cavity pruning + zero-intra-top batching,
        separating real crashes from intended thread/press fits).
@@ -58,10 +78,10 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
      - Sketch constraint health, unused user parameters, stray root bodies, floating/hidden
        occurrences, micro-slivers, and assigned materials/mass.
 
-4. **Independent review skill (`skills/fusion-cad-review/`)**
+5. **Independent review skill (`skills/fusion-cad-review/`)**
    - Designed to be run by a **fresh subagent** that did not build the model (including fast
-     Evidence-First mode consuming the `sdk.verify_and_capture()` bundle, plus full independent
-     Fusion verification for complex assemblies).
+     Evidence-First mode consuming the `sdk.verify_and_capture()` bundle and `verify_cad_parity()`
+     receipt, plus full independent Fusion verification for complex assemblies).
    - Verifies `audit_design.py` output, declared clearances, actual B-Rep wall thicknesses and
      clearances, and multi-view / section contact sheets, returning a severity-ranked sign-off
      report (`BLOCKER` / `MAJOR` / `MINOR`).
@@ -81,12 +101,13 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
    cd CadTools/fusion-cad-agent
    ```
 
-2. Symlink the two skills and the guard hook into `~/.cursor/` (symlinks mean a `git pull` updates
+2. Symlink the three skills and the guard hook into `~/.cursor/` (symlinks mean a `git pull` updates
    everything automatically):
 
    ```bash
    mkdir -p ~/.cursor/skills ~/.cursor/hooks
    ln -s "$(pwd)/skills/fusion-senior-cad" ~/.cursor/skills/fusion-senior-cad
+   ln -s "$(pwd)/skills/fusion-cad-cleanup" ~/.cursor/skills/fusion-cad-cleanup
    ln -s "$(pwd)/skills/fusion-cad-review" ~/.cursor/skills/fusion-cad-review
    ln -s "$(pwd)/hooks/fusion-cad-guard.py" ~/.cursor/hooks/fusion-cad-guard.py
    ```
@@ -109,6 +130,8 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
    them explicitly:
    - **Designing / editing:** *"Design a motor mount for the MJ5208 in the open Fusion document
      using `fusion-senior-cad`."*
+   - **Cleaning up / re-mastering a dirty prototype:** *"Clean up the open Fusion design history
+     using `fusion-cad-cleanup` and prove final CAD parity."*
    - **Auditing an existing model:** *"Run `fusion-cad-review` on the open Fusion assembly and check
      clearances, wall thicknesses, and printability."*
 3. During a build, the agent will inspect the open document first, build in small visual stages
