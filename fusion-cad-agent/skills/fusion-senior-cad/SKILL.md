@@ -49,23 +49,25 @@ Never lump all fillets and chamfers into one blind "last" bucket—distinguish p
 | **Injection Mold / Cast** | **Draft (`>= 1–2°`) FIRST** → Tier 1/2 structural fillets → `Shell` → internal ribs (`<= 0.5–0.6× t`) & bosses → **zero chamfer across parting line**. |
 | **Sheet Metal** | Sheet Metal Rule → Base/Edge Flanges → bend-safe holes (`>= 2t + R`) & reliefs → corner deburr → verify **Flat Pattern**. |
 
-## 4. Micro-Stage Build-and-See Loop (Code-Enforced)
+## 4. Transactional Build-and-Verify Loop (Code-Enforced)
 
-Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-senior-cad/scripts`, `importlib.reload(sdk)`) in every script. Never bypass `sdk.*` verbs—the `fusion-cad-guard` hook blocks raw `filletFeatures.add`, `chamferFeatures.add`, `offsetFacesFeatures`, `deleteFaceFeatures`, `snapshots.add`, `copyPasteBodies`, `sketch.offset`, `ValueInput.createByReal`, `isFixed = True`, unsanctioned saves, and missing `assert_active_document`.
+Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-senior-cad/scripts`, plain `import cad_sdk as sdk` — skip `importlib.reload(sdk)` unless editing `cad_sdk.py` itself so in-process `CoreGraphics` & `DesignBrief` caches stay warm). Never bypass `sdk.*` verbs—the `fusion-cad-guard` hook blocks raw `filletFeatures.add`, `chamferFeatures.add`, `offsetFacesFeatures`, `deleteFaceFeatures`, `snapshots.add`, `copyPasteBodies`, `sketch.offset`, `ValueInput.createByReal`, `isFixed = True`, unsanctioned saves, and missing `assert_active_document` / `sdk.stage`.
 
-**Verbatim Todo Contract:** Copy the 6 stages below verbatim into your task todo list at the start of a build; any stage not applicable to the task must remain on the list marked `skip: <reason>` (never drop stages silently).
+- **Turn-1 Parallel Bootstrap:** On Turn 1, run Stage 0 read-only inspect **in parallel** with `Read(reference.md)` and only the relevant process section of `standards.md` (don't waterfall docs across 3 turns).
+- **First-Shot Sketch Discipline:** Default to declarative `shape2d` (`sdk.compose_sketch_profiles`) for standard 2D outlines/pockets/links, `sdk.add_hole_points()` for bolt patterns, `with sdk.edit_sketch(sk)` for manual sketches (defers Fusion's 2D solver until exit), and `sdk.ensure_user_params()` for atomic batch parameter updates.
+- **Complexity-Tiered Transactional Batching (Same `GRP_01 → GRP_N` Timeline, 3× Fewer Turns):**
+  - **Single custom part (no COTS / no kinematics):** After Stage 0 inspect (or `# STAGE_0_SETUP` on a blank doc), merge Stages 0–4 (`declare_brief` → `GRP_01..GRP_04` + `assert_bbox` + `assert_clearance` + calibrated material + `safe_group_timeline`) into **1 transactional `with sdk.stage(CID)` script**. Run `sdk.verify_and_capture()` at Stage 5 + **1 `Read(sheet)`**. Skip `TodoWrite` ceremony and cold `fusion-cad-review` subagent once `verify_and_capture()` passes cleanly and you visually verify the 2×2+section sheet.
+  - **Multi-part assembly / mechanism:** Track the compact checklist below; merge **Stages 1–3** (`declare_brief`, `GRP_01..GRP_03/K`, `promote_body_to_component`, `assert_bbox`, `assert_clearance`) into **1 transactional script** and **Stage 4** (`GRP_N-1` joints + `GRP_N` fasteners + materials) into **1 script**. Only pause for a mid-build `sdk.capture_contact_sheet(..., views=("iso", "top"))` when modeling complex curved lofts/sweeps or multi-shell splits where bounding boxes can't catch surface artifacts.
 
 ```text
-Stage Progress:
-- [ ] Stage 0 — Hardware Truth: read-only inspect, record creationId & up_axis, ask ONCE to save for linked inserts, measure COTS ODs (`measure_cylinder_diameters`), call `sdk.declare_brief(design, brief)`.
-- [ ] Stage 1 — GRP_01 & GRP_02: fx knobs, datums, `SK_MASTER_*` (sweep `pose_*` in 2D to verify stroke & μ >= 25°, then lock build pose), linked COTS placed onto GRP_01.
-- [ ] Stage 2 — Primary Massing & Form: additive solids + Tier 1–2 blends (`begin_stage` / `rollback_stage` per component). **GATE: `assert_bbox` + `sdk.capture_contact_sheet(..., views=("iso", "top"))` (1 single `Read` call)** before detailing.
-- [ ] Stage 3 — Split / Interfaces / Pockets / Holes: Pattern-A split/lip/stacked holes → `promote_body_to_component` BEFORE fasteners/joints; all custom components stay at Identity until Stage 4. **GATE: `sdk.assert_clearance()` (`measureMinimumDistance`) on key gaps + 1 contact sheet (or section)**.
-- [ ] Stage 4 — GRP_N-1 & GRP_N: embedded component hardware + calibrated materials; live kinematic joints (`sdk.rig_planar_loop` for closed loops); assembly fasteners (`mate_coaxial_rigid`). **GATE: `sdk.sweep_joint_and_check` across 5 poses (`0/25/50/75/100%`)** (skip for rigid housings).
-- [ ] Stage 5 — Final Verification & Sign-Off: run `scripts/audit_design.py` once (read-only; concise by default, require `verdict == "PASS"`); run `sdk.stress_test_params_batch` once on key dimensional knobs (never `pose_*`); capture 1 final 2×2 JPEG contact sheet + section; hand off to `fusion-cad-review` in a fresh subagent for manufacturing sign-off (pass the contact sheet & audit JSON so the reviewer doesn't repeat redundant renders; skip subagent on minor iterative tweaks unless requested).
+Assembly Stage Checklist (multi-part / mechanism builds):
+- [ ] Stage 0 — Hardware Truth: read-only inspect (in parallel with docs), record creationId & up_axis, ask ONCE to save for linked inserts, measure COTS ODs (`measure_cylinder_diameters`).
+- [ ] Stages 1–3 — Skeleton, Massing, Interfaces & Promotion: `with sdk.stage(CID)` -> `declare_brief` (incl. `clearances`), `GRP_01..03/K`, `SK_MASTER_*` (sweep `pose_*` in 2D, lock build pose), COTS, solids/blends/split/lip/holes, `promote_body_to_component` BEFORE joints/fasteners; deterministic `assert_bbox` + `assert_clearance`.
+- [ ] Stage 4 — Kinematics, Fasteners & Materials (`GRP_N-1` & `GRP_N`): embedded hardware + calibrated materials; `sdk.rig_planar_loop` / `add_as_built_joint`; `mate_coaxial_rigid`; `safe_group_timeline`.
+- [ ] Stage 5 — Atomic Verification & Sign-Off: run **1** `sdk.verify_and_capture(...)` call (atomic `stress_test_params_batch` + 5-pose `sweep_joint_and_check` + in-process `audit_design.audit()` incl. `brief["clearances"]` + 2×2 composite JPEG with `iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`) -> `Read(sheet)` -> hand the JSON bundle + JPEG directly to `fusion-cad-review` in a fresh subagent (Evidence-First mode) for assemblies, mechanisms, or manufacturing sign-off.
 ```
 
-**Speed Hygiene:** Prefer `sdk.capture_contact_sheet()` (square `480×480` JPEG tiles stitched into 1 image in ~110 ms = 1 `Read` call, ~4× fewer vision tokens than separate `1600×1000` PNGs). Run full-assembly `analyzeInterference` and `stress_test_params_batch` **once** at Stage 5 rather than after every intermediate tweak—use fast targeted `sdk.measure_min_distance` mid-build.
+**Speed Hygiene:** `sdk.capture_contact_sheet()` and `sdk.capture_composite_sheet()` stitch `480×480` tiles in-process (~75 ms = 1 `Read` call). Never run full-assembly `analyzeInterference` or `stress_test_params_batch` mid-build—run them **once** inside `sdk.verify_and_capture()` at Stage 5 (use fast targeted `sdk.measure_min_distance` mid-build).
 
 ## Additional Resources
 

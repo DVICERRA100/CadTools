@@ -2,58 +2,119 @@
 
 Concrete `adsk.fusion` patterns, `cad_sdk.py` quick reference, and verified Fusion kernel gotchas. Always import `cad_sdk` from disk—never paste drifting copies.
 
-## 1. Importing `cad_sdk` & Session Safety
+## 1. Importing `cad_sdk`, `with sdk.stage()` & `declare_brief`
 
 ```python
-import sys, os, importlib
+import sys, os, json
 import adsk.core, adsk.fusion
 
 p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
 if p not in sys.path:
     sys.path.insert(0, p)
-import cad_sdk as sdk
-importlib.reload(sdk)
+import cad_sdk as sdk  # no importlib.reload needed unless editing cad_sdk.py
 
 SESSION_CREATION_ID = "<recorded-at-stage-0>"
 
 def run(_context: str):
-    doc = sdk.assert_active_document(SESSION_CREATION_ID)
-    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
-    marker = sdk.begin_stage(design)
-    try:
-        ...  # one logical stage/component; call sdk.* guarded verbs
-    except Exception:
-        sdk.rollback_stage(design, marker)  # deleteAllAfterMarker — never close/rebuild doc
-        raise
+    with sdk.stage(SESSION_CREATION_ID) as (doc, design, root):
+        sdk.declare_brief(design, {
+            "up_axis": [0, 1, 0],                   # or [0, 0, 1]
+            "architecture": "hybrid",               # pattern_a_master_split | pattern_b_skeleton | pattern_c_sheet_metal | hybrid
+            "parts": {
+                "Housing": {"process": "fdm", "material": "PA6-CF", "primary_axis": [0, 1, 0]},
+                "Plate":   {"process": "cnc", "material": "Aluminum 6061", "primary_axis": [0, 0, 1], "tool_radius_mm": 1.5875},
+            },
+            "clearances": [{"a": "Housing", "b": "Rotor", "min_mm": 0.5, "reason": "radial air gap"}],
+        })
+        ...  # auto-rolls back via rollback_stage() on any exception
 ```
 
 - **Internal API units are always `cm` and `radians`**, regardless of display units (`mm`). `cad_sdk` accepts `mm` and converts internally; always pass expression strings (`"wall_t"`, `"3 mm"`) to Fusion feature inputs.
 - **Frames:** Native bodies, `Sketch.transform`, and sketch geometry are in parent-component space; proxies (`createForAssemblyContext`) and occurrence bboxes are in world space. Keep custom components at Identity (`sdk.create_component`) in Stages 1–3 so both frames coincide.
 - **Check up-axis first** (`Y-up` vs `Z-up`) and persist it in `sdk.declare_brief(design, brief)`.
+- **Operation strings:** `extrude_*`, `revolve_profile`, `loft_profiles`, and `sweep_profile` accept clean strings (`"new"`, `"join"`, `"cut"`, `"intersect"`) alongside `adsk.fusion.FeatureOperations.*` enums.
 
-## 2. `cad_sdk` Verb Quick Reference
+## 2. Exact `cad_sdk` & `shape2d` Typed Signature Card
 
-| Need | Guarded `cad_sdk` Verb | What It Enforces Automatically |
-|---|---|---|
-| Persist Pre-CAD Brief | `sdk.declare_brief(design, brief)` | Validates processes, axes, architecture; saves to `design.attributes` |
-| Parameters & Materials | `sdk.ensure_user_param(...)`, `sdk.assign_material(comp, [...])` | Unit inference (`mm`/`deg`/unitless); truthful mass/CG |
-| Components & Repeats | `sdk.create_component(root, name)`, `sdk.instance_component(parent, comp)` | Identity transform; real BOM instancing (no `CopyPasteBodies`) |
-| Linked COTS | `sdk.insert_cots(parent, df, tr, linked=True)` | Verifies doc is saved before linked insert |
-| Measure COTS / Gaps | `sdk.measure_cylinder_diameters(occ)`, `sdk.assert_clearance(design, a, b, min_mm)` | Real OD measurement; kills `0.00 mm` zero-clearance welds |
-| Face & Edge Selection | `sdk.find_planar_face(body, normal, mode='max')`, `sdk.find_edges(...)`, `sdk.find_tangent_chain(...)`, `sdk.find_face_loop_edges(face, loop='outer')`, `sdk.find_brep_by_ray/near_point` | Axis-agnostic; native `concaveEdges`/`convexEdges`, Tangent Select, outer/inner face loops, & ray/point pick |
-| 2D Boolean Shape Composer | `sdk.Circle`, `Rect`, `Slot`, `TangentHull`, `Polygon` + `+` (Union), `-` (Subtract), `&` (Intersect) → `sdk.compose_sketch_profiles(sk, shape)` + `sdk.render_svg(shape)` | Compiles declarative SVG-style CSG to 100% native constrained Fusion geometry + picks exact Boolean profiles automatically (`+`/`-` evaluate left-to-right) |
-| Sketches & Offsets | `sdk.sketch_on_face(comp, face, name)`, `sdk.project_and_offset(sk, ent, 'fx_expr', pt)`, `sdk.finish_sketch(sk)` | `addWithoutEdges`; **binds offset to `fx` param**; bans `isFixed=True` + checks constrained |
-| Solids & Complex Forms | `sdk.extrude_*`, `revolve_profile`, `cut_constant_wall_pocket`, `loft_profiles`, `sweep_profile`, `shell_body`, `apply_draft`, `add_web`, `add_rib`, `circular_pattern_features`, `mirror_features`, `split_body` | Auto inward cut dir; constant-wall pockets; Loft/Sweep/Shell/Draft/Web/Rib/Pattern with `assert_healthy` |
-| Process-Aware Blends | `sdk.apply_fillet(...)`, `sdk.apply_rule_fillet(...)`, `sdk.apply_chamfer(..., angle_expr=...)` | Blocks FDM down-facing Print-Z fillets & CNC tool-R violations; topology-resilient Rule Fillets; distance+angle chamfers |
-| Alignment Lip Idiom | `sdk.add_interlocking_lip(comp, male, female, 'clr_seam')` | Atomic `Combine Cut (Keep Tools)` → `fx`-bound `OffsetFaces (<= 1.0 mm)` |
-| Native Holes | `sdk.add_simple_holes`, `sdk.add_counterbored_holes(..., screw_head_od_mm=...)` | Verifies body volume strictly dropped; blocks zero-clearance FDM CBs |
-| Pattern-A Promotion | `sdk.promote_body_to_component(body, name)` | Refuses promotion if root joints already reference Root geometry |
-| Hardware & Kinematics | `sdk.mate_coaxial_rigid(...)`, `sdk.add_as_built_joint(...)`, `sdk.rig_planar_loop(...)` | Symmetric-part safe; `3× Revolute + 1× Cylindrical` closed loops; zero Snapshots |
-| Verification & Sectioning | `sdk.sweep_joint_and_check`, `sdk.stress_test_param`, `sdk.stress_test_params_batch`, `sdk.measure_angle_deg`, `sdk.capture_contact_sheet`, `sdk.capture_views`, `sdk.capture_section_view` | 5-pose sweep; atomic `modifyParameters` batch stack-up stress tests; transmission angle `μ`; fast square JPEG contact sheets (~110 ms, 1 Read call) & hatched cross-sections with auto-cleanup |
+*(Auto-verified against `cad_sdk.py` in `tests/test_cad_toolchain.py` — no need to grep 3,000 lines of Python.)*
+
+```python
+# Session, Brief, Parameters, Components & Materials
+sdk.stage(expected_creation_id)                             # contextmanager -> (doc, design, root); auto-rollback
+sdk.edit_sketch(sketch, require_constrained=False, allow_spline_or_text=True)  # pauses 2D solver until exit
+sdk.declare_brief(design, brief) -> dict                    # validates + persists in design.attributes
+sdk.ensure_user_param(design, name, expr, units=None, comment="")
+sdk.ensure_user_params(design, specs) -> dict               # specs={name: expr | (expr, comment)}; 1 modifyParameters call
+sdk.create_component(parent_comp, name) -> Occurrence
+sdk.instance_component(parent_comp, existing_comp, transform=None) -> Occurrence
+sdk.assign_material(comp, material_names) -> Optional[str]  # accepts str OR list[str]
+sdk.insert_cots(parent_comp, data_file, transform=None, linked=True) -> Occurrence
+sdk.promote_body_to_component(body, name) -> Occurrence
+sdk.safe_group_timeline(design_or_tl, start_idx, end_idx, name)
+
+# Measurement & Deterministic Gates
+sdk.measure_cylinder_diameters(occ, min_mm=0.5, max_mm=200.0) -> list
+sdk.measure_min_distance(design, ent1, ent2) -> float       # mm
+sdk.measure_angle_deg(design, geom1, geom2, geom3=None) -> float
+sdk.assert_bbox(entity, expected_min_mm, expected_max_mm, tol_mm=0.25)
+sdk.assert_clearance(design, ent1, ent2, min_mm, max_mm=None, label="") -> float
+
+# Semantic Face & Edge Selection
+sdk.find_planar_face(body, normal=(0,0,1), mode="max", target_coord_mm=None, near_pt_mm=None, tol_dot=0.995, coord_tol_mm=0.25)
+sdk.find_edges(body, axis_parallel=None, convex_only=False, concave_only=False, min_len_mm=0.0, max_len_mm=1e9, circle_radius_mm=None, near_pt_mm=None, max_dist_mm=None, tol_dot=0.98)
+sdk.find_nearest_edge(body, pt_mm, max_dist_mm=1e9)
+sdk.find_tangent_chain(seed_edge_or_body, near_pt_mm=None)
+sdk.find_face_loop_edges(face, loop="outer", convex_only=False, concave_only=False)
+sdk.find_brep_near_point(comp, pt_mm, entity_type="face", tol_mm=0.5)
+sdk.find_brep_by_ray(comp, origin_mm, dir_xyz, entity_type="face", tol_mm=-1.0)
+
+# Sketches & Declarative 2D Boolean Composer (shape2d: +, |, -, &, ^)
+sdk.Circle(cx, cy, r) | sdk.Rect(cx, cy, w, h) | sdk.Slot(x1, y1, x2, y2, r)
+sdk.TangentHull([(cx, cy, r), ...], closed=False) | sdk.Polygon([(x, y), ...])
+sdk.compose_sketch_profiles(sk, shape, design=None, constrain_check=True) -> ObjectCollection
+sdk.sketch_on_face(comp, face, name, project_edges=False, occurrence=None) -> Sketch
+sdk.project_and_offset(sketch, source_entity, offset_expr, direction_pt_model_mm, make_source_construction=True)
+sdk.add_hole_points(sketch, points_xy, design=None) -> list[SketchPoint]  # [(x, y), ...] mm or fx exprs
+sdk.finish_sketch(sketch, require_constrained=True, allow_spline_or_text=True)  # pinpoints free entities on fail
+sdk.select_profile_by_centroid(sketch, target_model_mm, max_dist_mm=None) | sdk.find_largest_profile(sk)
+
+# Solids, Blends, Lips & Holes (operation accepts "new"|"join"|"cut"|"intersect" or enum)
+sdk.extrude_distance(comp, profile, expr, operation=None, name=None, participant_bodies=None, direction=None, start_offset_expr=None, sketch_occ=None)
+sdk.extrude_to_face(comp, profile, target_face, operation=None, name=None, participant_bodies=None, direction=None, sketch_occ=None, is_chained=False)
+sdk.extrude_through_all(comp, profile, operation=None, direction=None, name=None, participant_bodies=None, sketch_occ=None)
+sdk.revolve_profile(comp, profile, axis, angle_expr="360 deg", operation=None, name=None, participant_bodies=None)
+sdk.cut_constant_wall_pocket(comp, body, host_face, wall_t_expr, depth_expr, name="POCKET_WeightRelief", floor_fillet_expr=None)
+sdk.loft_profiles(comp, profiles, operation=None, is_solid=True, guide_rails=None, centerline=None, name=None)
+sdk.sweep_profile(comp, profile, path_curves, is_chained=True, operation=None, name=None)
+sdk.shell_body(comp, open_faces, thickness_expr, direction="inside", name=None)
+sdk.apply_draft(comp, plane_or_axis, faces, angle_expr, is_tangent_chain=True, name=None)
+sdk.add_web(comp, curves, thickness_expr, target_body=None, depth_expr=None, is_symmetric=True, extend_curves=True, name=None)
+sdk.add_rib(comp, curves, thickness_expr, target_body=None, depth_expr=None, is_symmetric=True, name=None)
+sdk.circular_pattern_features(comp, entities, axis, qty_expr, angle_expr="360 deg", name=None)
+sdk.mirror_features(comp, entities, mirror_plane, name=None, combine_bodies=True)
+sdk.split_body(comp, body, splitting_tool, name=None, extend_tool=True)
+sdk.apply_fillet(comp, edges, radius_expr, name=None, tangent_chain=True, allow_override=False)
+sdk.apply_rule_fillet(comp, targets, radius_expr, between_targets=None, topology="all", name=None)
+sdk.apply_chamfer(comp, edges, dist_expr, name=None, tangent_chain=False, dist2_expr=None, angle_expr=None, is_flipped=False)
+sdk.add_interlocking_lip(comp, male_body, female_body, clr_param_name, name_prefix="Lip") -> (cb, of)
+sdk.add_simple_holes(comp, sketch_points, hole_dia_expr, depth_expr=None, name=None, participant_bodies=None, drill_dir_xyz=None)
+sdk.add_counterbored_holes(comp, sketch_points, hole_dia_expr, cb_dia_expr, cb_depth_expr, depth_expr=None, name=None, participant_bodies=None, drill_dir_xyz=None, screw_head_od_mm=None)
+
+# Kinematics, Stress Tests & One-Call Stage-5 Verification
+sdk.mate_coaxial_rigid(parent_comp, moving_occ, moving_circle_edge, target_circle_edge, name, axis_vec, expect_centroid_sign=None, anchor_pt_mm=None)
+sdk.add_as_built_joint(root, occ1, occ2, motion, name, pivot_edge=None, min_deg=None, max_deg=None)  # motion: rigid|revolute|cylindrical|slider
+sdk.rig_planar_loop(root, frame_occ, pivot_specs)           # [(occ1, occ2, bore_edge, name, min_deg, max_deg), ...]
+sdk.sweep_joint_and_check(design, joint, deltas_deg, check_fn, refresh_ui=False)
+sdk.stress_test_params_batch(design, deltas_by_name, checks=None, refresh_ui=False)
+sdk.capture_contact_sheet(out_path, up_axis=(0,1,0), views=("iso","front","top","iso_rear_bottom"), tile_size=480, hide_occs=None)
+sdk.capture_composite_sheet(design, out_path, up_axis=(0,1,0), tile_size=480, hide_occs=None, section_plane=None, section_offset_mm=0.0, section_flip=False)
+sdk.verify_and_capture(design, out_path, up_axis=None, stress_deltas=None, sweep_spec=None, section_plane=None, section_offset_mm=0.0, section_flip=False, hide_occs=None, tile_size=480, detailed=False) -> dict
+```
 
 ## 3. Native Fusion MCP Tools (Call Directly — Don't Script in Python!)
 
-- **Fast multi-angle verification (default):** Call `sdk.capture_contact_sheet("/tmp/stage_sheet.jpg", up_axis=..., views=("iso", "front", "top", "iso_rear_bottom"))` (or `views=("iso", "top")` mid-stage) to stitch tightly framed `480×480` JPEG tiles into **one single JPEG** in ~110 ms (1 `Read` call instead of 4, ~4× fewer vision tokens). Use `sdk.capture_section_view()` for hatched cross-sections, or `fusion_mcp_read(queryType="screenshot", direction="iso-top-right"|"iso-bottom-left"|"front"|"top"|"right", width=640, height=640)` for a single quick angle with zero temp files.
+- **One-call Stage 5 verification (default):** Call `res = sdk.verify_and_capture(design, "/tmp/verify_sheet.jpg", stress_deltas={...}, section_plane=root.xYConstructionPlane, hide_occs=[cover_occ]); print(json.dumps(res, indent=2))` — runs stress test, 5-pose sweep, zero-intra-COTS audit + `brief["clearances"]`, and stitches one 2×2 JPEG (`iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`) in ~85 ms (**1 Fusion call + 1 `Read` call**).
+- **Mid-build visual check (when needed):** Call `sdk.capture_contact_sheet("/tmp/stage_sheet.jpg", up_axis=..., views=("iso", "top"))` (~50 ms in-process via macOS CoreGraphics), or `fusion_mcp_read(queryType="screenshot", direction="iso-top-right"|"iso-bottom-left"|"front"|"top"|"right", width=640, height=640)` for a single quick angle with zero temp files.
 - **Exact Fusion SDK docs:** Call `fusion_mcp_read(queryType="apiDocumentation", filter="adsk.fusion.<Class>", searchPattern="...")` before calling any unfamiliar API—local, instant, and version-exact.
 - **Open-dialog diagnostics & COTS search:** Call `fusion_mcp_read(queryType="activeCommand")` if a mutating script fails due to an open dialog, and `fusion_mcp_read(queryType="document", operation="open"|"search")` for tab/COTS discovery.
 - **Electronics PCBs:** When an Electronics document is active, call `fusion_mcp_electronics_read` for exact board outlines, mounting holes, and 3D package keep-outs.

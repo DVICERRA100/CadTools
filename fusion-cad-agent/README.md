@@ -26,11 +26,14 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
    - `SKILL.md`, `standards.md`, and `reference.md` guide the agent through a staged workflow:
      inspect existing hardware first → set parameters & datums → build primary geometry → add
      pockets/holes/clearances → assign materials & organize timeline groups → verify.
-   - `scripts/cad_sdk.py` provides safe wrappers (`extrude_distance`, `apply_fillet`,
-     `apply_chamfer`, `add_simple_holes`, `add_counterbored_holes`, `circular_pattern_features`,
-     `assert_clearance`, `capture_views`, `stress_test_params_batch`, etc.) that verify every step
-     actually worked (for example, checking that a hole removed material instead of drilling into
-     air, and confirming every sketch is 100% constrained).
+   - `scripts/cad_sdk.py` provides safe wrappers (`stage`, `edit_sketch`, `ensure_user_params`,
+     `extrude_distance`, `apply_fillet`, `apply_chamfer`, `add_simple_holes`,
+     `add_counterbored_holes`, `circular_pattern_features`, `assert_clearance`,
+     `capture_contact_sheet`, `capture_composite_sheet`, `stress_test_params_batch`,
+     `verify_and_capture`, etc.) that verify every step actually worked (checking that holes
+     removed material instead of drilling into air, confirming every sketch is 100% constrained,
+     computing exact B-Rep coedge convexity in-process, and stitching contact sheets via native
+     CoreGraphics).
    - `scripts/shape2d.py` is a pure-Python 2D profile helper (boolean unions/cuts, circle
      bitangents, SVG preview) for tricky sketches.
 
@@ -38,24 +41,30 @@ read-only B-Rep auditor, and a separate review skill for independent sign-off.
    - Runs automatically as a Cursor `preToolUse` hook whenever the agent calls `fusion_mcp_execute`.
    - Parses the Python script with `ast.parse()` (so comments/strings don't cause false positives).
    - **Always allows `readOnly: true` scripts** immediately for inspection.
-   - **Blocks mutating scripts** that forget `sdk.assert_active_document(...)`, try to save/close a
-     document without asking, or call banned raw APIs (`filletFeatures.add`, `deleteFaceFeatures`,
-     `snapshots.add`, `ValueInput.createByReal`, `isFixed = True`, etc.)—and returns an exact
-     fix message pointing the agent to the right `cad_sdk` function.
+   - **Blocks mutating scripts** that forget `with sdk.stage(...)` / `sdk.assert_active_document(...)`,
+     try to save/close a document without asking, or call banned raw APIs (`filletFeatures.add`,
+     `deleteFaceFeatures`, `snapshots.add`, `ValueInput.createByReal`, `isFixed = True`, etc.)—and
+     returns an exact fix message pointing the agent to the right `cad_sdk` function.
 
 3. **Automated read-only auditor (`skills/fusion-senior-cad/scripts/audit_design.py`)**
-   - Runs inside Fusion (read-only) and outputs a structured `PASS` / `FAIL` JSON report covering:
+   - Runs inside Fusion (read-only or in-process via `audit_design.audit(design)`) and outputs a
+     structured `PASS` / `FAIL` JSON report covering:
      - Timeline health across every feature (including inside collapsed timeline groups).
-     - Cross-component B-Rep interference check (pre-filtered by bounding box so dense PCBs don't
-       hang Fusion, and separating real crashes from intended thread/press fits).
+     - Zero-intra-COTS cross-component B-Rep interference checking (occurrence-AABB gate +
+       X-axis sweep-and-prune + Jordan–Brouwer hollow-cavity pruning + zero-intra-top batching,
+       separating real crashes from intended thread/press fits).
+     - Automatic `brief["clearances"]` measurement and deterministic post-build B-Rep DFM scanning
+       (FDM downward-overhang fillets & CNC internal corner radii).
      - Sketch constraint health, unused user parameters, stray root bodies, floating/hidden
        occurrences, micro-slivers, and assigned materials/mass.
 
 4. **Independent review skill (`skills/fusion-cad-review/`)**
-   - Designed to be run by a **fresh read-only subagent** that did not build the model.
-   - Runs `audit_design.py`, measures actual B-Rep wall thicknesses and clearances (rotor air gaps,
-     cable/connector keep-outs, screw head recesses, insert walls), inspects multi-view and section
-     captures, and returns a severity-ranked sign-off report (`BLOCKER` / `MAJOR` / `MINOR`).
+   - Designed to be run by a **fresh subagent** that did not build the model (including fast
+     Evidence-First mode consuming the `sdk.verify_and_capture()` bundle, plus full independent
+     Fusion verification for complex assemblies).
+   - Verifies `audit_design.py` output, declared clearances, actual B-Rep wall thicknesses and
+     clearances, and multi-view / section contact sheets, returning a severity-ranked sign-off
+     report (`BLOCKER` / `MAJOR` / `MINOR`).
 
 ## Prerequisites
 

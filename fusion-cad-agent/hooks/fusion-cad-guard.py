@@ -10,7 +10,6 @@ pointing to the exact `cad_sdk` verb.
 
 from __future__ import annotations
 
-import ast
 import json
 import sys
 
@@ -36,13 +35,13 @@ def _deny(violations: list) -> None:
     sys.exit(0)
 
 
-def _attr_chain(node: ast.AST) -> list:
+def _attr_chain(node, ast_mod) -> list:
     parts = []
     cur = node
-    while isinstance(cur, ast.Attribute):
+    while isinstance(cur, ast_mod.Attribute):
         parts.append(cur.attr)
         cur = cur.value
-    if isinstance(cur, ast.Name):
+    if isinstance(cur, ast_mod.Name):
         parts.append(cur.id)
     parts.reverse()
     return parts
@@ -50,6 +49,8 @@ def _attr_chain(node: ast.AST) -> list:
 
 def lint_fusion_script(script: str) -> list:
     """AST-lint a mutating Fusion Python script. Returns list of {line, msg} violations."""
+    import ast
+
     try:
         tree = ast.parse(script)
     except SyntaxError as e:
@@ -62,7 +63,42 @@ def lint_fusion_script(script: str) -> list:
     is_stage0 = "STAGE_0_SETUP" in script
     has_assert_active_doc = False
 
+    # Track cad_sdk module aliases & `from cad_sdk import stage / assert_active_document` bindings
+    sdk_aliases = {"sdk", "cad_sdk"}
+    direct_stage_names = set()
+    direct_assert_names = set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "cad_sdk":
+                    sdk_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "cad_sdk":
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "stage":
+                    direct_stage_names.add(bound)
+                elif alias.name == "assert_active_document":
+                    direct_assert_names.add(bound)
+
+    def _is_valid_sdk_stage_call(call_node) -> bool:
+        if not isinstance(call_node, ast.Call):
+            return False
+        if len(call_node.args) + len(call_node.keywords) < 1:
+            return False
+        ch = _attr_chain(call_node.func, ast)
+        if len(ch) == 2 and ch[0] in sdk_aliases and ch[1] == "stage":
+            return True
+        if len(ch) == 1 and ch[0] in direct_stage_names:
+            return True
+        return False
+
+    for node in ast.walk(tree):
+        # 0. Credit `with sdk.stage(SESSION_CREATION_ID)` ONLY when actually entered in a `with` statement
+        if isinstance(node, ast.With):
+            for item in node.items:
+                if _is_valid_sdk_stage_call(item.context_expr):
+                    has_assert_active_doc = True
+
         # 1. Ban `*.isFixed = True` sketch cheat
         if isinstance(node, ast.Assign):
             is_true = isinstance(node.value, ast.Constant) and node.value.value is True
@@ -76,12 +112,16 @@ def lint_fusion_script(script: str) -> list:
 
         # 2. Inspect all function/method calls
         if isinstance(node, ast.Call):
-            chain = _attr_chain(node.func)
+            chain = _attr_chain(node.func, ast)
             joined = ".".join(chain)
             tail2 = ".".join(chain[-2:]) if len(chain) >= 2 else joined
             last = chain[-1] if chain else ""
 
-            if last == "assert_active_document":
+            if (
+                (len(chain) == 2 and chain[0] in sdk_aliases and chain[1] == "assert_active_document")
+                or (len(chain) == 1 and chain[0] in direct_assert_names)
+                or last == "assert_active_document"
+            ) and (len(node.args) + len(node.keywords) >= 1):
                 has_assert_active_doc = True
 
             if tail2 in ("offsetFacesFeatures.add", "offsetFacesFeatures.createInput"):
@@ -145,7 +185,7 @@ def lint_fusion_script(script: str) -> list:
     if not has_assert_active_doc and not is_stage0:
         violations.append({
             "line": 1,
-            "msg": "Mutating script missing `sdk.assert_active_document(SESSION_CREATION_ID)` guard (prevents editing the wrong Fusion tab). Add it at the start of `run()`, or tag `# STAGE_0_SETUP` strictly for new-doc creation.",
+            "msg": "Mutating script missing `sdk.assert_active_document(SESSION_CREATION_ID)` or `with sdk.stage(SESSION_CREATION_ID)` guard (prevents editing the wrong Fusion tab). Add one at the start of `run()`, or tag `# STAGE_0_SETUP` strictly for new/blank-doc Stage 0 setup.",
         })
 
     return violations

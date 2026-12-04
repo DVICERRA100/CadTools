@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict, deque
+from typing import Optional
 
 try:
     import adsk.core
@@ -45,6 +46,7 @@ STRUCTURAL_NOUN_RE = re.compile(
 )
 REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
 MOVING_KEYWORD_RE = re.compile(r"(link|arm|gear|rotor|carrier|pivot|crank|rocker|lever|hinge)", re.IGNORECASE)
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 
 
 def _iter_timeline(tl):
@@ -108,8 +110,10 @@ def _collect_all_solids(root, report):
     """
     Collect ALL visible solid bodies recursively WITHOUT arbitrary [:3] dense-component truncation,
     plus detect hidden custom solid bodies, micro-slivers (<10 mm³), and stray open surfaces.
+    Computes `b.volume` eagerly only for custom bodies (needed for sliver detection); linked COTS
+    volumes are evaluated lazily only if an interference actually occurs.
     """
-    records = []  # list of dict(body, top, path, bbox, vol_mm3, is_hw_leaf)
+    records = []  # list of dict(body, top, path, bbox, vol_mm3, is_hw_leaf, is_custom)
 
     def _add(b, top_name, comp_path, is_custom_comp):
         if not b.isSolid:
@@ -123,13 +127,15 @@ def _collect_all_solids(root, report):
             if is_custom_comp and not REF_PREFIX_RE.match(b.name):
                 report["hidden_custom_bodies"].append(f"{comp_path}/{b.name}")
             return
-        vol_mm3 = round(b.volume * 1000.0, 3)
-        if is_custom_comp and 0.0 < vol_mm3 < 10.0 and not REF_PREFIX_RE.match(b.name):
-            report["sliver_or_surface_bodies"].append({
-                "body": f"{comp_path}/{b.name}",
-                "kind": "micro_sliver",
-                "volume_mm3": vol_mm3,
-            })
+        vol_mm3 = None
+        if is_custom_comp:
+            vol_mm3 = round(b.volume * 1000.0, 3)
+            if 0.0 < vol_mm3 < 10.0 and not REF_PREFIX_RE.match(b.name):
+                report["sliver_or_surface_bodies"].append({
+                    "body": f"{comp_path}/{b.name}",
+                    "kind": "micro_sliver",
+                    "volume_mm3": vol_mm3,
+                })
         is_hw = _is_hardware_leaf(comp_path, b.name, top_name)
         records.append({
             "body": b,
@@ -138,23 +144,28 @@ def _collect_all_solids(root, report):
             "bbox": _bbox_tuple(b.boundingBox),
             "vol_mm3": vol_mm3,
             "is_hw_leaf": is_hw,
+            "is_custom": is_custom_comp,
         })
 
-    for bi in range(root.bRepBodies.count):
-        _add(root.bRepBodies.item(bi), "Root", root.name, True)
+    root_bodies = root.bRepBodies
+    for bi in range(root_bodies.count):
+        _add(root_bodies.item(bi), "Root", root.name, True)
 
     def _walk(occ, top_name):
         if not occ.isLightBulbOn or not occ.isVisible:
             return
         is_custom = not occ.isReferencedComponent
         cname = occ.component.name
-        for bi in range(occ.bRepBodies.count):
-            _add(occ.bRepBodies.item(bi), top_name, cname, is_custom)
-        for ci in range(occ.childOccurrences.count):
-            _walk(occ.childOccurrences.item(ci), top_name)
+        bodies = occ.bRepBodies
+        for bi in range(bodies.count):
+            _add(bodies.item(bi), top_name, cname, is_custom)
+        children = occ.childOccurrences
+        for ci in range(children.count):
+            _walk(children.item(ci), top_name)
 
-    for oi in range(root.occurrences.count):
-        occ = root.occurrences.item(oi)
+    root_occs = root.occurrences
+    for oi in range(root_occs.count):
+        occ = root_occs.item(oi)
         _walk(occ, occ.name)
 
     return records
@@ -171,19 +182,23 @@ def _anchored_top_occs(root):
         return top.entityToken if top is not None else ROOT
 
     def _link(a, b):
-        adj[a].add(b)
-        adj[b].add(a)
+        if a != b:
+            adj[a].add(b)
+            adj[b].add(a)
 
-    for oi in range(root.occurrences.count):
-        occ = root.occurrences.item(oi)
+    root_occs = root.occurrences
+    for oi in range(root_occs.count):
+        occ = root_occs.item(oi)
         if occ.isGrounded:
             _link(ROOT, occ.entityToken)
+
     def _iter_seq(c):
         if hasattr(c, "count") and hasattr(c, "item"):
             return (c.item(k) for k in range(c.count))
         return iter(c)
 
-    for coll_name in ("joints", "asBuiltJoints", "allJoints", "allAsBuiltJoints", "allAssemblyConstraints"):
+    # Root joints/constraints only (subassembly internal joints only connect a top-level occ to itself)
+    for coll_name in ("joints", "asBuiltJoints", "allAssemblyConstraints"):
         try:
             coll = getattr(root, coll_name, None)
         except Exception:
@@ -195,13 +210,11 @@ def _anchored_top_occs(root):
                 _link(_node(j.occurrenceOne), _node(j.occurrenceTwo))
             except Exception:
                 pass
-    for rg_name in ("rigidGroups", "allRigidGroups"):
-        try:
-            rg_coll = getattr(root, rg_name, None)
-        except Exception:
-            rg_coll = None
-        if rg_coll is None:
-            continue
+    try:
+        rg_coll = getattr(root, "rigidGroups", None)
+    except Exception:
+        rg_coll = None
+    if rg_coll is not None:
         for rg in _iter_seq(rg_coll):
             try:
                 occs = rg.occurrences
@@ -238,19 +251,40 @@ def _sketch_placement(sk):
 
 def _check_fixed_sketch_entities(sk) -> int:
     cnt = 0
-    for i in range(sk.sketchPoints.count):
-        pt = sk.sketchPoints.item(i)
-        if pt == sk.originPoint or getattr(pt, "isReference", False) or getattr(pt, "isLinked", False):
+    pts = sk.sketchPoints
+    orig = sk.originPoint
+    for i in range(pts.count):
+        pt = pts.item(i)
+        if not pt.isFixed:
             continue
-        if pt.isFixed:
-            cnt += 1
-    for i in range(sk.sketchCurves.count):
-        cv = sk.sketchCurves.item(i)
+        if pt == orig or getattr(pt, "isReference", False) or getattr(pt, "isLinked", False):
+            continue
+        cnt += 1
+    curves = sk.sketchCurves
+    for i in range(curves.count):
+        cv = curves.item(i)
+        if not cv.isFixed:
+            continue
         if getattr(cv, "isReference", False) or getattr(cv, "isLinked", False):
             continue
-        if cv.isFixed:
-            cnt += 1
+        cnt += 1
     return cnt
+
+
+def _record_vol_mm3(m: dict) -> float:
+    """Resolve and cache a body's volume in mm³ lazily (pure-Python safe when `vol_mm3` is present)."""
+    v = m.get("vol_mm3")
+    if v is None:
+        b = m.get("body")
+        v = round(b.volume * 1000.0, 3) if b is not None else 0.0
+        m["vol_mm3"] = v
+    return float(v)
+
+
+def _bbox_span_mm(bb) -> Optional[list]:
+    if not bb or len(bb) != 6:
+        return None
+    return [round((bb[3] - bb[0]) * 10.0, 2), round((bb[4] - bb[1]) * 10.0, 2), round((bb[5] - bb[2]) * 10.0, 2)]
 
 
 def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
@@ -278,20 +312,427 @@ def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
     )
     if hw_side is None:
         return ("interferences", entry)
-    min_vol = max(min(m1["vol_mm3"], m2["vol_mm3"]), 1e-3)
+    v1 = _record_vol_mm3(m1)
+    v2 = _record_vol_mm3(m2)
+    min_vol = max(min(v1, v2), 1e-3)
     frac = vol_mm3 / min_vol
     if frac > 0.25 or (vol_mm3 > 25.0 and min_vol < 600.0):
         entry["overlap_frac"] = round(frac, 3)
         return ("fastener_crash_interferences", entry)
+    entry["overlap_frac"] = round(frac, 3)
+    span = _bbox_span_mm(hw_side.get("bbox"))
+    if span is not None:
+        entry["hw_bbox_mm"] = span
     return ("intended_fit_candidates", entry)
+
+
+def _find_cross_top_pairs(records: list, pad_cm: float = 0.005, custom_only: bool = False) -> list:
+    """
+    Pure-Python occurrence-AABB gate + X-axis sweep-and-prune returning all cross-`top`
+    candidate index pairs `(i, j)` (`i < j`) whose 3D bounding boxes overlap.
+    When `custom_only=True`, only keeps pairs where at least one side is a custom body.
+    """
+    if len(records) < 2:
+        return []
+    # 1. Aggregate AABB per top-level occurrence to reject disjoint assemblies in O(T^2)
+    top_bboxes = {}
+    for rec in records:
+        t = rec["top"]
+        b = rec["bbox"]
+        cur = top_bboxes.get(t)
+        if cur is None:
+            top_bboxes[t] = b
+        else:
+            top_bboxes[t] = (
+                min(cur[0], b[0]), min(cur[1], b[1]), min(cur[2], b[2]),
+                max(cur[3], b[3]), max(cur[4], b[4]), max(cur[5], b[5]),
+            )
+    top_names = list(top_bboxes.keys())
+    overlapping_tops = set()
+    for a_i in range(len(top_names)):
+        ta = top_names[a_i]
+        ba = top_bboxes[ta]
+        for b_i in range(a_i + 1, len(top_names)):
+            tb = top_names[b_i]
+            if _bboxes_overlap(ba, top_bboxes[tb], pad_cm=pad_cm):
+                overlapping_tops.add((ta, tb) if ta < tb else (tb, ta))
+    if not overlapping_tops:
+        return []
+
+    # 2. X-axis sweep-and-prune over all bodies (O(N log N + K))
+    order = sorted(range(len(records)), key=lambda idx: records[idx]["bbox"][0])
+    pairs = []
+    n = len(order)
+    for pos_a in range(n):
+        ia = order[pos_a]
+        ra = records[ia]
+        ba = ra["bbox"]
+        ax_max = ba[3] + pad_cm
+        ta = ra["top"]
+        ca = ra.get("is_custom", True)
+        for pos_b in range(pos_a + 1, n):
+            ib = order[pos_b]
+            rb = records[ib]
+            bb = rb["bbox"]
+            if bb[0] > ax_max:
+                break
+            tb = rb["top"]
+            if ta == tb:
+                continue
+            key = (ta, tb) if ta < tb else (tb, ta)
+            if key not in overlapping_tops:
+                continue
+            if custom_only and not (ca or rb.get("is_custom", True)):
+                continue
+            if not (ba[4] + pad_cm < bb[1] or bb[4] + pad_cm < ba[1]
+                    or ba[5] + pad_cm < bb[2] or bb[5] + pad_cm < ba[2]):
+                pairs.append((ia, ib) if ia < ib else (ib, ia))
+    return pairs
+
+
+def _bbox_vol(b) -> float:
+    return max(0.0, b[3] - b[0]) * max(0.0, b[4] - b[1]) * max(0.0, b[5] - b[2])
+
+
+def _hollow_cavity_prune(records: list, pairs: list, hub_threshold: int = 8, pad_cm: float = 0.005) -> list:
+    """
+    Exact Jordan-Brouwer hollow-cavity filter for high-degree hub bodies (e.g., an enclosure shell
+    whose AABB wraps a 100-part COTS PCB). If a strictly smaller body B misses every face AABB of
+    hub A AND a point on B's boundary is strictly outside A (`PointOutsidePointContainment`),
+    then A and B are provably disjoint solids and need not enter `analyzeInterference`.
+    """
+    if not pairs or adsk is None:
+        return pairs
+    deg = Counter()
+    for i, j in pairs:
+        deg[i] += 1
+        deg[j] += 1
+    hubs = {idx for idx, d in deg.items() if d >= hub_threshold}
+    if not hubs:
+        return pairs
+
+    face_aabbs_cache = {}
+    outside_enum = adsk.fusion.PointContainment.PointOutsidePointContainment
+
+    def _get_face_aabbs(idx: int):
+        res = face_aabbs_cache.get(idx)
+        if res is None:
+            b = records[idx]["body"]
+            faces = b.faces
+            res = [_bbox_tuple(faces.item(fi).boundingBox) for fi in range(faces.count)]
+            face_aabbs_cache[idx] = res
+        return res
+
+    def _is_provably_outside_hub(hub_idx: int, other_idx: int) -> bool:
+        hb = records[hub_idx]["bbox"]
+        ob = records[other_idx]["bbox"]
+        # Only prune strictly smaller bodies against the larger hub (eliminates A-inside-B case)
+        if _bbox_vol(ob) >= _bbox_vol(hb):
+            return False
+        face_aabbs = _get_face_aabbs(hub_idx)
+        if not face_aabbs:
+            return False
+        for fbb in face_aabbs:
+            if _bboxes_overlap(fbb, ob, pad_cm=pad_cm):
+                return False
+        other_body = records[other_idx]["body"]
+        if other_body.faces.count == 0:
+            return False
+        try:
+            pt = other_body.faces.item(0).pointOnFace
+            return records[hub_idx]["body"].pointContainment(pt) == outside_enum
+        except Exception:
+            return False
+
+    kept = []
+    for i, j in pairs:
+        if i in hubs and _is_provably_outside_hub(i, j):
+            continue
+        if j in hubs and _is_provably_outside_hub(j, i):
+            continue
+        kept.append((i, j))
+    return kept
+
+
+def _pack_zero_intra_top_batches(records: list, pairs: list) -> list:
+    """
+    Pure-Python greedy multipartite packer: covers EVERY candidate pair `(i, j)` in a minimal
+    number of batches such that NO batch ever contains two bodies sharing the same `top`
+    occurrence (eliminating O(K^2) intra-COTS Boolean work inside Fusion's `analyzeInterference`).
+    """
+    if not pairs:
+        return []
+    rem = set((min(i, j), max(i, j)) for i, j in pairs)
+    adj = defaultdict(set)
+    for i, j in rem:
+        adj[i].add(j)
+        adj[j].add(i)
+
+    batches = []
+    while rem:
+        # Seed with a pair touching the highest remaining-degree vertex
+        seed = max(rem, key=lambda e: len(adj[e[0]]) + len(adj[e[1]]))
+        batch = {seed[0], seed[1]}
+        used_tops = {records[seed[0]]["top"], records[seed[1]]["top"]}
+
+        # Expand batch with vertices connected to current batch whose `top` is unused
+        changed = True
+        while changed:
+            changed = False
+            best_v = None
+            best_hits = 0
+            candidates = set()
+            for u in batch:
+                candidates.update(adj[u])
+            for v in candidates:
+                if v in batch or records[v]["top"] in used_tops:
+                    continue
+                hits = sum(1 for u in batch if u in adj[v])
+                if hits > best_hits:
+                    best_hits = hits
+                    best_v = v
+            if best_v is not None:
+                batch.add(best_v)
+                used_tops.add(records[best_v]["top"])
+                changed = True
+
+        # Pack any remaining disjoint cross-top pairs into the same Fusion call (0 intra-top risk)
+        for u, v in list(rem):
+            if u in batch and v in batch:
+                continue
+            tu, tv = records[u]["top"], records[v]["top"]
+            if (u in batch or tu not in used_tops) and (v in batch or tv not in used_tops) and tu != tv:
+                if u not in batch:
+                    batch.add(u)
+                    used_tops.add(tu)
+                if v not in batch:
+                    batch.add(v)
+                    used_tops.add(tv)
+
+        # Mark all pairs covered by this batch
+        covered = [(u, v) for (u, v) in rem if u in batch and v in batch]
+        for e in covered:
+            rem.remove(e)
+            adj[e[0]].discard(e[1])
+            adj[e[1]].discard(e[0])
+        batches.append(sorted(batch))
+    return batches
+
+
+def _resolve_entity_by_name(root, name: str):
+    """Find an occurrence or body matching `name` (supports fullPathName like 'MJ5208:1+Rotor:1', exact name, or base name without ':1')."""
+    if not name:
+        return None
+    all_occs = root.allOccurrences
+    # 1. Exact fullPathName match (e.g. 'MJ5208:1+Rotor:1')
+    if "+" in name:
+        for oi in range(all_occs.count):
+            occ = all_occs.item(oi)
+            if occ.fullPathName == name:
+                return occ
+    # 2. Top-level occurrence match
+    root_occs = root.occurrences
+    for oi in range(root_occs.count):
+        occ = root_occs.item(oi)
+        if occ.name == name or occ.component.name == name or occ.name.split(":")[0] == name:
+            return occ
+    # 3. Nested occurrence match
+    for oi in range(all_occs.count):
+        occ = all_occs.item(oi)
+        if occ.fullPathName == name or occ.name == name or occ.component.name == name or occ.name.split(":")[0] == name:
+            return occ
+    # 4. Root body match
+    for bi in range(root.bRepBodies.count):
+        b = root.bRepBodies.item(bi)
+        if b.name == name:
+            return b
+    return None
+
+
+def _evaluate_brief_clearances(root, brief: Optional[dict]) -> tuple:
+    """Measure every clearance declared in `brief['clearances']` via Fusion's MeasureManager."""
+    if not brief or not brief.get("clearances") or adsk is None:
+        return [], []
+    mm_mgr = adsk.core.Application.get().measureManager
+    checks = []
+    violations = []
+    for spec in brief.get("clearances", []):
+        if not isinstance(spec, dict):
+            continue
+        a_name = spec.get("a", "")
+        b_name = spec.get("b", "")
+        min_mm = spec.get("min_mm")
+        max_mm = spec.get("max_mm")
+        reason = spec.get("reason", "")
+        ea = _resolve_entity_by_name(root, a_name)
+        eb = _resolve_entity_by_name(root, b_name)
+        if ea is None or eb is None:
+            entry = {
+                "a": a_name, "b": b_name, "min_mm": min_mm, "max_mm": max_mm,
+                "measured_mm": None, "status": "UNRESOLVED", "reason": reason,
+            }
+            checks.append(entry)
+            violations.append(entry)
+            continue
+        try:
+            d_mm = round(mm_mgr.measureMinimumDistance(ea, eb).value * 10.0, 4)
+        except Exception as exc:
+            entry = {
+                "a": a_name, "b": b_name, "min_mm": min_mm, "max_mm": max_mm,
+                "measured_mm": None, "status": f"ERROR: {exc}", "reason": reason,
+            }
+            checks.append(entry)
+            violations.append(entry)
+            continue
+        ok = True
+        if min_mm is not None and d_mm < float(min_mm) - 1e-4:
+            ok = False
+        if max_mm is not None and d_mm > float(max_mm) + 1e-4:
+            ok = False
+        entry = {
+            "a": a_name, "b": b_name, "measured_mm": d_mm,
+            "min_mm": min_mm, "max_mm": max_mm,
+            "status": "PASS" if ok else "FAIL", "reason": reason,
+        }
+        checks.append(entry)
+        if not ok:
+            violations.append(entry)
+    return checks, violations
+
+
+def _static_dfm_scan(root, brief: Optional[dict]) -> list:
+    """
+    Fast deterministic post-build B-Rep DFM audit driven by `brief['parts']`:
+      - FDM: flags convex fillets/toroids adjacent to downward-facing (-print_z) planar faces
+      - CNC: flags concave vertical cylindrical corners tighter than `tool_radius_mm + 0.25 mm`
+    """
+    if not brief or not brief.get("parts") or adsk is None:
+        return []
+    parts = brief.get("parts", {})
+    findings = []
+    plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
+    cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
+    torus_type = adsk.core.SurfaceTypes.TorusSurfaceType
+
+    def _scan_body(body, part_name: str, spec: dict):
+        proc = spec.get("process")
+        ax_raw = spec.get("primary_axis")
+        if not ax_raw or proc not in ("fdm", "cnc"):
+            return
+        up = adsk.core.Vector3D.create(float(ax_raw[0]), float(ax_raw[1]), float(ax_raw[2]))
+        if up.length < 1e-9:
+            return
+        up.normalize()
+        faces = body.faces
+        if proc == "fdm":
+            bottom_fillet_hits = 0
+            for fi in range(faces.count):
+                f = faces.item(fi)
+                st = f.geometry.surfaceType
+                if st != plane_type:
+                    continue
+                pl = adsk.core.Plane.cast(f.geometry)
+                if abs(pl.normal.dotProduct(up)) < 0.95:
+                    continue
+                ok, fn = f.evaluator.getNormalAtPoint(f.pointOnFace)
+                if not ok:
+                    continue
+                fn.normalize()
+                if fn.dotProduct(up) >= -0.95:
+                    continue
+                # Down-facing Print-Z face: check adjacent edges for convex fillet/torus overhangs
+                edges = f.edges
+                for ei in range(edges.count):
+                    e = edges.item(ei)
+                    if e.faces.count != 2:
+                        continue
+                    other = e.faces.item(1) if e.faces.item(0) == f else e.faces.item(0)
+                    ost = other.geometry.surfaceType
+                    if ost in (cyl_type, torus_type):
+                        # Check whether the adjacent curved face is tangent to this bottom face (fillet!)
+                        p_e = e.pointOnEdge
+                        ok_o, on = other.evaluator.getNormalAtPoint(p_e)
+                        if ok_o:
+                            on.normalize()
+                            if on.dotProduct(fn) > 0.95:
+                                bottom_fillet_hits += 1
+            if bottom_fillet_hits > 0:
+                findings.append({
+                    "part": part_name,
+                    "kind": "fdm_down_facing_fillet",
+                    "count": bottom_fillet_hits,
+                    "msg": f"{bottom_fillet_hits} tangent fillet edge(s) on down-facing (-print_z) face(s); verify 45° chamfer vs intentional print-proven geometry.",
+                })
+        elif proc == "cnc":
+            tool_r = float(spec.get("tool_radius_mm", 1.5))
+            min_r = tool_r + 0.25
+            tight_radii = []
+            for fi in range(faces.count):
+                f = faces.item(fi)
+                if f.geometry.surfaceType != cyl_type:
+                    continue
+                cyl = adsk.core.Cylinder.cast(f.geometry)
+                if abs(cyl.axis.dotProduct(up)) < 0.95:
+                    continue
+                r_mm = cyl.radius * 10.0
+                if r_mm >= min_r - 1e-3:
+                    continue
+                # Check concavity: inward normal points toward axis (dot(normal, axis_to_pt) < 0)
+                pt = f.pointOnFace
+                ok, fn = f.evaluator.getNormalAtPoint(pt)
+                if not ok:
+                    continue
+                v = adsk.core.Vector3D.create(pt.x - cyl.origin.x, pt.y - cyl.origin.y, pt.z - cyl.origin.z)
+                proj = v.dotProduct(cyl.axis)
+                rad = adsk.core.Vector3D.create(v.x - proj * cyl.axis.x, v.y - proj * cyl.axis.y, v.z - proj * cyl.axis.z)
+                if rad.length > 1e-9 and fn.dotProduct(rad) < 0.0:
+                    # Exclude full 360° drilled bores (2 circular edges); partial pocket corners have >= 4 edges
+                    if f.edges.count >= 4:
+                        tight_radii.append(round(r_mm, 2))
+            if tight_radii:
+                findings.append({
+                    "part": part_name,
+                    "kind": "cnc_tight_internal_corner",
+                    "min_found_mm": min(tight_radii),
+                    "required_mm": round(min_r, 2),
+                    "msg": f"Concave vertical corner R={min(tight_radii):.2f} mm < tool_R+0.25 ({min_r:.2f} mm).",
+                })
+
+    seen_comps = set()
+    all_occs = root.allOccurrences
+    for oi in range(all_occs.count):
+        occ = all_occs.item(oi)
+        if occ.isReferencedComponent or not occ.isVisible or not occ.isLightBulbOn:
+            continue
+        comp = occ.component
+        cname = comp.name
+        if cname in seen_comps:
+            continue
+        spec = parts.get(cname) or parts.get(occ.name.split(":")[0])
+        if spec:
+            seen_comps.add(cname)
+            # Scan native component bodies so normals match part-frame `spec["primary_axis"]` even on rotated instances
+            comp_bodies = comp.bRepBodies
+            for bi in range(comp_bodies.count):
+                b = comp_bodies.item(bi)
+                if b.isSolid and b.isVisible:
+                    _scan_body(b, cname, spec)
+    for bi in range(root.bRepBodies.count):
+        b = root.bRepBodies.item(bi)
+        if b.isSolid and b.isVisible:
+            spec = parts.get(b.name) or parts.get(root.name)
+            if spec:
+                _scan_body(b, b.name, spec)
+    return findings
 
 
 def build_concise_report(report: dict) -> dict:
     """
     Produce a bounded, token-efficient summary (~3-6 KB instead of 60+ KB) that retains
     100% of structured `failures` (with `remediation`), every critical interference/crash,
-    every banned feature & snapshot, and capped samples of warnings/diagnostics.
-    Call `run(_context, detailed=True)` when full drill-down lists are needed.
+    every declared clearance check, static DFM findings, every banned feature & snapshot,
+    and capped samples of warnings/diagnostics.
+    Call `audit_design.audit(design, detailed=True)` when full drill-down lists are needed.
     """
     cs = report.get("custom_scope", {})
     return {
@@ -314,6 +755,7 @@ def build_concise_report(report: dict) -> dict:
             "sketches_custom": cs.get("sketches_total", 0),
             "sketches_constrained": cs.get("fully_constrained", 0),
             "checked_interference_bodies": report["checked_interference_bodies"],
+            "interference_batches": report.get("interference_batches", 0),
             "kinematic_joints": len(report["kinematic_joints"]),
         },
         "failures": report.get("failures", []),
@@ -321,6 +763,8 @@ def build_concise_report(report: dict) -> dict:
         "warnings": report.get("warnings", []),
         "interferences": report["interferences"],
         "fastener_crash_interferences": report["fastener_crash_interferences"],
+        "clearance_checks": report.get("clearance_checks", []),
+        "dfm_findings": report.get("dfm_findings", []),
         "unhealthy_features": report["unhealthy_features"][:15],
         "banned_features": report["banned_features"],
         "snapshots": report["snapshots"],
@@ -340,17 +784,12 @@ def build_concise_report(report: dict) -> dict:
     }
 
 
-def run(_context: str = "", detailed: bool = False):
-    app = adsk.core.Application.get()
-    doc = app.activeDocument
-    if not doc:
-        print(json.dumps({"error": "No active document"}))
-        return
-    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
-    if not design:
-        print(json.dumps({"error": "Active document is not a Fusion Design"}))
-        return
-
+def audit(design, detailed: bool = False, interference_scope: str = "full") -> dict:
+    """
+    Run the Principal-Engineer CAD audit in-process and return the report dict.
+    `interference_scope`: 'full' (all cross-top pairs, Stage 5 default) or 'custom_vs_all' (fast mid-build).
+    """
+    doc = design.parentDocument
     is_param = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
     root = design.rootComponent
     try:
@@ -407,21 +846,27 @@ def run(_context: str = "", detailed: bool = False):
             "feature_summary": {},
         },
         "checked_interference_bodies": 0,
+        "interference_batches": 0,
         "interferences": [],
         "fastener_crash_interferences": [],
         "intended_fit_candidates": [],
         "internal_subassembly_overlaps": [],
+        "clearance_checks": [],
+        "clearance_violations": [],
+        "dfm_findings": [],
         "verdict": "PASS",
         "fail_reasons": [],
         "warnings": [],
     }
     cs = report["custom_scope"]
 
-    # 1. Occurrences, anchoring, visibility & custom material/mass table
+    # 1. Occurrences, anchoring, visibility & custom material/mass table (Medium accuracy cached per component)
     anchored = _anchored_top_occs(root)
     has_moving_names = False
-    for oi in range(root.occurrences.count):
-        occ = root.occurrences.item(oi)
+    phys_cache = {}
+    root_occs = root.occurrences
+    for oi in range(root_occs.count):
+        occ = root_occs.item(oi)
         if MOVING_KEYWORD_RE.search(occ.name):
             has_moving_names = True
         if not occ.isLightBulbOn or not occ.isVisible:
@@ -445,22 +890,29 @@ def run(_context: str = "", detailed: bool = False):
         if not is_anchored:
             report["floating_occurrences"].append(occ.name)
         if not occ.isReferencedComponent and occ.bRepBodies.count > 0:
-            mat = occ.component.material
+            comp = occ.component
+            mat = comp.material
             mname = mat.name if mat else "None"
-            try:
-                pp = occ.getPhysicalProperties(adsk.fusion.CalculationAccuracy.HighCalculationAccuracy)
-            except Exception:
-                pp = occ.physicalProperties
-            mass_g = round(pp.mass * 1000.0, 2)
-            com = pp.centerOfMass
+            ctok = comp.entityToken
+            cached_pp = phys_cache.get(ctok)
+            if cached_pp is None:
+                try:
+                    pp = comp.getPhysicalProperties(adsk.fusion.CalculationAccuracy.MediumCalculationAccuracy)
+                except Exception:
+                    pp = comp.physicalProperties
+                cached_pp = (round(pp.mass * 1000.0, 2), pp.centerOfMass.copy())
+                phys_cache[ctok] = cached_pp
+            mass_g, local_com = cached_pp
+            com = local_com.copy()
+            com.transformBy(occ.transform2)
             report["custom_materials_mass"].append({
-                "component": occ.component.name,
+                "component": comp.name,
                 "material": mname,
                 "mass_g": mass_g,
                 "com_mm": [round(com.x * 10.0, 2), round(com.y * 10.0, 2), round(com.z * 10.0, 2)],
             })
             if mname == "Steel":
-                report["unassigned_default_material"].append(occ.component.name)
+                report["unassigned_default_material"].append(comp.name)
 
     # Kinematic joint summary
     for coll in (root.joints, root.asBuiltJoints):
@@ -478,8 +930,9 @@ def run(_context: str = "", detailed: bool = False):
     # 2. Parameters & Timeline audit
     if is_param:
         user_param_names = set()
-        for i in range(design.userParameters.count):
-            p = design.userParameters.item(i)
+        ups = design.userParameters
+        for i in range(ups.count):
+            p = ups.item(i)
             user_param_names.add(p.name)
             report["user_parameters"].append({"name": p.name, "expr": p.expression, "comment": p.comment})
             if p.dependentParameters.count == 0:
@@ -533,7 +986,7 @@ def run(_context: str = "", detailed: bool = False):
                 of = adsk.fusion.OffsetFacesFeature.cast(ent)
                 expr = of.distance.expression if (of and of.distance) else ""
                 val_mm = abs(of.distance.value * 10.0) if (of and of.distance) else 999.0
-                uses_fx = any(re.search(rf"\b{re.escape(pn)}\b", expr) for pn in user_param_names)
+                uses_fx = not user_param_names.isdisjoint(_IDENT_RE.findall(expr))
                 if uses_fx and val_mm <= 1.0 + 1e-4:
                     report["parameterized_offset_faces"].append({
                         "loc": loc, "name": item.name, "expr": expr, "mm": round(val_mm, 3),
@@ -581,54 +1034,63 @@ def run(_context: str = "", detailed: bool = False):
         cs["feature_summary"] = dict(feat_counts.most_common())
         cs["offset_planes_per_comp"] = dict(offset_planes)
 
-    # 3. BBox-prefiltered B-Rep interference across ALL visible solids (zero [:3] truncation!)
+    # 3. Exact zero-intra-COTS B-Rep interference (occurrence-AABB + sweep-and-prune + Jordan-Brouwer cavity filter)
     records = _collect_all_solids(root, report)
-    # Include only bodies whose 3D bbox overlaps at least one body from a DIFFERENT top-level occurrence
-    candidate_indices = set()
-    n_rec = len(records)
-    for i in range(n_rec):
-        ri = records[i]
-        for j in range(i + 1, n_rec):
-            rj = records[j]
-            if ri["top"] == rj["top"]:
-                continue
-            if _bboxes_overlap(ri["bbox"], rj["bbox"]):
-                candidate_indices.add(i)
-                candidate_indices.add(j)
+    cand_pairs = _find_cross_top_pairs(records, custom_only=(interference_scope == "custom_vs_all"))
+    cand_pairs = _hollow_cavity_prune(records, cand_pairs)
+    batches = _pack_zero_intra_top_batches(records, cand_pairs)
 
-    check_col = adsk.core.ObjectCollection.create()
-    meta_by_tok = {}
-    for idx in sorted(candidate_indices):
-        rec = records[idx]
-        b = rec["body"]
-        check_col.add(b)
-        meta_by_tok[b.entityToken] = rec
-        nat = getattr(b, "nativeObject", None)
-        if nat is not None:
-            meta_by_tok.setdefault(nat.entityToken, rec)
-    report["checked_interference_bodies"] = check_col.count
+    checked_indices = {idx for batch in batches for idx in batch}
+    report["checked_interference_bodies"] = len(checked_indices)
+    report["interference_batches"] = len(batches)
 
-    if check_col.count >= 2:
+    if batches:
+        meta_by_tok = {}
+        for idx in checked_indices:
+            rec = records[idx]
+            b = rec["body"]
+            meta_by_tok[b.entityToken] = rec
+            nat = getattr(b, "nativeObject", None)
+            if nat is not None:
+                meta_by_tok.setdefault(nat.entityToken, rec)
+        seen_result_pairs = set()
         try:
-            inter_in = design.createInterferenceInput(check_col)
-            inter_in.areCoincidentFacesIncluded = False
-            results = design.analyzeInterference(inter_in)
-            if results is None:
-                report["warnings"].append("analyzeInterference returned None (skipped).")
-            else:
+            for batch in batches:
+                if len(batch) < 2:
+                    continue
+                check_col = adsk.core.ObjectCollection.create()
+                for idx in batch:
+                    check_col.add(records[idx]["body"])
+                inter_in = design.createInterferenceInput(check_col)
+                inter_in.areCoincidentFacesIncluded = False
+                results = design.analyzeInterference(inter_in)
+                if results is None:
+                    continue
                 for ri in range(results.count):
                     r = results.item(ri)
+                    t1 = getattr(r.entityOne, "entityToken", "")
+                    t2 = getattr(r.entityTwo, "entityToken", "")
+                    pkey = (t1, t2) if t1 <= t2 else (t2, t1)
+                    if pkey in seen_result_pairs:
+                        continue
+                    seen_result_pairs.add(pkey)
                     vol_mm3 = round(r.interferenceBody.volume * 1000.0, 3) if r.interferenceBody else 0.0
                     if vol_mm3 <= 0.01:
                         continue
-                    m1 = meta_by_tok.get(getattr(r.entityOne, "entityToken", ""))
-                    m2 = meta_by_tok.get(getattr(r.entityTwo, "entityToken", ""))
+                    m1 = meta_by_tok.get(t1)
+                    m2 = meta_by_tok.get(t2)
                     if m1 is None or m2 is None:
                         continue
                     bucket, entry = classify_interference_pair(m1, m2, vol_mm3)
                     report[bucket].append(entry)
         except Exception as e:
             report["warnings"].append(f"Interference check skipped: {e}")
+
+    # 3b. Enforce declared `brief["clearances"]` & run deterministic static DFM scan
+    clr_checks, clr_violations = _evaluate_brief_clearances(root, brief)
+    report["clearance_checks"] = clr_checks
+    report["clearance_violations"] = clr_violations
+    report["dfm_findings"] = _static_dfm_scan(root, brief)
 
     # 4. Harmonized FAIL gates (both structured `failures` with remediation + summary `fail_reasons`)
     fr = report["fail_reasons"]
@@ -672,6 +1134,11 @@ def run(_context: str = "", detailed: bool = False):
         _fail("fastener_crashes", n, 0,
               f"{n} gross fastener/hardware crash(es) (>25% volume or un-drilled solid collision).",
               "Drill proper clearance/counterbore/tapped holes via sdk.add_simple_holes() / sdk.add_counterbored_holes() or fix stack-up length.")
+    if report["clearance_violations"]:
+        n = len(report["clearance_violations"])
+        _fail("brief_clearances", n, 0,
+              f"{n} declared DesignBrief clearance violation(s): {report['clearance_violations'][:4]}.",
+              "Adjust the driving fx clearance/stack-up parameter until every declared clearance passes measureMinimumDistance.")
     if cs["fixed_sketch_entities"]:
         n = len(cs["fixed_sketch_entities"])
         _fail("fixed_sketch_cheats", n, 0,
@@ -707,6 +1174,8 @@ def run(_context: str = "", detailed: bool = False):
     w = report["warnings"]
     if not report["design_brief_declared"]:
         w.append("No DesignBrief persisted in design.attributes (call sdk.declare_brief in Stage 0).")
+    if report["dfm_findings"]:
+        w.append(f"{len(report['dfm_findings'])} static B-Rep DFM finding(s) — review `dfm_findings` against process rules.")
     if cs["default_named"]:
         w.append(f"{len(cs['default_named'])} default-named custom timeline item(s) (MINOR hygiene).")
     # Offset-plane stack anti-pattern check (replaces harmful >=75% BRepFace hard FAIL)
@@ -737,5 +1206,18 @@ def run(_context: str = "", detailed: bool = False):
 
     if fr:
         report["verdict"] = "FAIL"
-    out = report if detailed else build_concise_report(report)
+    return report if detailed else build_concise_report(report)
+
+
+def run(_context: str = "", detailed: bool = False):
+    app = adsk.core.Application.get()
+    doc = app.activeDocument
+    if not doc:
+        print(json.dumps({"error": "No active document"}))
+        return
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    if not design:
+        print(json.dumps({"error": "Active document is not a Fusion Design"}))
+        return
+    out = audit(design, detailed=detailed)
     print(json.dumps(out, indent=2))

@@ -8,12 +8,11 @@ closed-loop kinematic rigging, 5-pose sweeps, and 4-invariant parameter stress t
 
 Import from disk inside Fusion scripts (never paste drifting copies):
 
-    import sys, os, importlib
+    import sys, os
     p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
     if p not in sys.path:
         sys.path.insert(0, p)
-    import cad_sdk as sdk
-    importlib.reload(sdk)
+    import cad_sdk as sdk  # skip importlib.reload unless editing cad_sdk.py itself
 
 All user-facing lengths are millimeters (mm) and converted to Fusion's cm kernel units
 internally. Errors follow the 1-step self-correction format: what failed, measured vs.
@@ -22,11 +21,12 @@ required values, and the exact corrective sdk call.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import os
 import struct
-import subprocess
+import sys
 from typing import Callable, Iterable, Optional, Sequence
 
 try:
@@ -35,24 +35,42 @@ try:
 except ImportError:  # Allow pure-Python unit tests outside Fusion's embedded runtime
     adsk = None  # type: ignore
 
-from shape2d import (  # noqa: E402
-    Circle,
-    Intersect,
-    Polygon,
-    Rect,
-    Shape2D,
-    Slot,
-    Subtract,
-    TangentHull,
-    Union,
-    Xor,
-    compose_sketch_profiles,
-    compute_outer_bitangents,
-    find_interior_point_in_rings,
-    find_largest_profile,
-    find_profile_containing,
-    render_svg,
-)
+_SHAPE2D_EXPORTS = frozenset({
+    "Circle",
+    "Intersect",
+    "Polygon",
+    "Rect",
+    "Shape2D",
+    "Slot",
+    "Subtract",
+    "TangentHull",
+    "Union",
+    "Xor",
+    "compose_sketch_profiles",
+    "compute_outer_bitangents",
+    "find_interior_point_in_rings",
+    "find_largest_profile",
+    "find_profile_containing",
+    "render_svg",
+})
+_SHAPE2D_MOD = None
+
+
+def _get_shape2d():
+    global _SHAPE2D_MOD
+    if _SHAPE2D_MOD is None:
+        import shape2d as _s2d
+        _SHAPE2D_MOD = _s2d
+    return _SHAPE2D_MOD
+
+
+def __getattr__(name: str):
+    if name in _SHAPE2D_EXPORTS:
+        return getattr(_get_shape2d(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+_BRIEF_CACHE: dict = {}
 
 MM = 0.1  # 1 mm = 0.1 cm in Fusion's internal kernel
 ATTR_GROUP = "senior_cad"
@@ -158,16 +176,27 @@ def declare_brief(design: adsk.fusion.Design, brief: dict) -> dict:
     validate_brief(brief)
     payload = json.dumps(brief, sort_keys=True)
     design.attributes.add(ATTR_GROUP, ATTR_BRIEF, payload)
+    cid = getattr(getattr(design, "parentDocument", None), "creationId", None)
+    if cid:
+        _BRIEF_CACHE[cid] = (payload, brief)
     return brief
 
 
 def load_brief(design: adsk.fusion.Design) -> Optional[dict]:
-    """Read the persisted DesignBrief from `design.attributes`, or None if undeclared."""
+    """Read the persisted DesignBrief from `design.attributes` (cached by `(creationId, payload)`)."""
     attr = design.attributes.itemByName(ATTR_GROUP, ATTR_BRIEF)
     if attr is None or not attr.value:
         return None
+    raw = attr.value
+    cid = getattr(getattr(design, "parentDocument", None), "creationId", None)
+    cached = _BRIEF_CACHE.get(cid) if cid else None
+    if cached is not None and cached[0] == raw:
+        return cached[1]
     try:
-        return json.loads(attr.value)
+        parsed = json.loads(raw)
+        if cid:
+            _BRIEF_CACHE[cid] = (raw, parsed)
+        return parsed
     except Exception:
         return None
 
@@ -206,6 +235,46 @@ def rollback_stage(design: adsk.fusion.Design, marker: int) -> None:
     tl.moveToEnd()
 
 
+@contextmanager
+def stage(expected_creation_id: str):
+    """
+    Transactional stage context manager: verifies active document identity, snapshots the
+    timeline marker, yields `(doc, design, root)`, and auto-rolls back on any exception.
+    Recognized by `fusion-cad-guard` in place of manual `assert_active_document` boilerplate.
+    """
+    doc = assert_active_document(expected_creation_id)
+    design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
+    if design is None:
+        raise CADRuleError("Active document is not a Fusion Design.")
+    marker = begin_stage(design)
+    try:
+        yield doc, design, design.rootComponent
+    except Exception:
+        rollback_stage(design, marker)
+        raise
+
+
+@contextmanager
+def edit_sketch(
+    sketch: adsk.fusion.Sketch,
+    require_constrained: bool = False,
+    allow_spline_or_text: bool = True,
+):
+    """
+    Pause Fusion's 2D constraint solver & profile builder (`isComputeDeferred = True`) during
+    multi-entity sketch authoring so the solver runs ONCE on exit instead of per line/dimension.
+    Optionally validates with `finish_sketch()` on clean exit.
+    """
+    was_deferred = sketch.isComputeDeferred
+    sketch.isComputeDeferred = True
+    try:
+        yield sketch
+    finally:
+        sketch.isComputeDeferred = was_deferred
+    if require_constrained:
+        finish_sketch(sketch, require_constrained=True, allow_spline_or_text=allow_spline_or_text)
+
+
 def iter_timeline_leaves(tl: adsk.fusion.Timeline):
     """Yield (location, TimelineObject) for every non-group item, descending into groups."""
     for i in range(tl.count):
@@ -240,6 +309,21 @@ def unhealthy_timeline_items(design: adsk.fusion.Design) -> list:
 # Parameters, components, hardware & materials
 # ---------------------------------------------------------------------------
 
+def _infer_param_units(expr: str, units: Optional[str]) -> str:
+    if units is not None:
+        return units
+    s = expr.strip()
+    if s.endswith("deg"):
+        return "deg"
+    if s.endswith("rad"):
+        return "rad"
+    try:
+        float(s)
+        return ""
+    except ValueError:
+        return "mm"
+
+
 def ensure_user_param(
     design: adsk.fusion.Design,
     name: str,
@@ -248,23 +332,53 @@ def ensure_user_param(
     comment: str = "",
 ) -> adsk.fusion.UserParameter:
     """Create or update an fx User Parameter (`units=None` infers '' for pure numbers, 'deg' for deg, 'mm' else)."""
-    if units is None:
-        s = expr.strip()
-        if s.endswith("deg") or s.endswith("rad"):
-            units = "deg" if s.endswith("deg") else "rad"
-        else:
-            try:
-                float(s)
-                units = ""
-            except ValueError:
-                units = "mm"
+    u = _infer_param_units(expr, units)
     up = design.userParameters.itemByName(name)
     if up:
-        up.expression = expr
+        if up.expression.strip() != expr.strip():
+            up.expression = expr
         if comment:
             up.comment = comment
         return up
-    return design.userParameters.add(name, adsk.core.ValueInput.createByString(expr), units, comment)
+    return design.userParameters.add(name, adsk.core.ValueInput.createByString(expr), u, comment)
+
+
+def ensure_user_params(design: adsk.fusion.Design, specs) -> dict:
+    """
+    Create missing fx User Parameters and update all changed existing parameters in ONE atomic
+    `design.modifyParameters()` call (1 timeline recompute instead of K).
+    `specs`: dict `{name: expr}` or `{name: (expr, comment)}` or `{name: (expr, units, comment)}`.
+    """
+    ups = design.userParameters
+    out = {}
+    mod_params, mod_vals = [], []
+    for name, spec in specs.items():
+        if isinstance(spec, str):
+            expr, units, comment = spec, None, ""
+        elif len(spec) == 2:
+            expr, units, comment = str(spec[0]), None, str(spec[1])
+        else:
+            expr, units, comment = str(spec[0]), spec[1], str(spec[2])
+        u = _infer_param_units(expr, units)
+        up = ups.itemByName(name)
+        if up is not None:
+            if up.expression.strip() != expr.strip():
+                mod_params.append(up)
+                mod_vals.append(adsk.core.ValueInput.createByString(expr))
+            if comment:
+                up.comment = comment
+            out[name] = up
+        else:
+            out[name] = ups.add(name, adsk.core.ValueInput.createByString(expr), u, comment)
+    if mod_params:
+        ok = design.modifyParameters(mod_params, mod_vals)
+        if not ok:
+            attempted = [p.name for p in mod_params]
+            raise CADRuleError(
+                f"Design.modifyParameters returned False while updating user parameters {attempted}. "
+                "Check for syntax errors, unit mismatches, or circular parameter references."
+            )
+    return out
 
 
 def create_component(parent_comp: adsk.fusion.Component, name: str) -> adsk.fusion.Occurrence:
@@ -285,13 +399,25 @@ def instance_component(
     )
 
 
-def assign_material(comp: adsk.fusion.Component, material_names: Sequence[str]) -> Optional[str]:
-    """Assign the first matching physical material from Fusion's material libraries so mass/CG are truthful."""
+def _normalize_material_names(material_names) -> list:
+    if isinstance(material_names, str):
+        return [material_names]
+    return list(material_names)
+
+
+def assign_material(comp: adsk.fusion.Component, material_names) -> Optional[str]:
+    """
+    Assign the first matching physical material from Fusion's material libraries so mass/CG are truthful.
+    Accepts either a single material name string (`"Aluminum 6061"`) or a priority sequence of names.
+    Honors caller priority order across all loaded material libraries.
+    """
+    names = _normalize_material_names(material_names)
     app = adsk.core.Application.get()
-    for lib_i in range(app.materialLibraries.count):
-        lib = app.materialLibraries.item(lib_i)
-        for mname in material_names:
-            mat = lib.materials.itemByName(mname)
+    libs = app.materialLibraries
+    lib_list = [libs.item(i).materials for i in range(libs.count)]
+    for mname in names:
+        for mats in lib_list:
+            mat = mats.itemByName(mname)
             if mat is not None:
                 comp.material = mat
                 return mat.name
@@ -389,6 +515,49 @@ def assert_healthy(feature, label: Optional[str] = None):
     return feature
 
 
+def _describe_unconstrained_entities(sketch: adsk.fusion.Sketch, limit: int = 8) -> list:
+    """Return compact human-readable mm descriptions of unconstrained sketch curves/points."""
+    out = []
+    try:
+        curves = sketch.sketchCurves
+        for i in range(curves.count):
+            if len(out) >= limit:
+                return out
+            cv = curves.item(i)
+            if getattr(cv, "isReference", False) or getattr(cv, "isLinked", False):
+                continue
+            if getattr(cv, "isFullyConstrained", True):
+                continue
+            ctype = cv.objectType.split("::")[-1].replace("Sketch", "")
+            try:
+                g = cv.geometry
+                if hasattr(g, "startPoint") and hasattr(g, "endPoint"):
+                    s, e = g.startPoint, g.endPoint
+                    out.append(f"{ctype} ({s.x/MM:.1f},{s.y/MM:.1f})->({e.x/MM:.1f},{e.y/MM:.1f})")
+                elif hasattr(g, "center") and hasattr(g, "radius"):
+                    c = g.center
+                    out.append(f"{ctype} @({c.x/MM:.1f},{c.y/MM:.1f}) R={g.radius/MM:.2f}")
+                else:
+                    out.append(ctype)
+            except Exception:
+                out.append(ctype)
+        pts = sketch.sketchPoints
+        orig = sketch.originPoint
+        for i in range(pts.count):
+            if len(out) >= limit:
+                return out
+            pt = pts.item(i)
+            if pt == orig or getattr(pt, "isReference", False) or getattr(pt, "isLinked", False):
+                continue
+            if getattr(pt, "isFullyConstrained", True):
+                continue
+            g = pt.geometry
+            out.append(f"Point ({g.x/MM:.1f},{g.y/MM:.1f})")
+    except Exception:
+        pass
+    return out
+
+
 def finish_sketch(
     sketch: adsk.fusion.Sketch,
     require_constrained: bool = True,
@@ -398,26 +567,30 @@ def finish_sketch(
     Mandatory sketch gate:
       1. Verifies solver health (no silent 'Failed to solve').
       2. Bans `isFixed = True` cheats on custom sketch points/curves (projected/origin points exempt).
-      3. Verifies `isFullyConstrained == True` (exempts analytical splines and SketchText when allowed).
+      3. Verifies `isFullyConstrained == True` (exempts analytical splines and SketchText when allowed)
+         and pinpoints exact unconstrained curves/points in mm on failure.
     """
     assert_healthy(sketch, sketch.name)
 
     fixed_pts = []
-    for i in range(sketch.sketchPoints.count):
-        pt = sketch.sketchPoints.item(i)
-        if pt == sketch.originPoint:
+    pts = sketch.sketchPoints
+    orig = sketch.originPoint
+    for i in range(pts.count):
+        pt = pts.item(i)
+        if not pt.isFixed:
             continue
-        if getattr(pt, "isReference", False) or getattr(pt, "isLinked", False):
+        if pt == orig or getattr(pt, "isReference", False) or getattr(pt, "isLinked", False):
             continue
-        if pt.isFixed:
-            fixed_pts.append(i)
+        fixed_pts.append(i)
     fixed_curves = []
-    for i in range(sketch.sketchCurves.count):
-        cv = sketch.sketchCurves.item(i)
+    curves = sketch.sketchCurves
+    for i in range(curves.count):
+        cv = curves.item(i)
+        if not cv.isFixed:
+            continue
         if getattr(cv, "isReference", False) or getattr(cv, "isLinked", False):
             continue
-        if cv.isFixed:
-            fixed_curves.append(i)
+        fixed_curves.append(i)
     if fixed_pts or fixed_curves:
         raise CADRuleError(
             f"Sketch '{sketch.name}' uses banned isFixed=True on {len(fixed_pts)} point(s) and "
@@ -436,12 +609,38 @@ def finish_sketch(
             except Exception:
                 has_exempt = False
         if not has_exempt:
+            free_list = _describe_unconstrained_entities(sketch)
+            detail = f" Free entities (mm): {free_list}." if free_list else ""
             raise CADRuleError(
-                f"Sketch '{sketch.name}' is under-constrained (isFullyConstrained=False). "
+                f"Sketch '{sketch.name}' is under-constrained (isFullyConstrained=False).{detail} "
                 "Add missing datum constraints/dimensions (e.g., H/V on all 4 rectangle edges, "
                 "MidPoint/Coincident to Origin or projected edges, or fx pose_* angle for skeletons)."
             )
     return sketch
+
+
+def add_hole_points(
+    sketch: adsk.fusion.Sketch,
+    points_xy: Sequence[tuple],
+    design: Optional[adsk.fusion.Design] = None,
+) -> list:
+    """
+    Add 100% constrained SketchPoints at `(x_val, y_val)` coordinates (mm floats or fx expression
+    strings) in ONE deferred-solver pass — ready to pass straight to `add_simple_holes()` or
+    `add_counterbored_holes()`.
+    """
+    s2d = _get_shape2d()
+    des = design or sketch.parentComponent.parentDesign
+    created = []
+    with edit_sketch(sketch):
+        sk_pts = sketch.sketchPoints
+        for x_val, y_val in points_xy:
+            xm = s2d.eval_mm(x_val, design=des)
+            ym = s2d.eval_mm(y_val, design=des)
+            sp = sk_pts.add(adsk.core.Point3D.create(xm * MM, ym * MM, 0.0))
+            s2d._dim_point_to_origin(sketch, sp, x_val, y_val, xm, ym)
+            created.append(sp)
+    return created
 
 
 # Backwards-compatible alias
@@ -519,11 +718,18 @@ def find_planar_face(
     """
     n_vec = adsk.core.Vector3D.create(float(normal[0]), float(normal[1]), float(normal[2]))
     n_vec.normalize()
+    plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
+    faces = body.faces
 
     candidates = []
-    for i in range(body.faces.count):
-        f = body.faces.item(i)
-        if f.geometry.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
+    for i in range(faces.count):
+        f = faces.item(i)
+        g = f.geometry
+        if g.surfaceType != plane_type:
+            continue
+        # Fast-reject non-parallel planes before calling evaluator/pointOnFace/centroid/area
+        pl = adsk.core.Plane.cast(g)
+        if pl is not None and abs(pl.normal.dotProduct(n_vec)) < tol_dot:
             continue
         pt = f.pointOnFace
         ok, fn = f.evaluator.getNormalAtPoint(pt)
@@ -536,9 +742,9 @@ def find_planar_face(
         if mode == "target" and target_coord_mm is not None:
             if abs(coord_mm - target_coord_mm) > coord_tol_mm:
                 continue
-        c = f.centroid
         pt_dist = 0.0
         if near_pt_mm is not None:
+            c = f.centroid
             dx = (c.x / MM) - near_pt_mm[0]
             dy = (c.y / MM) - near_pt_mm[1]
             dz = (c.z / MM) - near_pt_mm[2]
@@ -567,24 +773,38 @@ def find_planar_face(
 
 def _edge_is_concave(edge: adsk.fusion.BRepEdge) -> Optional[bool]:
     """
-    Return True if a BRepEdge is concave (internal corner), False if convex, None if undetermined.
-    Uses Fusion's exact native `BRepBody.concaveEdges` / `BRepBody.convexEdges` dihedral topology
-    first (accurate even on C-shaped/non-convex faces!), falling back to face-normal heuristic.
+    Return True if a BRepEdge is strictly concave (internal valley < 180 deg), False if
+    strictly convex (external ridge > 180 deg), or None if tangent/smooth (~180 deg) or non-manifold.
+    Uses Fusion's exact oriented `BRepCoEdge` dihedral formula (`(n0 x tang) . n1`, where
+    `getNormalAtPoint` returns the true outward solid normal and `co0` keeps `f0` to the left) —
+    exact on C-shapes, inner hole loops, and curved surfaces, and ~75x-500x faster than
+    Fusion's `body.concaveEdges`/`body.convexEdges` full-body kernel sweep.
     """
     try:
-        body = edge.body
-        if body is not None:
-            tok = edge.entityToken
-            cc = body.concaveEdges
-            if cc is not None:
-                for i in range(cc.count):
-                    if cc.item(i).entityToken == tok:
+        if edge.coEdges.count == 2:
+            co0 = edge.coEdges.item(0)
+            co1 = edge.coEdges.item(1)
+            f0 = co0.loop.face
+            f1 = co1.loop.face
+            p = edge.pointOnEdge
+            ev = edge.evaluator
+            ok_p, prm = ev.getParameterAtPoint(p)
+            if ok_p:
+                ok_t, tang = ev.getTangent(prm)
+                ok0, n0 = f0.evaluator.getNormalAtPoint(p)
+                ok1, n1 = f1.evaluator.getNormalAtPoint(p)
+                if ok_t and ok0 and ok1:
+                    tang.normalize()
+                    if co0.isOpposedToEdge:
+                        tang.scaleBy(-1.0)
+                    n0.normalize()
+                    n1.normalize()
+                    dot = n0.crossProduct(tang).dotProduct(n1)
+                    if dot > 0.02:
                         return True
-            cv = body.convexEdges
-            if cv is not None:
-                for i in range(cv.count):
-                    if cv.item(i).entityToken == tok:
+                    if dot < -0.02:
                         return False
+                    return None
     except Exception:
         pass
     if edge.faces.count != 2:
@@ -602,7 +822,12 @@ def _edge_is_concave(edge: adsk.fusion.BRepEdge) -> Optional[bool]:
     if v01.length < 1e-9:
         return None
     v01.normalize()
-    return v01.dotProduct(n0) > 0.02
+    dot_fb = v01.dotProduct(n0)
+    if dot_fb > 0.02:
+        return True
+    if dot_fb < -0.02:
+        return False
+    return None
 
 
 def find_edges(
@@ -619,13 +844,20 @@ def find_edges(
 ) -> adsk.core.ObjectCollection:
     """Semantically select BRepEdges by direction, convexity, length, circle radius, or proximity."""
     col = adsk.core.ObjectCollection.create()
+    if convex_only and concave_only:
+        return col
     ax = None
     if axis_parallel is not None:
         ax = adsk.core.Vector3D.create(*[float(v) for v in axis_parallel])
         ax.normalize()
 
-    for i in range(body.edges.count):
-        e = body.edges.item(i)
+    # Apply cheap geometric/proximity filters BEFORE exact O(1) coEdge dihedral evaluation
+    edge_src = body.edges
+    circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
+    line_type = adsk.core.Curve3DTypes.Line3DCurveType
+
+    for i in range(edge_src.count):
+        e = edge_src.item(i)
         g = e.geometry
         if g is None:
             continue
@@ -634,7 +866,7 @@ def find_edges(
             continue
 
         if circle_radius_mm is not None:
-            if g.curveType != adsk.core.Curve3DTypes.Circle3DCurveType:
+            if g.curveType != circle_type:
                 continue
             c = adsk.core.Circle3D.cast(g)
             r = c.radius / MM
@@ -646,7 +878,7 @@ def find_edges(
                 if abs(cn.dotProduct(ax)) < tol_dot:
                     continue
         elif ax is not None:
-            if g.curveType != adsk.core.Curve3DTypes.Line3DCurveType:
+            if g.curveType != line_type:
                 continue
             p1, p2 = e.startVertex.geometry, e.endVertex.geometry
             v = adsk.core.Vector3D.create(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z)
@@ -656,6 +888,12 @@ def find_edges(
             if abs(v.dotProduct(ax)) < tol_dot:
                 continue
 
+        if near_pt_mm is not None and max_dist_mm is not None:
+            p = e.pointOnEdge
+            d = (((p.x / MM) - near_pt_mm[0]) ** 2 + ((p.y / MM) - near_pt_mm[1]) ** 2 + ((p.z / MM) - near_pt_mm[2]) ** 2) ** 0.5
+            if d > max_dist_mm:
+                continue
+
         if convex_only or concave_only:
             is_conc = _edge_is_concave(e)
             if is_conc is None:
@@ -663,12 +901,6 @@ def find_edges(
             if concave_only and not is_conc:
                 continue
             if convex_only and is_conc:
-                continue
-
-        if near_pt_mm is not None and max_dist_mm is not None:
-            p = e.pointOnEdge
-            d = (((p.x / MM) - near_pt_mm[0]) ** 2 + ((p.y / MM) - near_pt_mm[1]) ** 2 + ((p.z / MM) - near_pt_mm[2]) ** 2) ** 0.5
-            if d > max_dist_mm:
                 continue
 
         col.add(e)
@@ -684,8 +916,9 @@ def find_nearest_edge(
     target = adsk.core.Point3D.create(pt_mm[0] * MM, pt_mm[1] * MM, pt_mm[2] * MM)
     best = None
     best_d = max_dist_mm
-    for i in range(body.edges.count):
-        e = body.edges.item(i)
+    edges = body.edges
+    for i in range(edges.count):
+        e = edges.item(i)
         p = e.pointOnEdge
         d_mm = p.distanceTo(target) / MM
         if d_mm < best_d:
@@ -736,18 +969,21 @@ def find_face_loop_edges(
         raise CADRuleError(f"Invalid loop={loop!r}. Use 'outer', 'inner', or 'all'.")
     col = adsk.core.ObjectCollection.create()
     seen = set()
-    for li in range(face.loops.count):
-        lp = face.loops.item(li)
+    need_conv = convex_only or concave_only
+    loops = face.loops
+    for li in range(loops.count):
+        lp = loops.item(li)
         if loop == "outer" and not lp.isOuter:
             continue
         if loop == "inner" and lp.isOuter:
             continue
-        for ei in range(lp.edges.count):
-            e = lp.edges.item(ei)
+        lp_edges = lp.edges
+        for ei in range(lp_edges.count):
+            e = lp_edges.item(ei)
             tok = getattr(e, "entityToken", id(e))
             if tok in seen:
                 continue
-            if convex_only or concave_only:
+            if need_conv:
                 is_conc = _edge_is_concave(e)
                 if is_conc is None:
                     continue
@@ -880,32 +1116,34 @@ def project_and_offset(
     if abs(eval_cm) < 1e-6:
         raise CADRuleError(f"offset_expr='{offset_expr}' evaluated to 0 mm; provide a non-zero expression.")
 
-    projected = sketch.project(source_entity)
-    curves = adsk.core.ObjectCollection.create()
-    for i in range(projected.count):
-        ent = projected.item(i)
-        if isinstance(ent, adsk.fusion.SketchCurve):
-            if make_source_construction:
-                ent.isConstruction = True
-            curves.add(ent)
-    if curves.count == 0:
-        raise CADRuleError(f"Projection onto '{sketch.name}' yielded zero SketchCurves.")
+    with edit_sketch(sketch):
+        projected = sketch.project(source_entity)
+        curves = adsk.core.ObjectCollection.create()
+        for i in range(projected.count):
+            ent = projected.item(i)
+            if isinstance(ent, adsk.fusion.SketchCurve):
+                if make_source_construction:
+                    ent.isConstruction = True
+                curves.add(ent)
+        if curves.count == 0:
+            raise CADRuleError(f"Projection onto '{sketch.name}' yielded zero SketchCurves.")
 
-    p = direction_pt_model_mm
-    dir_pt = sketch.modelToSketchSpace(adsk.core.Point3D.create(p[0] * MM, p[1] * MM, p[2] * MM))
-    dir_pt.z = 0.0
+        p = direction_pt_model_mm
+        dir_pt = sketch.modelToSketchSpace(adsk.core.Point3D.create(p[0] * MM, p[1] * MM, p[2] * MM))
+        dir_pt.z = 0.0
 
-    dims_before = sketch.sketchDimensions.count
-    offset_curves = sketch.offset(curves, dir_pt, abs(eval_cm))
-    mag_expr = offset_expr.strip()
-    if mag_expr.startswith("-"):
-        mag_expr = mag_expr[1:].strip()
-    for di in range(dims_before, sketch.sketchDimensions.count):
-        dim = sketch.sketchDimensions.item(di)
-        if dim.parameter is not None:
-            # Preserve the exact sign Fusion chose toward `dir_pt` while binding the magnitude expression
-            sign_prefix = "-" if dim.parameter.value < 0 else ""
-            dim.parameter.expression = f"{sign_prefix}({mag_expr})"
+        dims_before = sketch.sketchDimensions.count
+        offset_curves = sketch.offset(curves, dir_pt, abs(eval_cm))
+        mag_expr = offset_expr.strip()
+        if mag_expr.startswith("-"):
+            mag_expr = mag_expr[1:].strip()
+        sk_dims = sketch.sketchDimensions
+        for di in range(dims_before, sk_dims.count):
+            dim = sk_dims.item(di)
+            if dim.parameter is not None:
+                # Preserve the exact sign Fusion chose toward `dir_pt` while binding the magnitude expression
+                sign_prefix = "-" if dim.parameter.value < 0 else ""
+                dim.parameter.expression = f"{sign_prefix}({mag_expr})"
     return offset_curves
 
 
@@ -961,12 +1199,13 @@ def select_profile_by_centroid(
 
 def select_profile_by_area(sketch: adsk.fusion.Sketch, mode: str = "largest") -> adsk.fusion.Profile:
     """Select a profile by area (only safe on sketches without auto-projected face edges)."""
-    if sketch.profiles.count == 0:
+    profiles = sketch.profiles
+    if profiles.count == 0:
         raise CADRuleError(f"Sketch '{sketch.name}' has no closed profiles.")
-    profs = [
-        (sketch.profiles.item(i), sketch.profiles.item(i).areaProperties().area)
-        for i in range(sketch.profiles.count)
-    ]
+    profs = []
+    for i in range(profiles.count):
+        pr = profiles.item(i)
+        profs.append((pr, pr.areaProperties().area))
     profs.sort(key=lambda x: x[1], reverse=(mode == "largest"))
     return profs[0][0]
 
@@ -974,6 +1213,26 @@ def select_profile_by_area(sketch: adsk.fusion.Sketch, mode: str = "largest") ->
 # ---------------------------------------------------------------------------
 # Solid modeling verbs (Extrude, Revolve, Mirror, Split, Lip, Holes)
 # ---------------------------------------------------------------------------
+
+def _resolve_operation(operation, default_op):
+    """Accept Fusion FeatureOperations enums OR clean strings ('new', 'join', 'cut', 'intersect')."""
+    if operation is None:
+        return default_op
+    if isinstance(operation, str):
+        key = operation.strip().lower()
+        op_map = {
+            "new": adsk.fusion.FeatureOperations.NewBodyFeatureOperation,
+            "new_body": adsk.fusion.FeatureOperations.NewBodyFeatureOperation,
+            "new_component": adsk.fusion.FeatureOperations.NewComponentFeatureOperation,
+            "join": adsk.fusion.FeatureOperations.JoinFeatureOperation,
+            "cut": adsk.fusion.FeatureOperations.CutFeatureOperation,
+            "intersect": adsk.fusion.FeatureOperations.IntersectFeatureOperation,
+        }
+        if key not in op_map:
+            raise CADRuleError(f"Unsupported operation={operation!r}. Use 'new', 'join', 'cut', 'intersect', or FeatureOperations enum.")
+        return op_map[key]
+    return operation
+
 
 def direction_toward_body(
     sketch: adsk.fusion.Sketch,
@@ -984,8 +1243,8 @@ def direction_toward_body(
     """
     Compute Positive vs. Negative extent direction geometrically.
     1. If `sketch` sits directly on a planar BRepFace of `target_body`, use `-host_face_normal`
-       directly (immune to hollow/U-channel/C-shape bounding-box-center traps!).
-    2. Otherwise fall back to `(body_bbox_center - sketch_origin)`.
+       directly in O(1) (immune to hollow/U-channel/C-shape bounding-box-center traps!).
+    2. Otherwise fall back to coplanar face check and then `(body_bbox_center - sketch_origin)`.
     """
     tr = sketch.transform.copy()
     if sketch_occ is not None:
@@ -996,28 +1255,48 @@ def direction_toward_body(
     sk_org = adsk.core.Point3D.create(0.0, 0.0, 0.0)
     sk_org.transformBy(tr)
 
-    # Prefer exact host face normal when sketch is coplanar with a planar face of target_body
-    for fi in range(target_body.faces.count):
-        f = target_body.faces.item(fi)
-        if f.geometry.surfaceType != adsk.core.SurfaceTypes.PlaneSurfaceType:
+    def _dir_from_outward_normal(fn):
+        inward_dot = -(sk_z.x * fn.x + sk_z.y * fn.y + sk_z.z * fn.z)
+        positive_goes_into = inward_dot > 0.0
+        use_pos = positive_goes_into if into_body else (not positive_goes_into)
+        return (
+            adsk.fusion.ExtentDirections.PositiveExtentDirection
+            if use_pos
+            else adsk.fusion.ExtentDirections.NegativeExtentDirection
+        )
+
+    # O(1) fast path: sketch hosted directly on a BRepFace of target_body
+    plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
+    try:
+        rp = sketch.referencePlane
+        if isinstance(rp, adsk.fusion.BRepFace) and rp.body == target_body and rp.geometry.surfaceType == plane_type:
+            ok, fn = rp.evaluator.getNormalAtPoint(rp.pointOnFace)
+            if ok:
+                fn.normalize()
+                if abs(fn.dotProduct(sk_z)) > 0.998:
+                    return _dir_from_outward_normal(fn)
+    except Exception:
+        pass
+
+    # Fallback: coplanar planar face on target_body (pre-filter by Plane.normal before evaluator)
+    faces = target_body.faces
+    for fi in range(faces.count):
+        f = faces.item(fi)
+        g = f.geometry
+        if g.surfaceType != plane_type:
             continue
-        ok, fn = f.evaluator.getNormalAtPoint(f.pointOnFace)
+        pl = adsk.core.Plane.cast(g)
+        if pl is not None and abs(pl.normal.dotProduct(sk_z)) <= 0.998:
+            continue
+        p = f.pointOnFace
+        ok, fn = f.evaluator.getNormalAtPoint(p)
         if not ok:
             continue
         fn.normalize()
         if abs(fn.dotProduct(sk_z)) > 0.998:
-            p = f.pointOnFace
             plane_dist = abs((sk_org.x - p.x) * fn.x + (sk_org.y - p.y) * fn.y + (sk_org.z - p.z) * fn.z)
             if plane_dist < 1e-4:
-                # Outward normal is fn -> inward into body is -fn
-                inward_dot = sk_z.dotProduct(adsk.core.Vector3D.create(-fn.x, -fn.y, -fn.z))
-                positive_goes_into = inward_dot > 0.0
-                use_pos = positive_goes_into if into_body else (not positive_goes_into)
-                return (
-                    adsk.fusion.ExtentDirections.PositiveExtentDirection
-                    if use_pos
-                    else adsk.fusion.ExtentDirections.NegativeExtentDirection
-                )
+                return _dir_from_outward_normal(fn)
 
     bb = target_body.boundingBox
     cx = 0.5 * (bb.minPoint.x + bb.maxPoint.x)
@@ -1057,12 +1336,11 @@ def extrude_to_face(
     is_chained: bool = False,
 ) -> adsk.fusion.ExtrudeFeature:
     """Extrude associatively up to a mating BRepFace (`ToEntityExtentDefinition`, `is_chained=False` by default so extrudes never stop early on chained pocket floors)."""
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.JoinFeatureOperation
-    ext_in = comp.features.extrudeFeatures.createInput(profile, operation)
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.JoinFeatureOperation)
+    ext_in = comp.features.extrudeFeatures.createInput(profile, op)
     ext_in.setOneSideExtent(
         adsk.fusion.ToEntityExtentDefinition.create(target_face, bool(is_chained)),
-        direction or _auto_cut_direction(profile, operation, participant_bodies, sketch_occ),
+        direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ),
     )
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
@@ -1081,13 +1359,12 @@ def extrude_through_all(
     participant_bodies=None,
     sketch_occ: Optional[adsk.fusion.Occurrence] = None,
 ) -> adsk.fusion.ExtrudeFeature:
-    """ThroughAll extrude scoped to `participant_bodies`."""
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.CutFeatureOperation
-    ext_in = comp.features.extrudeFeatures.createInput(profile, operation)
+    """ThroughAll extrude scoped to `participant_bodies` (accepts 'cut'/'join'/'new' or FeatureOperations enum)."""
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.CutFeatureOperation)
+    ext_in = comp.features.extrudeFeatures.createInput(profile, op)
     ext_in.setOneSideExtent(
         adsk.fusion.ThroughAllExtentDefinition.create(),
-        direction or _auto_cut_direction(profile, operation, participant_bodies, sketch_occ),
+        direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ),
     )
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
@@ -1108,17 +1385,16 @@ def extrude_distance(
     start_offset_expr: Optional[str] = None,
     sketch_occ: Optional[adsk.fusion.Occurrence] = None,
 ) -> adsk.fusion.ExtrudeFeature:
-    """Extrude by an fx expression (with optional parameterized `start_offset_expr`) and assert health."""
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
-    ext_in = comp.features.extrudeFeatures.createInput(profile, operation)
+    """Extrude by an fx expression (accepts 'new'/'join'/'cut'/'intersect' or enum) and assert health."""
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    ext_in = comp.features.extrudeFeatures.createInput(profile, op)
     if start_offset_expr:
         ext_in.startExtent = adsk.fusion.OffsetStartDefinition.create(
             adsk.core.ValueInput.createByString(start_offset_expr)
         )
     ext_in.setOneSideExtent(
         adsk.fusion.DistanceExtentDefinition.create(adsk.core.ValueInput.createByString(expr)),
-        direction if direction is not None else _auto_cut_direction(profile, operation, participant_bodies, sketch_occ),
+        direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ),
     )
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
@@ -1138,9 +1414,8 @@ def revolve_profile(
     participant_bodies=None,
 ) -> adsk.fusion.RevolveFeature:
     """Create a parametric RevolveFeature (shafts, pulleys, bearing housings, bushings)."""
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
-    rev_in = comp.features.revolveFeatures.createInput(profile, axis, operation)
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    rev_in = comp.features.revolveFeatures.createInput(profile, axis, op)
     rev_in.setAngleExtent(False, adsk.core.ValueInput.createByString(angle_expr))
     if participant_bodies:
         rev_in.participantBodies = list(participant_bodies)
@@ -1173,15 +1448,18 @@ def cut_constant_wall_pocket(
     dir_pt_mm = (c.x / MM, c.y / MM, c.z / MM)
     dims_before = sk.sketchDimensions.count
     project_and_offset(sk, host_face, str(wall_t_expr), dir_pt_mm)
-    prof = find_largest_profile(sk)
+    s2d = _get_shape2d()
+    prof = s2d.find_largest_profile(sk)
     if prof.areaProperties().area >= host_face.area * 0.99:
         # Direction flipped outward (e.g. centroid outside concave face); negate offset dim so it moves inward!
-        for di in range(dims_before, sk.sketchDimensions.count):
-            dim = sk.sketchDimensions.item(di)
-            if dim.parameter is not None:
-                e = dim.parameter.expression.strip()
-                dim.parameter.expression = e[1:].strip() if e.startswith("-") else f"-({e})"
-        prof = find_largest_profile(sk)
+        with edit_sketch(sk):
+            sk_dims = sk.sketchDimensions
+            for di in range(dims_before, sk_dims.count):
+                dim = sk_dims.item(di)
+                if dim.parameter is not None:
+                    e = dim.parameter.expression.strip()
+                    dim.parameter.expression = e[1:].strip() if e.startswith("-") else f"-({e})"
+        prof = s2d.find_largest_profile(sk)
     if prof.areaProperties().area >= host_face.area * 0.99:
         raise CADRuleError(
             f"cut_constant_wall_pocket('{name}'): offset profile area ({prof.areaProperties().area:.2f} cm²) "
@@ -1233,9 +1511,8 @@ def loft_profiles(
     """Create a guarded LoftFeature across 2+ profiles (with optional guide rails / centerline)."""
     if len(profiles) < 2:
         raise CADRuleError("loft_profiles requires at least 2 profiles.")
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
-    loft_in = comp.features.loftFeatures.createInput(operation)
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    loft_in = comp.features.loftFeatures.createInput(op)
     loft_in.isSolid = bool(is_solid)
     for p in profiles:
         loft_in.loftSections.add(p)
@@ -1259,10 +1536,9 @@ def sweep_profile(
     name: Optional[str] = None,
 ) -> adsk.fusion.SweepFeature:
     """Create a guarded SweepFeature along chained sketch/BRep curves."""
-    if operation is None:
-        operation = adsk.fusion.FeatureOperations.NewBodyFeatureOperation
+    op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     path = comp.features.createPath(path_curves, bool(is_chained))
-    sw_in = comp.features.sweepFeatures.createInput(profile, path, operation)
+    sw_in = comp.features.sweepFeatures.createInput(profile, path, op)
     feat = comp.features.sweepFeatures.add(sw_in)
     if name:
         feat.name = name
@@ -1431,10 +1707,11 @@ def _check_fillet_dfm(comp: adsk.fusion.Component, edge_list: list, radius_expr:
     elif proc == "cnc":
         tool_r = float(spec.get("tool_radius_mm", 1.5))
         min_r = tool_r + 0.25
+        line_type = adsk.core.Curve3DTypes.Line3DCurveType
         for e in edge_list:
             g = e.geometry
             is_conc = _edge_is_concave(e)
-            if is_conc is True and g and g.curveType == adsk.core.Curve3DTypes.Line3DCurveType:
+            if is_conc is True and g and g.curveType == line_type:
                 p1, p2 = e.startVertex.geometry, e.endVertex.geometry
                 v = adsk.core.Vector3D.create(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z)
                 if v.length > 1e-9:
@@ -1686,13 +1963,15 @@ def add_interlocking_lip(
       2. Combine Cut (Keep Tools = True) carving exact female pocket from male lip
       3. Apply parameterized OffsetFaces (`-clr_param_name`, <= 1.0 mm) to the newly carved pocket walls
     """
-    before_tokens = {female_body.faces.item(i).entityToken for i in range(female_body.faces.count)}
+    faces_before = female_body.faces
+    before_tokens = {faces_before.item(i).entityToken for i in range(faces_before.count)}
     cb = combine_cut_keep_tools(comp, female_body, [male_body], name=f"CB_{name_prefix}_Cut")
-    new_faces = [
-        female_body.faces.item(i)
-        for i in range(female_body.faces.count)
-        if female_body.faces.item(i).entityToken not in before_tokens
-    ]
+    faces_after = female_body.faces
+    new_faces = []
+    for i in range(faces_after.count):
+        f = faces_after.item(i)
+        if f.entityToken not in before_tokens:
+            new_faces.append(f)
     if not new_faces:
         raise CADRuleError(
             f"add_interlocking_lip('{name_prefix}'): Combine Cut created 0 new pocket faces on '{female_body.name}'. "
@@ -1873,11 +2152,13 @@ def mate_coaxial_rigid(
         s = _side()
         if abs(s) >= 0.05 and s * expect_centroid_sign < 0.0:
             j.isFlipped = not j.isFlipped
-            adsk.doEvents()
-            if _side() * expect_centroid_sign < 0.0:
-                raise CADRuleError(
-                    f"Joint '{name}' lands on wrong side in both orientations; check selected circular edges."
-                )
+            s2 = _side()
+            if s2 * expect_centroid_sign < 0.0:
+                adsk.doEvents()
+                if _side() * expect_centroid_sign < 0.0:
+                    raise CADRuleError(
+                        f"Joint '{name}' lands on wrong side in both orientations; check selected circular edges."
+                    )
     return assert_healthy(j, name)
 
 
@@ -1961,23 +2242,39 @@ def sweep_joint_and_check(
     joint,
     deltas_deg: Sequence[float],
     check_fn: Callable[[float], None],
-) -> None:
+    refresh_ui: bool = False,
+) -> list:
     """
     Step a Revolute joint across 5+ poses (e.g. 0%, 25%, 50%, 75%, 100% of stroke),
     running `check_fn(delta_deg)` (interference + clearance) at each pose, then restore nominal.
+    Returns the list of verified pose deltas (deg).
     """
     rm = adsk.fusion.RevoluteJointMotion.cast(joint.jointMotion)
     if rm is None:
         raise CADRuleError(f"Joint '{joint.name}' is not a RevoluteJointMotion.")
     nominal = rm.rotationValue
+    checked = []
     try:
         for d in deltas_deg:
             rm.rotationValue = nominal + math.radians(d)
-            adsk.doEvents()
+            if refresh_ui:
+                adsk.doEvents()
             check_fn(d)
+            checked.append(d)
     finally:
         rm.rotationValue = nominal
-        adsk.doEvents()
+        if refresh_ui:
+            adsk.doEvents()
+    return checked
+
+
+def _component_body_counts(design: adsk.fusion.Design) -> dict:
+    comps = design.allComponents
+    out = {}
+    for i in range(comps.count):
+        c = comps.item(i)
+        out[c.name] = c.bRepBodies.count
+    return out
 
 
 def stress_test_param(
@@ -1985,6 +2282,7 @@ def stress_test_param(
     name: str,
     delta_expr: str,
     checks: Optional[Callable[[], None]] = None,
+    refresh_ui: bool = False,
 ) -> None:
     """
     4-Invariant parametric stress test:
@@ -2004,21 +2302,16 @@ def stress_test_param(
     if param is None:
         raise CADRuleError(f"User parameter '{name}' not found in design.userParameters.")
 
-    def _body_counts():
-        return {
-            design.allComponents.item(i).name: design.allComponents.item(i).bRepBodies.count
-            for i in range(design.allComponents.count)
-        }
-
     nominal = param.expression
-    before_counts = _body_counts()
+    before_counts = _component_body_counts(design)
     try:
-        param.expression = f"({nominal}) + {delta_expr}"
-        adsk.doEvents()
+        param.expression = f"({nominal}) + ({delta_expr})"
+        if refresh_ui:
+            adsk.doEvents()
         bad = unhealthy_timeline_items(design)
         if bad:
             raise CADRuleError(f"Stress test '{name} + {delta_expr}' broke timeline: {bad}")
-        after_counts = _body_counts()
+        after_counts = _component_body_counts(design)
         if after_counts != before_counts:
             raise CADRuleError(
                 f"Stress test '{name} + {delta_expr}' changed body counts: before={before_counts}, after={after_counts}"
@@ -2027,7 +2320,8 @@ def stress_test_param(
             checks()
     finally:
         param.expression = nominal
-        adsk.doEvents()
+        if refresh_ui:
+            adsk.doEvents()
     remaining = unhealthy_timeline_items(design)
     if remaining:
         raise CADRuleError(f"Timeline unhealthy after restoring '{name}': {remaining}")
@@ -2037,6 +2331,7 @@ def stress_test_params_batch(
     design: adsk.fusion.Design,
     deltas_by_name: dict,
     checks: Optional[Callable[[], None]] = None,
+    refresh_ui: bool = False,
 ) -> None:
     """
     Atomic multi-parameter worst-case stack-up stress test using native `Design.modifyParameters`
@@ -2053,31 +2348,27 @@ def stress_test_params_batch(
             raise CADRuleError(f"User parameter '{name}' not found.")
         params.append(p)
         orig_vals.append(adsk.core.ValueInput.createByString(p.expression))
-        bumped_vals.append(adsk.core.ValueInput.createByString(f"({p.expression}) + {delta_expr}"))
+        bumped_vals.append(adsk.core.ValueInput.createByString(f"({p.expression}) + ({delta_expr})"))
 
-    def _body_counts():
-        return {
-            design.allComponents.item(i).name: design.allComponents.item(i).bRepBodies.count
-            for i in range(design.allComponents.count)
-        }
-
-    before_counts = _body_counts()
+    before_counts = _component_body_counts(design)
     try:
         ok = design.modifyParameters(params, bumped_vals)
-        adsk.doEvents()
+        if refresh_ui:
+            adsk.doEvents()
         if not ok:
             raise CADRuleError(f"Design.modifyParameters returned False for {deltas_by_name}.")
         bad = unhealthy_timeline_items(design)
         if bad:
             raise CADRuleError(f"Batch stress test {deltas_by_name} broke timeline: {bad}")
-        after_counts = _body_counts()
+        after_counts = _component_body_counts(design)
         if after_counts != before_counts:
             raise CADRuleError(f"Batch stress test changed body counts: before={before_counts}, after={after_counts}")
         if checks:
             checks()
     finally:
         design.modifyParameters(params, orig_vals)
-        adsk.doEvents()
+        if refresh_ui:
+            adsk.doEvents()
     remaining = unhealthy_timeline_items(design)
     if remaining:
         raise CADRuleError(f"Timeline unhealthy after restoring batch {list(deltas_by_name.keys())}: {remaining}")
@@ -2095,12 +2386,13 @@ def capture_section_view(
 ) -> str:
     """
     Create a temporary hatched `SectionAnalysis`, save a fast fitted image (.jpg or .png),
-    and ALWAYS clean up via `sa.deleteMe()` + restore original camera in `finally`.
+    and ALWAYS clean up via `sa.deleteMe()` + instant camera restore in `finally`.
     (Requires non-readOnly script context; use during Stage 3/5 verification.)
     """
     app = adsk.core.Application.get()
     vp = app.activeViewport
     orig_cam = vp.camera
+    orig_cam.isSmoothTransition = False
     sa_in = design.analyses.sectionAnalyses.createInput(cut_plane, offset_mm * MM)
     sa_in.isHatchShown = True
     if flip:
@@ -2123,6 +2415,288 @@ def capture_section_view(
             pass
         vp.camera = orig_cam
     return path
+
+
+_CG_CACHE = None
+
+
+def _load_macos_cg():
+    """Lazily load and cache macOS CoreFoundation / CoreGraphics / ImageIO ctypes bindings."""
+    global _CG_CACHE
+    if _CG_CACHE is not None:
+        return _CG_CACHE
+    if sys.platform != "darwin":
+        _CG_CACHE = False
+        return False
+    try:
+        import ctypes
+        from ctypes import c_bool, c_char_p, c_double, c_int, c_long, c_size_t, c_uint32, c_void_p
+
+        class CGPoint(ctypes.Structure):
+            _fields_ = [("x", c_double), ("y", c_double)]
+
+        class CGSize(ctypes.Structure):
+            _fields_ = [("width", c_double), ("height", c_double)]
+
+        class CGRect(ctypes.Structure):
+            _fields_ = [("origin", CGPoint), ("size", CGSize)]
+
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        iio = ctypes.CDLL("/System/Library/Frameworks/ImageIO.framework/ImageIO")
+
+        cf.CFURLCreateFromFileSystemRepresentation.argtypes = [c_void_p, c_char_p, c_long, c_bool]
+        cf.CFURLCreateFromFileSystemRepresentation.restype = c_void_p
+        cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
+        cf.CFStringCreateWithCString.restype = c_void_p
+        cf.CFNumberCreate.argtypes = [c_void_p, c_long, c_void_p]
+        cf.CFNumberCreate.restype = c_void_p
+        cf.CFDictionaryCreate.argtypes = [c_void_p, ctypes.POINTER(c_void_p), ctypes.POINTER(c_void_p), c_long, c_void_p, c_void_p]
+        cf.CFDictionaryCreate.restype = c_void_p
+        cf.CFRelease.argtypes = [c_void_p]
+        cf.CFRelease.restype = None
+
+        cg.CGColorSpaceCreateDeviceRGB.argtypes = []
+        cg.CGColorSpaceCreateDeviceRGB.restype = c_void_p
+        cg.CGColorSpaceRelease.argtypes = [c_void_p]
+        cg.CGColorSpaceRelease.restype = None
+        cg.CGBitmapContextCreate.argtypes = [c_void_p, c_size_t, c_size_t, c_size_t, c_size_t, c_void_p, c_uint32]
+        cg.CGBitmapContextCreate.restype = c_void_p
+        cg.CGContextSetRGBFillColor.argtypes = [c_void_p, c_double, c_double, c_double, c_double]
+        cg.CGContextSetRGBFillColor.restype = None
+        cg.CGContextFillRect.argtypes = [c_void_p, CGRect]
+        cg.CGContextFillRect.restype = None
+        cg.CGContextDrawImage.argtypes = [c_void_p, CGRect, c_void_p]
+        cg.CGContextDrawImage.restype = None
+        cg.CGBitmapContextCreateImage.argtypes = [c_void_p]
+        cg.CGBitmapContextCreateImage.restype = c_void_p
+        cg.CGImageGetWidth.argtypes = [c_void_p]
+        cg.CGImageGetWidth.restype = c_size_t
+        cg.CGImageGetHeight.argtypes = [c_void_p]
+        cg.CGImageGetHeight.restype = c_size_t
+        cg.CGImageRelease.argtypes = [c_void_p]
+        cg.CGImageRelease.restype = None
+        cg.CGContextRelease.argtypes = [c_void_p]
+        cg.CGContextRelease.restype = None
+
+        iio.CGImageSourceCreateWithURL.argtypes = [c_void_p, c_void_p]
+        iio.CGImageSourceCreateWithURL.restype = c_void_p
+        iio.CGImageSourceCreateImageAtIndex.argtypes = [c_void_p, c_size_t, c_void_p]
+        iio.CGImageSourceCreateImageAtIndex.restype = c_void_p
+        iio.CGImageDestinationCreateWithURL.argtypes = [c_void_p, c_void_p, c_size_t, c_void_p]
+        iio.CGImageDestinationCreateWithURL.restype = c_void_p
+        iio.CGImageDestinationAddImage.argtypes = [c_void_p, c_void_p, c_void_p]
+        iio.CGImageDestinationAddImage.restype = None
+        iio.CGImageDestinationFinalize.argtypes = [c_void_p]
+        iio.CGImageDestinationFinalize.restype = c_bool
+
+        # Cache constant CFStrings & dictionary callbacks once
+        utf8 = 0x08000100
+        uti_jpg = cf.CFStringCreateWithCString(None, b"public.jpeg", utf8)
+        uti_png = cf.CFStringCreateWithCString(None, b"public.png", utf8)
+        qual_key = cf.CFStringCreateWithCString(None, b"kCGImageDestinationLossyCompressionQuality", utf8)
+        key_cbs = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")
+        val_cbs = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks")
+
+        _CG_CACHE = (ctypes, cf, cg, iio, CGPoint, CGSize, CGRect, uti_jpg, uti_png, qual_key, ctypes.byref(key_cbs), ctypes.byref(val_cbs))
+        return _CG_CACHE
+    except Exception:
+        _CG_CACHE = False
+        return False
+
+
+def _stitch_images_cg(
+    image_paths: Sequence[str],
+    out_path: str,
+    cols: int = 2,
+    jpeg_quality: int = 82,
+    divider_rgb: tuple = (70, 70, 70),
+) -> bool:
+    """
+    In-process macOS CoreGraphics + ImageIO grid stitcher (~6 ms for 2x2 480x480 JPEG,
+    zero subprocesses, zero BMP temp files, zero pip dependencies). Returns True on success.
+    """
+    if not image_paths:
+        return False
+    loaded = _load_macos_cg()
+    if not loaded:
+        return False
+    ctypes, cf, cg, iio, CGPoint, CGSize, CGRect, uti_jpg, uti_png, qual_key, key_cbs_ptr, val_cbs_ptr = loaded
+
+    imgs = []
+    cs = None
+    ctx = None
+    out_img = None
+    dst = None
+    out_url = None
+    props = None
+    q_num = None
+    try:
+        for p in image_paths:
+            pb = os.fsencode(p)
+            url = cf.CFURLCreateFromFileSystemRepresentation(None, pb, len(pb), False)
+            if not url:
+                return False
+            src = iio.CGImageSourceCreateWithURL(url, None)
+            cf.CFRelease(url)
+            if not src:
+                return False
+            im = iio.CGImageSourceCreateImageAtIndex(src, 0, None)
+            cf.CFRelease(src)
+            if not im:
+                return False
+            imgs.append(im)
+
+        tw = int(cg.CGImageGetWidth(imgs[0]))
+        th = int(cg.CGImageGetHeight(imgs[0]))
+        if tw <= 0 or th <= 0:
+            return False
+        cols_eff = max(1, min(cols, len(imgs)))
+        rows_eff = (len(imgs) + cols_eff - 1) // cols_eff
+        W, H = tw * cols_eff, th * rows_eff
+
+        cs = cg.CGColorSpaceCreateDeviceRGB()
+        # kCGImageAlphaNoneSkipLast = 5 (RGBX 32-bit)
+        ctx = cg.CGBitmapContextCreate(None, W, H, 8, W * 4, cs, 5)
+        if not ctx:
+            return False
+
+        # Neutral light background for any empty trailing tile
+        cg.CGContextSetRGBFillColor(ctx, 0.94, 0.94, 0.94, 1.0)
+        cg.CGContextFillRect(ctx, CGRect(CGPoint(0.0, 0.0), CGSize(float(W), float(H))))
+
+        # Draw tiles (CoreGraphics origin is bottom-left -> top row is y = (rows_eff - 1) * th)
+        for idx, im in enumerate(imgs):
+            gc = idx % cols_eff
+            gr = idx // cols_eff
+            x = float(gc * tw)
+            y = float((rows_eff - 1 - gr) * th)
+            cg.CGContextDrawImage(ctx, CGRect(CGPoint(x, y), CGSize(float(tw), float(th))), im)
+
+        # Draw crisp 2px dividers between grid tiles
+        dr, dg, db = divider_rgb[0] / 255.0, divider_rgb[1] / 255.0, divider_rgb[2] / 255.0
+        cg.CGContextSetRGBFillColor(ctx, dr, dg, db, 1.0)
+        for gc in range(1, cols_eff):
+            cg.CGContextFillRect(ctx, CGRect(CGPoint(float(gc * tw - 1), 0.0), CGSize(2.0, float(H))))
+        for gr in range(1, rows_eff):
+            cg.CGContextFillRect(ctx, CGRect(CGPoint(0.0, float(gr * th - 1)), CGSize(float(W), 2.0)))
+
+        out_img = cg.CGBitmapContextCreateImage(ctx)
+        if not out_img:
+            return False
+
+        out_b = os.fsencode(out_path)
+        out_url = cf.CFURLCreateFromFileSystemRepresentation(None, out_b, len(out_b), False)
+        if not out_url:
+            return False
+        is_png = out_path.lower().endswith(".png")
+        dst = iio.CGImageDestinationCreateWithURL(out_url, uti_png if is_png else uti_jpg, 1, None)
+        if not dst:
+            return False
+
+        if not is_png:
+            q_val = ctypes.c_double(max(0.1, min(1.0, float(jpeg_quality) / 100.0)))
+            q_num = cf.CFNumberCreate(None, 13, ctypes.byref(q_val))  # kCFNumberFloat64Type = 13
+            keys = (ctypes.c_void_p * 1)(qual_key)
+            vals = (ctypes.c_void_p * 1)(q_num)
+            props = cf.CFDictionaryCreate(None, keys, vals, 1, key_cbs_ptr, val_cbs_ptr)
+
+        iio.CGImageDestinationAddImage(dst, out_img, props)
+        return bool(iio.CGImageDestinationFinalize(dst))
+    except Exception:
+        return False
+    finally:
+        for im in imgs:
+            cg.CGImageRelease(im)
+        if out_img:
+            cg.CGImageRelease(out_img)
+        if ctx:
+            cg.CGContextRelease(ctx)
+        if cs:
+            cg.CGColorSpaceRelease(cs)
+        if dst:
+            cf.CFRelease(dst)
+        if out_url:
+            cf.CFRelease(out_url)
+        if props:
+            cf.CFRelease(props)
+        if q_num:
+            cf.CFRelease(q_num)
+
+
+def _stitch_tiles(
+    tile_paths: Sequence[str],
+    out_path: str,
+    cols: int = 2,
+    tile_size: int = 480,
+    jpeg_quality: int = 82,
+    keep_tiles: bool = False,
+) -> str:
+    """Stitch equal-sized tile images into `out_path` (in-process macOS CoreGraphics -> PIL -> sips fallback)."""
+    if len(tile_paths) == 1:
+        src = tile_paths[0]
+        same_ext = os.path.splitext(src)[1].lower() == os.path.splitext(out_path)[1].lower()
+        if same_ext:
+            if keep_tiles:
+                import shutil
+                shutil.copy2(src, out_path)
+            else:
+                os.replace(src, out_path)
+            return out_path
+
+    stitched = _stitch_images_cg(tile_paths, out_path, cols=cols, jpeg_quality=jpeg_quality)
+    tmp_files = []
+    try:
+        if not stitched:
+            try:
+                from PIL import Image  # type: ignore
+
+                imgs = [Image.open(p).convert("RGB") for p in tile_paths]
+                tw, th = imgs[0].size
+                cols_eff = max(1, min(cols, len(imgs)))
+                rows_eff = (len(imgs) + cols_eff - 1) // cols_eff
+                sheet = Image.new("RGB", (tw * cols_eff, th * rows_eff), imgs[0].getpixel((0, 0)))
+                for idx, im in enumerate(imgs):
+                    sheet.paste(im, ((idx % cols_eff) * tw, (idx // cols_eff) * th))
+                sheet.save(out_path, quality=jpeg_quality)
+                stitched = True
+            except Exception:
+                pass
+        if not stitched and os.path.exists("/usr/bin/sips"):
+            import subprocess
+
+            sips_bin = "/usr/bin/sips"
+            base = os.path.splitext(out_path)[0]
+            bmps = [f"{base}__t{i}.bmp" for i in range(len(tile_paths))]
+            tmp_files.extend(bmps)
+            procs = [
+                subprocess.Popen(
+                    [sips_bin, "-s", "format", "bmp", src, "--out", dst],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                for src, dst in zip(tile_paths, bmps)
+            ]
+            if all(p.wait() == 0 for p in procs):
+                sheet_bmp = f"{base}__sheet.bmp"
+                tmp_files.append(sheet_bmp)
+                _stitch_bmp_grid(bmps, sheet_bmp, cols=cols)
+                fmt_out = "png" if out_path.lower().endswith(".png") else "jpeg"
+                cmd = [sips_bin, "-s", "format", fmt_out]
+                if fmt_out == "jpeg":
+                    cmd += ["-s", "formatOptions", str(jpeg_quality)]
+                cmd += [sheet_bmp, "--out", out_path]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                stitched = True
+    finally:
+        for p in tmp_files:
+            if os.path.exists(p):
+                os.remove(p)
+        if stitched and not keep_tiles:
+            for p in tile_paths:
+                if os.path.exists(p):
+                    os.remove(p)
+    return out_path if stitched else tile_paths[0]
 
 
 def _stitch_bmp_grid(
@@ -2219,6 +2793,7 @@ def capture_views(
     app = adsk.core.Application.get()
     vp = app.activeViewport
     orig_cam = vp.camera
+    orig_cam.isSmoothTransition = False
     des = adsk.fusion.Design.cast(app.activeProduct)
 
     saved_vis = []
@@ -2258,6 +2833,7 @@ def capture_views(
         "top": _dir(0, 0, 1),
     }
     ext = fmt.lstrip(".").lower()
+    origin_pt = adsk.core.Point3D.create(0, 0, 0)
     paths = []
     try:
         for label in views:
@@ -2266,7 +2842,7 @@ def capture_views(
             d = all_dirs[label]
             cam = vp.camera
             cam.isSmoothTransition = False
-            cam.target = adsk.core.Point3D.create(0, 0, 0)
+            cam.target = origin_pt
             cam.eye = adsk.core.Point3D.create(d.x * 100.0, d.y * 100.0, d.z * 100.0)
             cam.upVector = h2 if abs(d.dotProduct(up)) > 0.99 else up
             cam.isFitView = True
@@ -2301,8 +2877,8 @@ def capture_contact_sheet(
 ) -> str:
     """
     Capture 2 (1x2 strip) or 4 (2x2 grid) tightly framed square views and stitch them into
-    ONE single compact JPEG contact sheet (~110 ms total, 1 Read call instead of 4).
-    Uses macOS `/usr/bin/sips` + stdlib BMP stitching (zero pip deps) with PIL fallback.
+    ONE single compact JPEG contact sheet (~75 ms total via in-process macOS CoreGraphics,
+    1 Read call instead of 4). Falls back to PIL or `/usr/bin/sips` off-macOS.
     """
     base, ext = os.path.splitext(out_path)
     if not ext:
@@ -2319,57 +2895,255 @@ def capture_contact_sheet(
         anti_aliased=anti_aliased,
         disable_sections=disable_sections,
     )
-    if len(tile_paths) == 1:
-        os.replace(tile_paths[0], out_path)
-        return out_path
+    return _stitch_tiles(
+        tile_paths,
+        out_path,
+        cols=2,
+        tile_size=tile_size,
+        jpeg_quality=jpeg_quality,
+        keep_tiles=keep_tiles,
+    )
 
-    cols = 2
-    sips_bin = "/usr/bin/sips"
-    stitched = False
-    tmp_files = []
+
+def capture_composite_sheet(
+    design: adsk.fusion.Design,
+    out_path: str,
+    up_axis=(0.0, 1.0, 0.0),
+    tile_size: int = 480,
+    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
+    section_plane=None,
+    section_offset_mm: float = 0.0,
+    section_flip: bool = False,
+    anti_aliased: bool = True,
+    jpeg_quality: int = 82,
+    keep_tiles: bool = False,
+) -> str:
+    """
+    Capture the complete 4-panel Stage 5 / Review composite 2x2 JPEG in ONE pass (~85 ms):
+      - Top-left: `iso`
+      - Top-right: `iso_rear_bottom`
+      - Bottom-left: `iso` with `hide_occs` hidden (internal view) — or `top` if no `hide_occs`
+      - Bottom-right: hatched `SectionAnalysis` on `section_plane` — or `front` if no `section_plane`
+    Restores all visibility, sections, and camera state instantaneously in `finally`.
+    """
+    base, ext = os.path.splitext(out_path)
+    if not ext:
+        out_path = base + ".jpg"
+    tile_prefix = f"{base}__comp"
+
+    app = adsk.core.Application.get()
+    vp = app.activeViewport
+    orig_cam = vp.camera
+    orig_cam.isSmoothTransition = False
+
+    ux, uy, uz = up_axis
+    up = adsk.core.Vector3D.create(ux, uy, uz)
+    ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
+    h1 = up.crossProduct(ref)
+    h1.normalize()
+    h2 = up.crossProduct(h1)
+    h2.normalize()
+
+    def _dir(a, b, c):
+        v = adsk.core.Vector3D.create(
+            h1.x * a + h2.x * b + up.x * c,
+            h1.y * a + h2.y * b + up.y * c,
+            h1.z * a + h2.z * b + up.z * c,
+        )
+        v.normalize()
+        return v
+
+    origin_pt = adsk.core.Point3D.create(0, 0, 0)
+
+    def _snap(d_vec, fname):
+        cam = vp.camera
+        cam.isSmoothTransition = False
+        cam.target = origin_pt
+        cam.eye = adsk.core.Point3D.create(d_vec.x * 100.0, d_vec.y * 100.0, d_vec.z * 100.0)
+        cam.upVector = h2 if abs(d_vec.dotProduct(up)) > 0.99 else up
+        cam.isFitView = True
+        vp.camera = cam
+        opts = adsk.core.SaveImageFileOptions.create(fname)
+        opts.width = tile_size
+        opts.height = tile_size
+        opts.isAntiAliased = anti_aliased
+        if not vp.saveAsImageFileWithOptions(opts):
+            raise CADRuleError(f"Failed to save composite tile '{fname}'.")
+        return fname
+
+    saved_vis = []
+    sa = None
+    tile_paths = []
     try:
-        if os.path.exists(sips_bin):
-            bmps = [f"{tile_prefix}_{i}.bmp" for i in range(len(tile_paths))]
-            tmp_files.extend(bmps)
-            procs = [
-                subprocess.Popen(
-                    [sips_bin, "-s", "format", "bmp", src, "--out", dst],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                for src, dst in zip(tile_paths, bmps)
-            ]
-            if all(p.wait() == 0 for p in procs):
-                sheet_bmp = f"{tile_prefix}_sheet.bmp"
-                tmp_files.append(sheet_bmp)
-                _stitch_bmp_grid(bmps, sheet_bmp, cols=cols)
-                fmt_out = "png" if out_path.lower().endswith(".png") else "jpeg"
-                cmd = [sips_bin, "-s", "format", fmt_out]
-                if fmt_out == "jpeg":
-                    cmd += ["-s", "formatOptions", str(jpeg_quality)]
-                cmd += [sheet_bmp, "--out", out_path]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                stitched = True
-        if not stitched:
-            try:
-                from PIL import Image  # type: ignore
+        tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_0_iso.jpg"))
+        tile_paths.append(_snap(_dir(-1, -1, -1), f"{tile_prefix}_1_rear.jpg"))
 
-                imgs = [Image.open(p).convert("RGB") for p in tile_paths]
-                rows = (len(imgs) + cols - 1) // cols
-                sheet = Image.new("RGB", (tile_size * cols, tile_size * rows), imgs[0].getpixel((0, 0)))
-                for idx, im in enumerate(imgs):
-                    sheet.paste(im, ((idx % cols) * tile_size, (idx // cols) * tile_size))
-                sheet.save(out_path, quality=jpeg_quality)
-                stitched = True
+        if hide_occs:
+            for o in hide_occs:
+                saved_vis.append((o, o.isLightBulbOn))
+                o.isLightBulbOn = False
+            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_2_internal.jpg"))
+            for o, was_on in saved_vis:
+                o.isLightBulbOn = was_on
+            saved_vis.clear()
+        else:
+            tile_paths.append(_snap(_dir(0, 0, 1), f"{tile_prefix}_2_top.jpg"))
+
+        if section_plane is not None:
+            sa_in = design.analyses.sectionAnalyses.createInput(section_plane, section_offset_mm * MM)
+            sa_in.isHatchShown = True
+            if section_flip:
+                sa_in.flip()
+            sa = design.analyses.sectionAnalyses.add(sa_in)
+            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_3_section.jpg"))
+        else:
+            tile_paths.append(_snap(_dir(0, 1, 0), f"{tile_prefix}_3_front.jpg"))
+    finally:
+        if sa is not None:
+            try:
+                sa.deleteMe()
             except Exception:
                 pass
-    finally:
-        for p in tmp_files:
-            if os.path.exists(p):
-                os.remove(p)
-        if stitched and not keep_tiles:
-            for p in tile_paths:
-                if os.path.exists(p):
-                    os.remove(p)
+        for o, was_on in saved_vis:
+            o.isLightBulbOn = was_on
+        vp.camera = orig_cam
 
-    return out_path if stitched else tile_paths[0]
+    return _stitch_tiles(
+        tile_paths,
+        out_path,
+        cols=2,
+        tile_size=tile_size,
+        jpeg_quality=jpeg_quality,
+        keep_tiles=keep_tiles,
+    )
+
+
+def verify_and_capture(
+    design: adsk.fusion.Design,
+    out_path: str,
+    up_axis: Optional[Sequence[float]] = None,
+    stress_deltas: Optional[dict] = None,
+    sweep_spec: Optional[dict] = None,
+    section_plane=None,
+    section_offset_mm: float = 0.0,
+    section_flip: bool = False,
+    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
+    tile_size: int = 480,
+    detailed: bool = False,
+) -> dict:
+    """
+    Atomic Stage-5 Verification & Evidence Bundle in ONE Fusion script call:
+      1. Optional atomic `stress_test_params_batch(design, stress_deltas)` (4 invariants)
+      2. Optional 5-pose `sweep_joint_and_check` (`sweep_spec={"joint": j, "deltas_deg": [...], "check_fn": fn}`)
+      3. In-process `audit_design.audit(design)` (3-bucket zero-intra-COTS interference + `brief["clearances"]` + DFM)
+      4. `capture_composite_sheet()` producing ONE 2x2 JPEG (`iso`, `rear_bottom`, `internal/top`, `section/front`)
+    Returns a compact dict (<5 KB JSON) ready to print inline & pass straight to Evidence-First `fusion-cad-review`.
+    """
+    import audit_design as _audit_mod
+
+    brief = load_brief(design) or {}
+    if up_axis is None:
+        up_axis = tuple(brief.get("up_axis") or (0.0, 1.0, 0.0))
+
+    stress_result = {"status": "SKIPPED"}
+    if stress_deltas:
+        stress_test_params_batch(design, stress_deltas)
+        stress_result = {"status": "PASS", "tested_deltas": dict(stress_deltas)}
+
+    sweep_result = {"status": "SKIPPED"}
+    if sweep_spec:
+        joint = sweep_spec["joint"]
+        deltas = sweep_spec.get("deltas_deg")
+        if deltas is None:
+            rm = adsk.fusion.RevoluteJointMotion.cast(joint.jointMotion)
+            if rm is not None and rm.rotationLimits.isMinimumValueEnabled and rm.rotationLimits.isMaximumValueEnabled:
+                nom_deg = math.degrees(rm.rotationValue)
+                lo_deg = math.degrees(rm.rotationLimits.minimumValue) - nom_deg
+                hi_deg = math.degrees(rm.rotationLimits.maximumValue) - nom_deg
+                deltas = [round(lo_deg + (hi_deg - lo_deg) * (k / 4.0), 3) for k in range(5)]
+            else:
+                raise CADRuleError(
+                    "verify_and_capture(sweep_spec=...) requires explicit `deltas_deg` (e.g. [0, 15, 30, 45, 60]) "
+                    "unless the Revolute joint has both min and max rotationLimits enabled."
+                )
+        user_check = sweep_spec.get("check_fn")
+
+        def _default_pose_check(d_deg: float) -> None:
+            bad = unhealthy_timeline_items(design)
+            if bad:
+                raise CADRuleError(f"Kinematic sweep pose {d_deg} deg broke timeline: {bad[:3]}")
+            _, clr_viols = _audit_mod._evaluate_brief_clearances(design.rootComponent, brief)
+            if clr_viols:
+                raise DFMViolationError(f"Kinematic sweep pose {d_deg} deg violated declared clearance(s): {clr_viols[:3]}")
+            dummy_rep = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
+            recs = _audit_mod._collect_all_solids(design.rootComponent, dummy_rep)
+            pairs = _audit_mod._hollow_cavity_prune(recs, _audit_mod._find_cross_top_pairs(recs))
+            batches = _audit_mod._pack_zero_intra_top_batches(recs, pairs)
+            if batches:
+                meta_by_tok = {}
+                for batch in batches:
+                    for idx in batch:
+                        r_item = recs[idx]
+                        b = r_item["body"]
+                        meta_by_tok[b.entityToken] = r_item
+                        nat = getattr(b, "nativeObject", None)
+                        if nat is not None:
+                            meta_by_tok.setdefault(nat.entityToken, r_item)
+                for batch in batches:
+                    if len(batch) < 2:
+                        continue
+                    col = adsk.core.ObjectCollection.create()
+                    for idx in batch:
+                        col.add(recs[idx]["body"])
+                    inter_in = design.createInterferenceInput(col)
+                    inter_in.areCoincidentFacesIncluded = False
+                    res = design.analyzeInterference(inter_in)
+                    if not res:
+                        continue
+                    for ri in range(res.count):
+                        item = res.item(ri)
+                        vol = round(item.interferenceBody.volume * 1000.0, 3) if item.interferenceBody else 0.0
+                        if vol <= 0.01:
+                            continue
+                        m1 = meta_by_tok.get(getattr(item.entityOne, "entityToken", ""))
+                        m2 = meta_by_tok.get(getattr(item.entityTwo, "entityToken", ""))
+                        if m1 is None or m2 is None:
+                            continue
+                        bucket, entry = _audit_mod.classify_interference_pair(m1, m2, vol)
+                        if bucket in ("interferences", "fastener_crash_interferences"):
+                            raise CADRuleError(f"Kinematic sweep pose {d_deg} deg collision ({bucket}): {entry}")
+            if user_check is not None:
+                user_check(d_deg)
+
+        checked = sweep_joint_and_check(design, joint, deltas, _default_pose_check)
+        sweep_result = {
+            "status": "PASS",
+            "joint": getattr(joint, "name", "joint"),
+            "poses_deg": list(checked),
+            "checks": "timeline+clearances+interferences" + ("+custom" if user_check else ""),
+        }
+
+    audit_report = _audit_mod.audit(design, detailed=detailed)
+    sheet_path = capture_composite_sheet(
+        design,
+        out_path,
+        up_axis=up_axis,
+        tile_size=tile_size,
+        hide_occs=hide_occs,
+        section_plane=section_plane,
+        section_offset_mm=section_offset_mm,
+        section_flip=section_flip,
+    )
+    return {
+        "verdict": audit_report.get("verdict", "FAIL"),
+        "sheet_path": sheet_path,
+        "tiles": [
+            "iso",
+            "iso_rear_bottom",
+            "internal_hidden" if hide_occs else "top",
+            "hatched_section" if section_plane is not None else "front",
+        ],
+        "stress_test": stress_result,
+        "kinematic_sweep": sweep_result,
+        "audit": audit_report,
+    }

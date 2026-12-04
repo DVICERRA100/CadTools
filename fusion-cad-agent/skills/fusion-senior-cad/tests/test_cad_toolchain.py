@@ -82,6 +82,16 @@ class TestFusionCadGuardHook(unittest.TestCase):
         res = _run_hook(_mcp_payload(script, read_only=False))
         self.assertEqual(res["permission"], "allow", res)
 
+    def test_sdk_stage_context_manager_satisfies_active_doc_guard(self):
+        script = (
+            "import cad_sdk as sdk\n"
+            "def run(_context):\n"
+            "    with sdk.stage('cid-42') as (doc, design, root):\n"
+            "        sdk.create_component(root, 'Bracket')\n"
+        )
+        res = _run_hook(_mcp_payload(script, read_only=False))
+        self.assertEqual(res["permission"], "allow", res)
+
     def test_banned_patterns_denied_with_actionable_fix(self):
         cases = [
             ("isFixed", "def run(_):\n    sdk.assert_active_document('id')\n    pt.isFixed = True\n", "finish_sketch"),
@@ -374,6 +384,253 @@ class TestFastCaptureHelpers(unittest.TestCase):
         sig_cs = inspect.signature(cad_sdk.capture_contact_sheet)
         self.assertEqual(sig_cs.parameters["tile_size"].default, 480)
         self.assertEqual(len(sig_cs.parameters["views"].default), 4)
+
+    def test_coregraphics_in_process_jpeg_stitch(self):
+        if sys.platform != "darwin":
+            self.skipTest("macOS CoreGraphics stitcher test")
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            bmps = [os.path.join(td, f"t{i}.bmp") for i in range(4)]
+            for i, p in enumerate(bmps):
+                self._write_solid_bmp(p, 32, 24, (20 * i, 40 * i, 60 * i))
+            out_jpg = os.path.join(td, "sheet.jpg")
+            ok = cad_sdk._stitch_images_cg(bmps, out_jpg, cols=2, jpeg_quality=85)
+            self.assertTrue(ok)
+            self.assertTrue(os.path.exists(out_jpg))
+            with open(out_jpg, "rb") as f:
+                hdr = f.read(3)
+            self.assertEqual(hdr[:2], b"\xff\xd8")  # Valid JPEG SOI marker
+
+
+class TestRound2SpeedAndCorrectness(unittest.TestCase):
+    def test_assign_material_str_normalization(self):
+        self.assertEqual(cad_sdk._normalize_material_names("PA6-CF"), ["PA6-CF"])
+        self.assertEqual(cad_sdk._normalize_material_names(["PA6-CF", "Nylon"]), ["PA6-CF", "Nylon"])
+
+    def test_shape2d_bake_matches_unbaked_contains(self):
+        params = {"r_hip": 14.0, "r_elbow": 11.0, "r_knee": 10.0, "r_bore": 5.0}
+        shape = (
+            cad_sdk.TangentHull([(0, 0, "r_hip"), (55, 22, "r_elbow"), (110, 0, "r_knee")])
+            + cad_sdk.Rect(55, 22, 16, 16)
+            - cad_sdk.Circle(0, 0, "r_bore")
+            - cad_sdk.Circle(110, 0, "r_bore")
+        )
+        baked = shape.bake(params)
+        self.assertEqual(baked.bounds(), shape.bounds(params))
+        for x in (-10, 0, 10, 27.5, 55, 80, 110, 117):
+            for y in (-15, 0, 11, 22, 35):
+                self.assertEqual(baked.contains(x, y), shape.contains(x, y, params), f"Mismatch at ({x}, {y})")
+
+    def test_zero_intra_top_batching_covers_all_cross_top_pairs(self):
+        # Simulate 1 custom housing wrapping a 60-body COTS PCB + 4 screws
+        records = [
+            {"top": "Housing:1", "bbox": (0, 0, 0, 10, 10, 10), "is_custom": True},
+        ]
+        for k in range(60):
+            # 60 tiny SMD parts inside the PCB, all overlapping Housing and many overlapping each other
+            x = 1.0 + (k % 10) * 0.5
+            y = 1.0 + (k // 10) * 0.5
+            records.append({"top": "PCB:1", "bbox": (x, y, 2.0, x + 0.8, y + 0.8, 3.0), "is_custom": False})
+        for s in range(4):
+            records.append({"top": f"Screw_{s}:1", "bbox": (0.5 + s, 0.5, 0.0, 1.0 + s, 1.0, 2.0), "is_custom": False})
+
+        pairs = audit_design._find_cross_top_pairs(records)
+        self.assertGreater(len(pairs), 60)
+        # No pair has same top
+        for i, j in pairs:
+            self.assertNotEqual(records[i]["top"], records[j]["top"])
+
+        batches = audit_design._pack_zero_intra_top_batches(records, pairs)
+        # Invariant 1: ZERO batches contain two bodies from the same `top` (0 intra-PCB checks!)
+        for batch in batches:
+            tops = [records[idx]["top"] for idx in batch]
+            self.assertEqual(len(tops), len(set(tops)), f"Duplicate top in batch: {tops}")
+        # Invariant 2: EVERY cross-top candidate pair is covered by at least one batch
+        covered = set()
+        for batch in batches:
+            bset = set(batch)
+            for i, j in pairs:
+                if i in bset and j in bset:
+                    covered.add((min(i, j), max(i, j)))
+        expected = {(min(i, j), max(i, j)) for i, j in pairs}
+        self.assertEqual(covered, expected)
+
+    def test_lazy_volume_and_fit_diagnostics_in_classifier(self):
+        class _FakeBody:
+            volume = 0.157  # cm³ == 157 mm³
+
+        part_a = {"path": "Mount/Body1", "top": "Mount:1", "is_hw_leaf": False, "vol_mm3": 37000.0, "bbox": (0, 0, 0, 7, 3, 7)}
+        screw = {"path": "DIN 912 M3x12/Body1", "top": "M3:1", "is_hw_leaf": True, "vol_mm3": None, "body": _FakeBody(), "bbox": (0, 0, 0, 0.55, 1.2, 0.55)}
+        bucket, entry = audit_design.classify_interference_pair(part_a, screw, 3.2)
+        self.assertEqual(bucket, "intended_fit_candidates")
+        self.assertEqual(screw["vol_mm3"], 157.0)  # Lazily populated and cached
+        self.assertIn("overlap_frac", entry)
+        self.assertEqual(entry["hw_bbox_mm"], [5.5, 12.0, 5.5])
+
+    def test_reference_signature_card_matches_cad_sdk(self):
+        import inspect, re
+        ref_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "reference.md"))
+        with open(ref_path, encoding="utf-8") as f:
+            text = f.read()
+        # Extract Section 2 python signature block
+        m = re.search(r"## 2\. Exact `cad_sdk`.*?```python\n(.*?)```", text, re.S)
+        self.assertIsNotNone(m, "Missing Section 2 typed signature card in reference.md")
+        block = m.group(1)
+        checked = 0
+        for line in block.splitlines():
+            code = line.split("#", 1)[0].strip()
+            if not code:
+                continue
+            for call_m in re.finditer(r"sdk\.([A-Za-z_]\w*)\(([^)]*)\)", code):
+                name, raw_args = call_m.group(1), call_m.group(2).strip()
+                self.assertTrue(hasattr(cad_sdk, name), f"reference.md documents missing sdk.{name}")
+                fn = getattr(cad_sdk, name)
+                checked += 1
+                if "..." in raw_args or "[" in raw_args:
+                    continue
+                sig_params = list(inspect.signature(fn).parameters.keys())
+                # Split top-level args (ignoring commas inside tuple defaults like (0,1,0))
+                doc_args = []
+                depth = 0
+                cur = []
+                for ch in raw_args:
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif ch == "," and depth == 0:
+                        doc_args.append("".join(cur).strip())
+                        cur = []
+                        continue
+                    cur.append(ch)
+                if cur and "".join(cur).strip():
+                    doc_args.append("".join(cur).strip())
+                doc_names = [a.split("=", 1)[0].strip() for a in doc_args if a]
+                for dn in doc_names:
+                    self.assertIn(dn, sig_params, f"reference.md arg `{dn}` not in sdk.{name}({sig_params})")
+        self.assertGreaterEqual(checked, 40)
+
+    def test_cad_sdk_has_no_unbound_shape2d_globals(self):
+        """PEP 562 module __getattr__ does not intercept internal LOAD_GLOBAL inside cad_sdk.py."""
+        import ast
+        sdk_path = os.path.join(SCRIPTS_DIR, "cad_sdk.py")
+        with open(sdk_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=sdk_path)
+        lazy_names = set(cad_sdk._SHAPE2D_EXPORTS)
+        defined_top = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined_top.add(node.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        defined_top.add(t.id)
+        # Check every ast.Name(ctx=Load) in all function bodies against lazy_names
+        unbound = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                local_assigned = {a.arg for a in node.args.args + node.args.kwonlyargs}
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        local_assigned.add(sub.id)
+                    elif isinstance(sub, ast.ImportFrom):
+                        for al in sub.names:
+                            local_assigned.add(al.asname or al.name)
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        if sub.id in lazy_names and sub.id not in local_assigned and sub.id not in defined_top:
+                            unbound.append((node.name, sub.lineno, sub.id))
+        self.assertEqual(unbound, [], f"Unbound lazy shape2d global(s) inside cad_sdk.py: {unbound}")
+
+    def test_hook_stage_context_manager_strictness(self):
+        # Valid: `with sdk.stage("cid"):`
+        res_ok = _run_hook(_mcp_payload(
+            "import cad_sdk as sdk\nwith sdk.stage('cid-123'):\n    comp.features.extrudeFeatures.add(inp)\n"
+        ))
+        self.assertEqual(res_ok["permission"], "allow", res_ok)
+
+        # Valid: `from cad_sdk import stage` + `with stage("cid"):`
+        res_from = _run_hook(_mcp_payload(
+            "from cad_sdk import stage\nwith stage('cid-123'):\n    comp.features.extrudeFeatures.add(inp)\n"
+        ))
+        self.assertEqual(res_from["permission"], "allow", res_from)
+
+        # Invalid: unrecognized receiver `foo.stage(...)`
+        res_bad_recv = _run_hook(_mcp_payload(
+            "import cad_sdk as sdk\nwith foo.stage('cid-123'):\n    comp.features.extrudeFeatures.add(inp)\n"
+        ))
+        self.assertEqual(res_bad_recv["permission"], "deny", res_bad_recv)
+
+        # Invalid: bare `sdk.stage('cid')` not inside a `with` statement
+        res_no_with = _run_hook(_mcp_payload(
+            "import cad_sdk as sdk\nsdk.stage('cid-123')\ncomp.features.extrudeFeatures.add(inp)\n"
+        ))
+        self.assertEqual(res_no_with["permission"], "deny", res_no_with)
+
+        # Invalid: `with sdk.stage():` with 0 args
+        res_no_arg = _run_hook(_mcp_payload(
+            "import cad_sdk as sdk\nwith sdk.stage():\n    comp.features.extrudeFeatures.add(inp)\n"
+        ))
+        self.assertEqual(res_no_arg["permission"], "deny", res_no_arg)
+
+    def test_brief_clearances_unresolved_trips_violation(self):
+        import types
+        class _EmptyList:
+            count = 0
+        class _FakeRoot:
+            occurrences = _EmptyList()
+            allOccurrences = _EmptyList()
+            bRepBodies = _EmptyList()
+
+        fake_adsk = types.SimpleNamespace(
+            core=types.SimpleNamespace(
+                Application=types.SimpleNamespace(
+                    get=lambda: types.SimpleNamespace(measureManager=object())
+                )
+            )
+        )
+        orig_adsk = audit_design.adsk
+        audit_design.adsk = fake_adsk
+        try:
+            brief = {"clearances": [{"a": "NonExistent:1", "b": "AlsoMissing:1", "min_mm": 0.5}]}
+            results, violations = audit_design._evaluate_brief_clearances(_FakeRoot(), brief)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["status"], "UNRESOLVED")
+            self.assertEqual(len(violations), 1)
+            self.assertEqual(violations[0]["status"], "UNRESOLVED")
+        finally:
+            audit_design.adsk = orig_adsk
+
+    def test_ensure_user_params_checks_modify_parameters_return(self):
+        import types
+        class _FakeParam:
+            def __init__(self, name, expr):
+                self.name = name
+                self.expression = expr
+
+        class _FakeUserParams:
+            def __init__(self):
+                self._d = {"Wall_T": _FakeParam("Wall_T", "2.0 mm")}
+            def itemByName(self, n):
+                return self._d.get(n)
+
+        class _FakeDesign:
+            userParameters = _FakeUserParams()
+            def modifyParameters(self, params, vals):
+                return False
+
+        fake_adsk = types.SimpleNamespace(
+            core=types.SimpleNamespace(
+                ValueInput=types.SimpleNamespace(createByString=lambda s: s)
+            )
+        )
+        orig_adsk = cad_sdk.adsk
+        cad_sdk.adsk = fake_adsk
+        try:
+            with self.assertRaises(cad_sdk.CADRuleError):
+                cad_sdk.ensure_user_params(_FakeDesign(), {"Wall_T": ("3.0 mm", "mm", "")})
+        finally:
+            cad_sdk.adsk = orig_adsk
 
 
 if __name__ == "__main__":
