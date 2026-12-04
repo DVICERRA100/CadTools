@@ -21,9 +21,9 @@ applied to the wrong open tab.
   script runs in Fusion.
 - **Read-only design auditor (`audit_design.py`)** that checks timeline health, solid interferences
   across the assembly, sketch constraints, unused parameters, and grounding in one shot.
-- **Build & independent review skills (`fusion-senior-cad` and `fusion-cad-review`)** so one agent
-  can model cleanly and a separate read-only agent can audit clearances, wall thicknesses, and DFM
-  before you print or machine.
+- **Four dedicated skills (`fusion-cad-design`, `fusion-cad-edit`, `fusion-cad-cleanup`, and
+  `fusion-cad-review`)** so one agent can design, edit, or clean up cleanly while a separate
+  read-only agent audits clearances, wall thicknesses, and DFM before you print or machine.
 
 - **Needs:** Autodesk Fusion, Cursor, and the Autodesk Fusion MCP server.
 - **Start here:** [fusion-cad-agent/README.md](fusion-cad-agent/README.md)
@@ -63,7 +63,7 @@ surface into faceted triangles.
 
 | Project | Type | Runs in | Tests |
 | --- | --- | --- | --- |
-| [fusion-cad-agent/](fusion-cad-agent/) | Cursor skills, Python SDK, AST hook | Cursor + Fusion MCP | `python3 -m unittest discover -s skills/fusion-senior-cad/tests -v` |
+| [fusion-cad-agent/](fusion-cad-agent/) | Cursor skills, Python SDK, AST hook | Cursor + Fusion MCP | `python3 -m unittest discover -s skills/fusion-cad-design/tests -v` |
 | [print-prep-tools/](print-prep-tools/) | Fusion add-in | Autodesk Fusion | `python3 -m unittest discover -s tests -v` |
 | [mesh-to-solid/](mesh-to-solid/) | Fusion add-in + Python core | Autodesk Fusion | `.venv/bin/pytest` (from `core/`) |
 

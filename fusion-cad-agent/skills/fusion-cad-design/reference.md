@@ -12,7 +12,7 @@ Concrete `adsk.fusion` patterns, `cad_sdk.py` quick reference, and verified Fusi
 import sys, os, json
 import adsk.core, adsk.fusion
 
-p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
+p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
 if p not in sys.path:
     sys.path.insert(0, p)
 import cad_sdk as sdk  # no importlib.reload needed unless editing cad_sdk.py

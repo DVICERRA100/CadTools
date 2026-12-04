@@ -21,7 +21,7 @@ Every CAD request routes into one of **four dedicated modes** depending on what 
 
 ```mermaid
 flowchart LR
-    U["Your request in Cursor"] --> S1["Design from scratch<br/>fusion-senior-cad"]
+    U["Your request in Cursor"] --> S1["Design from scratch<br/>fusion-cad-design"]
     U --> S2["Surgical edit<br/>fusion-cad-edit"]
     U --> S3["Clean up or remaster<br/>fusion-cad-cleanup"]
     U --> S4["Independent audit<br/>fusion-cad-review"]
@@ -41,7 +41,7 @@ Cursor picks the right mode automatically from your prompt, or you can name it d
 
 | Mode | Use it when you want to... | Example prompt |
 |---|---|---|
-| **`fusion-senior-cad`** | Design a new parametric part, bracket, enclosure, or mechanism from scratch. | *"Design a motor mount for the MJ5208 in the open Fusion document."* |
+| **`fusion-cad-design`** | Design a new parametric part, bracket, enclosure, or mechanism from scratch. | *"Design a motor mount for the MJ5208 in the open Fusion document."* |
 | **`fusion-cad-edit`** | Change an existing dimension, thickness, fillet, hole, or feature in a clean model without adding timeline clutter. | *"Thicken the heatspreader to 2.4 mm and update the mating pocket and bolt seating."* |
 | **`fusion-cad-cleanup`** | Turn a messy prototype, STEP import, or Direct-modeled file into a clean parametric assembly while proving exact geometry parity. | *"Clean up the open Fusion design history and prove final CAD parity."* |
 | **`fusion-cad-review`** | Run a read-only second opinion on printability, machinability, clearances, wall thicknesses, and assembly health. | *"Run an independent review on the open Fusion assembly before I print it."* |
@@ -73,7 +73,7 @@ What the safety gate guarantees:
 
 ## Intended workflows
 
-### 1. Designing from scratch (`fusion-senior-cad`)
+### 1. Designing from scratch (`fusion-cad-design`)
 
 New parts and assemblies are built in six checkpoints rather than one blind script. Every stage is visually verified before moving on.
 
@@ -160,13 +160,13 @@ flowchart LR
 
 | Folder or file | Role in plain English |
 |---|---|
-| `skills/fusion-senior-cad/` | The greenfield design workflow, manufacturing standards (`standards.md`), API reference cards (`reference.md`, `reference-cleanup.md`, `reference-edit.md`), shared Python engine (`scripts/`), and offline test suite (`tests/`). |
+| `skills/fusion-cad-design/` | The greenfield design workflow, manufacturing standards (`standards.md`), API reference cards (`reference.md`, `reference-cleanup.md`, `reference-edit.md`), shared Python engine (`scripts/`), and offline test suite (`tests/`). |
 | `skills/fusion-cad-edit/` | The two-step surgical editing workflow for changing existing clean models without timeline bloat. |
 | `skills/fusion-cad-cleanup/` | The dual-document cleanup and re-mastering workflow with 7-layer parity proof. |
 | `skills/fusion-cad-review/` | The independent, read-only sign-off review workflow for fresh subagents. |
 | `hooks/fusion-cad-guard.py` + `hooks.json` | The fail-closed pre-execution safety gate that blocks unsafe Fusion scripts and unauthorized saves. |
 
-Inside `skills/fusion-senior-cad/scripts/`, the Python engine is split into focused modules:
+Inside `skills/fusion-cad-design/scripts/`, the Python engine is split into focused modules:
 
 - **`cad_sdk.py`** — Main guarded modeling commands, tab locks, materials, holes, threads, session state, contact sheets, and sign-off bundles.
 - **`shape2d.py`** — Builds 2D sketch profiles (circles, slots, rounded rectangles, boolean cuts/unions) and compiles them into fully constrained Fusion sketches.
@@ -197,7 +197,7 @@ Inside `skills/fusion-senior-cad/scripts/`, the Python engine is split into focu
 
    ```bash
    mkdir -p ~/.cursor/skills ~/.cursor/hooks
-   ln -s "$(pwd)/skills/fusion-senior-cad" ~/.cursor/skills/fusion-senior-cad
+   ln -s "$(pwd)/skills/fusion-cad-design" ~/.cursor/skills/fusion-cad-design
    ln -s "$(pwd)/skills/fusion-cad-edit" ~/.cursor/skills/fusion-cad-edit
    ln -s "$(pwd)/skills/fusion-cad-cleanup" ~/.cursor/skills/fusion-cad-cleanup
    ln -s "$(pwd)/skills/fusion-cad-review" ~/.cursor/skills/fusion-cad-review
@@ -223,7 +223,7 @@ If you ever want to disable the safety hook temporarily without uninstalling it,
 All **120** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, 2D profile math, CoreGraphics heatmap rendering, and doc-to-code signature contracts:
 
 ```bash
-python3 -m unittest discover -s skills/fusion-senior-cad/tests -v
+python3 -m unittest discover -s skills/fusion-cad-design/tests -v
 ```
 
 ## Notes and limits

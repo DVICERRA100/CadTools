@@ -1,5 +1,5 @@
 ---
-name: fusion-senior-cad
+name: fusion-cad-design
 description: Designs NEW parametric mechanical parts and functional assemblies from scratch in Autodesk Fusion using Principal-Engineer CAD architecture, code-enforced modeling verbs (`cad_sdk.py`), process-aware DFM guards, and automated verification. Use when creating a new CAD model, actuator, linkage, mechanism, enclosure, gear, bracket, or subsystem in Autodesk Fusion. Do NOT use for targeted edits to existing features/dimensions (`fusion-cad-edit`), whole-file cleanup/re-mastering (`fusion-cad-cleanup`), or read-only audits (`fusion-cad-review`).
 ---
 
@@ -53,7 +53,7 @@ Never lump all fillets and chamfers into one blind "last" bucket—distinguish p
 
 ## 4. Transactional Build-and-Verify Loop (Code-Enforced)
 
-Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-senior-cad/scripts`, plain `import cad_sdk as sdk` — skip `importlib.reload(sdk)` unless editing `cad_sdk.py` itself so in-process `CoreGraphics` & `DesignBrief` caches stay warm). Never bypass `sdk.*` verbs—the `fusion-cad-guard` hook blocks raw `filletFeatures.add`, `chamferFeatures.add`, `offsetFacesFeatures`, `deleteFaceFeatures`, `snapshots.add`, `copyPasteBodies`, `sketch.offset`, `ValueInput.createByReal`, `isFixed = True`, unsanctioned saves, and missing `assert_active_document` / `sdk.stage`.
+Import `cad_sdk as sdk` from disk (`~/.cursor/skills/fusion-cad-design/scripts`, plain `import cad_sdk as sdk` — skip `importlib.reload(sdk)` unless editing `cad_sdk.py` itself so in-process `CoreGraphics` & `DesignBrief` caches stay warm). Never bypass `sdk.*` verbs—the `fusion-cad-guard` hook blocks raw `filletFeatures.add`, `chamferFeatures.add`, `offsetFacesFeatures`, `deleteFaceFeatures`, `snapshots.add`, `copyPasteBodies`, `sketch.offset`, `ValueInput.createByReal`, `isFixed = True`, unsanctioned saves, and missing `assert_active_document` / `sdk.stage`.
 
 - **Turn-1 Parallel Bootstrap:** On Turn 1, run Stage 0 read-only inspect **in parallel** with `Read(reference.md)` and `Read(standards.md, offset=..., limit=...)` for **ONLY** the declared manufacturing process(es) (+ `L82–100` for assemblies; never read full `standards.md`, `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds — `reference.md` is the authoritative API contract).
 - **File-Backed Job Scripts, Compact JSON & Session State:** For mutating scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries (never re-send the full script), and execute via the fail-closed 3-line loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Always emit tool output via `print(json.dumps(res, separators=(",", ":")))`. Persist milestones with `sdk.save_session_state(CID, up_axis=..., params=..., completed_parts=..., last_clean_fingerprint=...)` and re-hydrate after compaction in 1 line: `st = sdk.load_session_state(CID) or {}`.

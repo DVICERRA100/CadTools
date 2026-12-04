@@ -1,7 +1,7 @@
 """
 cad_parity.py — Shared 7-Layer CAD Parity, Forensic Extraction & 30 ms Visual Diff Engine.
 
-Shared by `fusion-cad-cleanup`, `fusion-senior-cad`, and `fusion-cad-review` (one single engine!).
+Shared by `fusion-cad-cleanup`, `fusion-cad-design`, and `fusion-cad-review` (one single engine!).
 Runs 100% read-only inside Autodesk Fusion (`readOnly: true`) using native ASM `.smt` snapshots,
 `TemporaryBRepManager` bidirectional Boolean XOR, Dual-Metric Hydraulic-Thickness Sliver Filtering
 (`t_eff = 2·V/A`), Vertex/Edge-Midpoint Bidirectional Hausdorff (`<= 0.05 mm`), and zero-pip

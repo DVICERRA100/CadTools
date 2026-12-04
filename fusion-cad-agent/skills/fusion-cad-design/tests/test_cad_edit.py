@@ -391,8 +391,8 @@ class TestCadEditRuntimeVerbs(unittest.TestCase):
     def test_four_skills_have_mutually_exclusive_routing_descriptions(self):
         skills_root = os.path.abspath(os.path.join(_helpers.SKILL_DIR, ".."))
         expected = {
-            "fusion-senior-cad": ("Do NOT use", "fusion-cad-edit"),
-            "fusion-cad-edit": ("Do NOT use", "fusion-senior-cad"),
+            "fusion-cad-design": ("Do NOT use", "fusion-cad-edit"),
+            "fusion-cad-edit": ("Do NOT use", "fusion-cad-design"),
             "fusion-cad-cleanup": ("Do NOT use", "fusion-cad-edit"),
             "fusion-cad-review": ("Do NOT use", "fusion-cad-edit"),
         }

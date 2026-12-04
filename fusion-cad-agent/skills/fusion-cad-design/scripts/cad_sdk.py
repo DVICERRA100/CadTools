@@ -9,7 +9,7 @@ closed-loop kinematic rigging, 5-pose sweeps, and 4-invariant parameter stress t
 Import from disk inside Fusion scripts (never paste drifting copies):
 
     import sys, os
-    p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
+    p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
     if p not in sys.path:
         sys.path.insert(0, p)
     import cad_sdk as sdk  # skip importlib.reload unless editing cad_sdk.py itself

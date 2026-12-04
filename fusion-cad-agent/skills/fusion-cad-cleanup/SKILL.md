@@ -1,13 +1,13 @@
 ---
 name: fusion-cad-cleanup
-description: Cleans up, refactors, or re-masters a messy/prototype Autodesk Fusion CAD file and its entire design history into a clean, fully parametric, properly grouped assembly with mathematically and visually proven final CAD parity (7-layer ASM B-Rep XOR + Hausdorff + COTS/clearance/thread/kinematic verification + pixel-locked difference triptych). Use when the user asks to clean up a dirty Fusion file, fix CAD history/timeline hygiene, convert a prototype or STEP/Direct model into a clean parametric assembly, or re-master a Fusion design while preserving exact geometry. Do NOT use for targeted edits to an already-clean parametric feature (`fusion-cad-edit`), greenfield builds (`fusion-senior-cad`), or read-only reviews (`fusion-cad-review`).
+description: Cleans up, refactors, or re-masters a messy/prototype Autodesk Fusion CAD file and its entire design history into a clean, fully parametric, properly grouped assembly with mathematically and visually proven final CAD parity (7-layer ASM B-Rep XOR + Hausdorff + COTS/clearance/thread/kinematic verification + pixel-locked difference triptych). Use when the user asks to clean up a dirty Fusion file, fix CAD history/timeline hygiene, convert a prototype or STEP/Direct model into a clean parametric assembly, or re-master a Fusion design while preserving exact geometry. Do NOT use for targeted edits to an already-clean parametric feature (`fusion-cad-edit`), greenfield builds (`fusion-cad-design`), or read-only reviews (`fusion-cad-review`).
 ---
 
 # Fusion CAD Cleanup & Re-Mastering (R&D Parity Engine)
 
 Turn a messy prototype Autodesk Fusion file into a clean, fully parametric, collapsed-timeline, Principal-Engineer assembly with **mathematically and visually proven final CAD parity** — without breaking fast R&D iteration and without ever mutating the user's original Dirty file.
 
-**Shared Engine (Single Source of Truth):** This skill shares `~/.cursor/skills/fusion-senior-cad/scripts/` (`cad_sdk.py`, `cad_parity.py`, `audit_design.py`, `shape2d.py`) and the `fusion-cad-guard.py` hook. **NEVER** duplicate engine code, **NEVER** copy-paste raw B-Reps (`baseFeatures.add` / `TemporaryBRepManager` / STEP re-import) into a clean rebuild, and **NEVER** mutate, save, or close the original Dirty document.
+**Shared Engine (Single Source of Truth):** This skill shares `~/.cursor/skills/fusion-cad-design/scripts/` (`cad_sdk.py`, `cad_parity.py`, `audit_design.py`, `shape2d.py`) and the `fusion-cad-guard.py` hook. **NEVER** duplicate engine code, **NEVER** copy-paste raw B-Reps (`baseFeatures.add` / `TemporaryBRepManager` / STEP re-import) into a clean rebuild, and **NEVER** mutate, save, or close the original Dirty document.
 
 ## Hard Isolation & Anti-Cheat Invariants
 
@@ -20,12 +20,12 @@ Turn a messy prototype Autodesk Fusion file into a clean, fully parametric, coll
 
 ## Phase 0 — Turn-1 Parallel Forensic Extraction + Build-Ready Blueprints (`readOnly: true`)
 
-On Turn 1, run **ONE** `fusion_mcp_execute(..., readOnly=True)` script on the open Dirty document **in parallel** with `Read(../fusion-senior-cad/reference.md)` + `Read(../fusion-senior-cad/reference-cleanup.md)` (do **not** `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds — `reference.md` + `reference-cleanup.md` are the authoritative API contract!):
+On Turn 1, run **ONE** `fusion_mcp_execute(..., readOnly=True)` script on the open Dirty document **in parallel** with `Read(../fusion-cad-design/reference.md)` + `Read(../fusion-cad-design/reference-cleanup.md)` (do **not** `Read` `cad_sdk.py`, `cad_parity.py`, or `audit_design.py` during builds — `reference.md` + `reference-cleanup.md` are the authoritative API contract!):
 
 ```python
 import sys, os, json
 import adsk.core, adsk.fusion
-p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
+p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
 if p not in sys.path:
     sys.path.insert(0, p)
 import cad_parity as cp
@@ -69,7 +69,7 @@ Present one concise confirmation (use `AskQuestion` when discrete choices apply)
 
 ## Phase 2 — Fast 1-Call-Per-Part Rebuild (`cad_sdk.py` + `cad_compiler.py`)
 
-Work **only** in the Clean document inside `with sdk.cleanup_stage(CLEAN_CID, DIRTY_CID):`. **Do NOT read `fusion-senior-cad/SKILL.md` or `standards.md` during cleanup unless fixing a user-approved Bucket-2 DFM item.** For mutating scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries, and invoke via the fail-closed 3-line loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Persist compact state after milestones via `sdk.save_session_state(CLEAN_CID, ...)` and re-hydrate in 1 line (`st = sdk.load_session_state(CLEAN_CID) or {}`).
+Work **only** in the Clean document inside `with sdk.cleanup_stage(CLEAN_CID, DIRTY_CID):`. **Do NOT read `fusion-cad-design/SKILL.md` or `standards.md` during cleanup unless fixing a user-approved Bucket-2 DFM item.** For mutating scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries, and invoke via the fail-closed 3-line loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Persist compact state after milestones via `sdk.save_session_state(CLEAN_CID, ...)` and re-hydrate in 1 line (`st = sdk.load_session_state(CLEAN_CID) or {}`).
 1. **Stage 0 + Base Hardware & Datums (1–2 calls):** Record `CLEAN_CID`, call `sdk.declare_brief(design, brief)` (including `"strict_1to1_overrides"` for preserved Bucket-2 R&D geometry), `sdk.ensure_user_params(design, {...})`, replay base linked COTS via **`sdk.rehydrate_cots_manifest(root, packet["cots_manifest"], ...)`** (NEVER raw `occurrences.addExistingComponent`!), and create `Master Datums`.
 2. **1-Call Atomic Part-by-Part Loop (`<Part Name>`):** `Read()` each part's minified 2D `(u, v)` digest (`part_blueprints/<idx>_<slug>.digest.json`) — or call **`cp.inspect_part_blueprints(spec_packet_path)`** once for batch extraction — instead of reading raw 25–90 KB `part_blueprints/*.json` (only fall back to raw `.json` for splines/freeform). Compile **1 part per MCP call** using **`sdk.compile_part(root, spec, packet_path=spec_packet_path, verify=True, waived_regions=[...])`** (or batch multiple parts with `sdk.compile_parts(...)` / `with sdk.checkpoint(design, op_name):` + inline `sdk.verify_part_gate()` at the tail of the SAME build script — zero separate `readOnly` parity round-trips!):
    - Use **`sdk.Loop2D` / `sdk.RoundedRect` / `sdk.RoundedPoly`**, **`sdk.add_tapped_holes()` / `sdk.add_thread()`**, and **`sdk.assign_material(..., fallback_base=..., density_g_cm3=..., strict=True)`** inside every part — never defer materials or threads!
@@ -88,7 +88,7 @@ Run **ONE** `fusion_mcp_execute(..., readOnly=False)` call executing **`sdk.full
 ```python
 import sys, os, json
 import adsk.core, adsk.fusion
-p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
+p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
 if p not in sys.path:
     sys.path.insert(0, p)
 import cad_sdk as sdk

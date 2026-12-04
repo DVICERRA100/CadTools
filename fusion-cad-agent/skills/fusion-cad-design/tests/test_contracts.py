@@ -91,7 +91,7 @@ class TestToolchainContracts(unittest.TestCase):
             _helpers.REFERENCE_MD,
             _helpers.REFERENCE_CLEANUP_MD,
             _helpers.REFERENCE_EDIT_MD,
-            os.path.join(skills_root, "fusion-senior-cad", "SKILL.md"),
+            os.path.join(skills_root, "fusion-cad-design", "SKILL.md"),
             os.path.join(skills_root, "fusion-cad-cleanup", "SKILL.md"),
             os.path.join(skills_root, "fusion-cad-edit", "SKILL.md"),
             os.path.join(skills_root, "fusion-cad-review", "SKILL.md"),

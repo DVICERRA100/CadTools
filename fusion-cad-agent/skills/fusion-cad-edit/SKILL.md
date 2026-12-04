@@ -1,6 +1,6 @@
 ---
 name: fusion-cad-edit
-description: Performs surgical, zero-bloat edits to specific timeline features, dimensions, extrusions, holes, fillets, sketches, or parameters in an existing parametric Autodesk Fusion model while auditing and propagating mating-component stack-up. Use when the user asks to modify, thicken, resize, move, or update an existing feature or dimension (e.g. "change heatspreader thickness", "make fillet R5", "move M3 holes by 2 mm", "update parameter") on an already-modeled Fusion design. Do NOT use for greenfield creation of new parts/assemblies (`fusion-senior-cad`), whole-file re-mastering (`fusion-cad-cleanup`), or read-only audits (`fusion-cad-review`).
+description: Performs surgical, zero-bloat edits to specific timeline features, dimensions, extrusions, holes, fillets, sketches, or parameters in an existing parametric Autodesk Fusion model while auditing and propagating mating-component stack-up. Use when the user asks to modify, thicken, resize, move, or update an existing feature or dimension (e.g. "change heatspreader thickness", "make fillet R5", "move M3 holes by 2 mm", "update parameter") on an already-modeled Fusion design. Do NOT use for greenfield creation of new parts/assemblies (`fusion-cad-design`), whole-file re-mastering (`fusion-cad-cleanup`), or read-only audits (`fusion-cad-review`).
 ---
 
 # Fusion CAD Surgical Timeline Edit
@@ -9,7 +9,7 @@ Edit an existing parametric Autodesk Fusion design **at its upstream source feat
 
 **Do NOT read `reference.md`, `reference-edit.md`, or `standards.md` for Tier-1 parameter edits — this file contains the complete Tier-1 API.**
 
-**Shared Engine (Single Source of Truth):** Import `cad_sdk as sdk` from `~/.cursor/skills/fusion-senior-cad/scripts` (never paste engine code; for Tier-2/3 edits, read [../fusion-senior-cad/reference-edit.md](../fusion-senior-cad/reference-edit.md), and core geometry verbs in [../fusion-senior-cad/reference.md](../fusion-senior-cad/reference.md)). All mutating edits run inside `with sdk.stage(SESSION_CREATION_ID):` so tab-safety and `fusion-cad-guard.py` AST invariants stay active. For Tier-2/3 scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries, and execute via the 3-line `runpy.run_path` loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Re-hydrate session state after compaction with `st = sdk.load_session_state(CID) or {}`.
+**Shared Engine (Single Source of Truth):** Import `cad_sdk as sdk` from `~/.cursor/skills/fusion-cad-design/scripts` (never paste engine code; for Tier-2/3 edits, read [../fusion-cad-design/reference-edit.md](../fusion-cad-design/reference-edit.md), and core geometry verbs in [../fusion-cad-design/reference.md](../fusion-cad-design/reference.md)). All mutating edits run inside `with sdk.stage(SESSION_CREATION_ID):` so tab-safety and `fusion-cad-guard.py` AST invariants stay active. For Tier-2/3 scripts `> ~40 lines`, `Write` to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace` on retries, and execute via the 3-line `runpy.run_path` loader (`import runpy` / `def run(_context: str):` / `    runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](_context)`). Re-hydrate session state after compaction with `st = sdk.load_session_state(CID) or {}`.
 
 ---
 
@@ -32,7 +32,7 @@ Run **1 read-only script** calling `sdk.inspect_edit_target(design, target, axis
 
 ```python
 import json, os, sys
-p = os.path.expanduser("~/.cursor/skills/fusion-senior-cad/scripts")
+p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
 if p not in sys.path:
     sys.path.insert(0, p)
 import cad_sdk as sdk
@@ -46,7 +46,7 @@ Read the returned graph carefully before mutating:
 1. **Blockers & Escalation:**
    - `DIRECT_MODELING_ONLY` or `BASE_FEATURE_NO_HISTORY` → there is no parametric extrusion to edit; tell the user and hand off to **`fusion-cad-cleanup`** if they want it re-mastered cleanly.
    - `CANNOT_EDIT_LINKED` → target is an externally linked COTS/subassembly (`isReferencedComponent`); edit its source document instead of breaking the link silently.
-   - If the user asks to design a whole new subsystem/mechanism → hand off to **`fusion-senior-cad`**.
+   - If the user asks to design a whole new subsystem/mechanism → hand off to **`fusion-cad-design`**.
 2. **Ownership & Shared Parameters (`plan_parameter_edit`):**
    - **Shared `Component` instances (`occurrence_count > 1`):** Editing 1 feature updates *all* instances automatically. Confirm if the user meant only one instance (which requires decoupling).
    - **Preserve `fx` formulas:** If the feature is driven by a `UserParameter` exclusively owned by the target(s), edit that `UserParameter` — NEVER overwrite the model parameter with a hardcoded literal! If a `UserParameter` has `other_dependents` outside the target(s), ask or decouple deliberately.

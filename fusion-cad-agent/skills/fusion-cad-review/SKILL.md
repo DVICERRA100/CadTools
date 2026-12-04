@@ -1,6 +1,6 @@
 ---
 name: fusion-cad-review
-description: Performs an independent, adversarial read-only Principal-Engineer mechanical and CAD hygiene sign-off audit on an active Autodesk Fusion design. Use when reviewing a completed CAD model, verifying printability or machinability, checking interferences, clearances, kinematics, and load paths, or running a final sign-off gate before manufacturing. Do NOT use when the user asks to create (`fusion-senior-cad`), edit (`fusion-cad-edit`), or clean up/re-master (`fusion-cad-cleanup`) geometry.
+description: Performs an independent, adversarial read-only Principal-Engineer mechanical and CAD hygiene sign-off audit on an active Autodesk Fusion design. Use when reviewing a completed CAD model, verifying printability or machinability, checking interferences, clearances, kinematics, and load paths, or running a final sign-off gate before manufacturing. Do NOT use when the user asks to create (`fusion-cad-design`), edit (`fusion-cad-edit`), or clean up/re-master (`fusion-cad-cleanup`) geometry.
 ---
 
 # Fusion CAD Review (Independent Principal-Engineer Sign-Off Gate)
@@ -19,11 +19,11 @@ Conduct an independent, adversarial review of the active Autodesk Fusion model. 
   2. **Optional Turn 2 (Hard Budget: `<= 2` targeted `readOnly: true` spot-checks):** ONLY probe an actual suspicion (e.g., live `clean_fingerprint` freshness or one undeclared gap/tool-access line). **FORBIDDEN:** Do NOT re-run full `audit_design.py`, re-iterate fasteners already in `verified_hardware_fits_count`, or re-measure proven `clearance_checks`.
   3. **Issue Final Verdict (`PASS (CLEAN)` or `FAIL`).**
 - **Scoped Round-2 Delta Review (after a `FAIL`):** Confirm `clean_fingerprint` updated, re-read only updated images, and verify only remediated items (**≤ 1 min, 0–1 MCP calls**).
-- **Standalone Mode (no fresh evidence bundle):** Run `../fusion-senior-cad/scripts/audit_design.py` (`readOnly: true`) + `fusion_mcp_read(queryType="screenshot")` on key angles, probe critical undeclared clearances (`measureMinimumDistance`), and read ONLY the relevant process section of `../fusion-senior-cad/standards.md` (`Gate L17–21 | FDM L25–39 | CNC L43–53 | SLS/SLA L57–61 | Sheet Metal L65–70 | Molding L74–78 | Bearings/Bolts L82–91 | Stack/Kinematics L95–100`).
+- **Standalone Mode (no fresh evidence bundle):** Run `../fusion-cad-design/scripts/audit_design.py` (`readOnly: true`) + `fusion_mcp_read(queryType="screenshot")` on key angles, probe critical undeclared clearances (`measureMinimumDistance`), and read ONLY the relevant process section of `../fusion-cad-design/standards.md` (`Gate L17–21 | FDM L25–39 | CNC L43–53 | SLS/SLA L57–61 | Sheet Metal L65–70 | Molding L74–78 | Bearings/Bolts L82–91 | Stack/Kinematics L95–100`).
 
 ## 1. Automated Audit Gate (`full_signoff_bundle` / `audit_design.py`)
 
-Rely directly on `full_signoff_bundle.fail_reasons` / `failures` (already harmonized with `fusion-senior-cad`) — **any non-empty entry blocks `PASS`**:
+Rely directly on `full_signoff_bundle.fail_reasons` / `failures` (already harmonized with `fusion-cad-design`) — **any non-empty entry blocks `PASS`**:
 - **CRITICAL / MAJOR (Auto-FAIL):** Any `fail_reasons` entry (unhealthy timeline nodes, solid/fastener-crash interferences, `brief_clearances` failures, banned direct edits/snapshots/`isFixed`, `suspicious_fit_candidates > 0`, unconstrained sketches, floating/unseated hardware, Rule-1 root bodies, slivers/surfaces, unwaived `FAIL` `dfm_findings`, missing `DesignBrief`/calibrated material/parametric `stress_test`, circular COTS drivers, or late Body→Component promotion). Never manually re-verify `verified_hardware_fits_count` unless a crash or missing thread is suspected.
 - **MINOR (Warn Only):** Naming polish, `offset_planes_per_comp > 3`, unused params, `imported_*`, parameterized offset faces (verify post-`Combine`/`SplitBody`), move/copy features, and `ADVISORY` / `waived_1to1` DFM notes.
 
