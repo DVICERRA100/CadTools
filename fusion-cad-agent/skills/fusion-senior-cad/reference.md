@@ -50,7 +50,7 @@ sdk.instance_component(parent_comp, existing_comp, transform=None) -> Occurrence
 sdk.assign_material(comp, material_names) -> Optional[str]  # accepts str OR list[str]
 sdk.insert_cots(parent_comp, data_file, transform=None, linked=True) -> Occurrence
 sdk.promote_body_to_component(body, name) -> Occurrence
-sdk.safe_group_timeline(design_or_tl, start_idx, end_idx, name)
+sdk.safe_group_timeline(design_or_tl, start_idx, end_idx, name, collapse=True)
 
 # Measurement & Deterministic Gates
 sdk.measure_cylinder_diameters(occ, min_mm=0.5, max_mm=200.0) -> list
@@ -129,7 +129,7 @@ sdk.verify_and_capture(design, out_path, up_axis=None, stress_deltas=None, sweep
 5. **`Sketch.referencePlane` raises on face-hosted sketches:** Throws `RuntimeError: 3 : referencePlane is a BRefFace` (Fusion's typo). Catch it and classify as `BRepFace`.
 6. **Rollback-gated properties:** Reading `SplitBodyFeature.splittingTool` or `ExtrudeFeature.participantBodies` at end-of-timeline raises `Didn't roll editing feature back.` Avoid in read-only audits.
 7. **Silent compute failures:** `.add()` on extrudes, holes, fillets, dimensions, and joints returns normally while leaving Warning (`1`) or Error (`2`) nodes (`No target body!`, `Failed to solve`). `AsBuiltJoint` and `RigidGroup` expose health on `.timelineObject.healthState` (`sdk.assert_healthy` handles both).
-8. **Timeline group traversal:** `Timeline.item(i)` does not flatten groups; `TimelineObject.index` throws inside groups; `TimelineGroups.add` throws `InternalValidationError : dcFeature` if a range contains an existing group. Always use `sdk.iter_timeline_leaves` and `sdk.safe_group_timeline`.
+8. **Timeline group traversal & expanded-group flattening:** `Timeline.item(i)` collapses collapsed groups into 1 slot, **but flattens expanded groups directly into `tl.item(i)`** while their children still report `item.parentGroup != None`. Never call `TimelineGroup.canReorder` (throws `Associated feature is invalid`); check `item.parentGroup` and always use `sdk.iter_timeline_leaves` and `sdk.safe_group_timeline(..., collapse=True)` (which rejects overlaps with both collapsed and expanded groups).
 9. **Closed planar 4-bar loops over-constrain in 3D:** 4× `Revolute` has Grübler 3D DOF = `-2` and can lock up from `1e-5 mm` drift. Use `sdk.rig_planar_loop` (`3× Revolute + 1× Cylindrical` on bore `BRepEdge`s).
 10. **Linked inserts vs. local inserts:** `addByInsert(..., True)` keeps timelines clean but requires the destination doc to be saved (`doc.dataFile is not None`). Local inserts (`False`) pull the entire source history and user parameters into your timeline.
 11. **`RigidGroup` on sub-assemblies with internal joints** throws `System will be over constrained`. Check `sdk.has_internal_joints(occ)` first and use a Rigid `Joint` to its grounded frame instead.

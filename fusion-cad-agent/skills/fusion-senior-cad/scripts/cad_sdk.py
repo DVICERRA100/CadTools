@@ -230,8 +230,9 @@ def begin_stage(design: adsk.fusion.Design) -> int:
 def rollback_stage(design: adsk.fusion.Design, marker: int) -> None:
     """Undo every timeline item created after `marker` without closing the document."""
     tl = design.timeline
-    tl.markerPosition = marker
-    tl.deleteAllAfterMarker()
+    if marker < tl.count:
+        tl.markerPosition = marker
+        tl.deleteAllAfterMarker()
     tl.moveToEnd()
 
 
@@ -2090,13 +2091,21 @@ def add_counterbored_holes(
 # Assembly, Hardware Ownership, Kinematics, Sweeps, & Stress Testing
 # ---------------------------------------------------------------------------
 
-def safe_group_timeline(design_or_tl, start_idx: int, end_idx: int, name: str):
+def safe_group_timeline(design_or_tl, start_idx: int, end_idx: int, name: str, collapse: bool = True):
     """Create a named GRP_ TimelineGroup over [start_idx, end_idx]; accepts Design or Timeline."""
     tl = design_or_tl.timeline if hasattr(design_or_tl, "timeline") else design_or_tl
     end_idx = min(end_idx, tl.markerPosition - 1)
     if end_idx < start_idx:
         return None
-    nested = [tl.item(i).name for i in range(start_idx, end_idx + 1) if tl.item(i).isGroup]
+    nested = []
+    for i in range(start_idx, end_idx + 1):
+        it = tl.item(i)
+        if it.isGroup:
+            nested.append(it.name)
+        else:
+            pg = getattr(it, "parentGroup", None)
+            if pg is not None:
+                nested.append(f"{it.name} (in expanded group '{pg.name}')")
     if nested:
         raise SequenceViolationError(
             f"Cannot create '{name}' over [{start_idx}, {end_idx}]: overlaps existing group(s) {nested}."
@@ -2105,6 +2114,11 @@ def safe_group_timeline(design_or_tl, start_idx: int, end_idx: int, name: str):
         return None
     g = tl.timelineGroups.add(start_idx, end_idx)
     g.name = name
+    if collapse:
+        try:
+            g.isCollapsed = True
+        except Exception:
+            pass
     return g
 
 

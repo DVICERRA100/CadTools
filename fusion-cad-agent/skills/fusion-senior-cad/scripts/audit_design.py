@@ -766,6 +766,7 @@ def build_concise_report(report: dict) -> dict:
         "clearance_checks": report.get("clearance_checks", []),
         "dfm_findings": report.get("dfm_findings", []),
         "unhealthy_features": report["unhealthy_features"][:15],
+        "ungrouped_timeline_items": report.get("ungrouped_timeline_items", [])[:15],
         "banned_features": report["banned_features"],
         "snapshots": report["snapshots"],
         "fixed_sketch_entities": cs.get("fixed_sketch_entities", [])[:15],
@@ -826,6 +827,7 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         "timeline_count": 0,
         "timeline_leaf_count": 0,
         "timeline_groups": 0,
+        "ungrouped_timeline_items": [],
         "imported_history_groups": {},
         "unhealthy_features": [],
         "imported_unhealthy_features": [],
@@ -969,6 +971,9 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
 
             if not in_custom_scope:
                 continue
+
+            if grp_name is None and getattr(item, "parentGroup", None) is None:
+                report["ungrouped_timeline_items"].append({"loc": loc, "name": item.name, "type": etype})
 
             feat_counts[etype] += 1
             if DEFAULT_NAME_RE.match(item.name or ""):
@@ -1114,6 +1119,12 @@ def audit(design, detailed: bool = False, interference_scope: str = "full") -> d
         _fail("timeline_health", n, 0,
               f"{n} unhealthy custom timeline item(s).",
               "Roll back or repair each Warning/Error timeline node before proceeding; use sdk.assert_healthy().")
+    if report["timeline_leaf_count"] >= 6 and report["ungrouped_timeline_items"]:
+        n = len(report["ungrouped_timeline_items"])
+        sample = [u["name"] for u in report["ungrouped_timeline_items"][:6]]
+        _fail("ungrouped_timeline", n, 0,
+              f"{n} ungrouped custom timeline item(s) left dangling outside GRP_* groups: {sample}.",
+              "Group all contiguous stage/component/joint features into collapsed GRP_* groups with sdk.safe_group_timeline(..., collapse=True) after every build or edit.")
     if report["banned_features"]:
         n = len(report["banned_features"])
         _fail("banned_direct_edits", n, 0,

@@ -37,6 +37,7 @@ Information flows strictly forward, wide and shallow—zero zig-zagging, zero `P
 
 - **Parent Stability Hierarchy:** Anchor ALL functional datums, bores, and bolt patterns to **Level 0/1 parents** (Origin, `SK_MASTER_*`, grounded COTS faces, un-blended primary faces—wide & shallow). Projecting a **Tier-1 macro-blended outer silhouette** (`R10–20` dogleg / `45°` ramp) and offsetting `-wall_t` is allowed strictly for **leaf constant-wall weight-relief pockets** (zero downstream functional datums). Never host functional sketches on blended/shelled faces.
 - **Hardware Ownership:** Permanently installed hardware (heat-set inserts, PEMs, pressed bushings/bearings, dowels) belongs **INSIDE its host component** (in `GRP_04..K`). Removable cross-part fasteners belong at the **parent assembly root** (`GRP_N`).
+- **Mandatory Timeline Grouping (Builds & Post-Edit Modifications):** Every completed build **and** every targeted edit/modification must group all newly created or modified features/joints into collapsed `GRP_*` timeline groups (`sdk.safe_group_timeline(..., collapse=True)`) before Stage 5 sign-off—never leave loose ungrouped features or joints dangling at the end of the timeline (`audit_design.py` fails `ungrouped_timeline` on designs with `>= 6` timeline leaves). Keep assembly joints grouped at the end after part features.
 
 ## 3. Process-Indexed Feature & Blend Order (Inside Every Part)
 

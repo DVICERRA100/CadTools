@@ -632,6 +632,49 @@ class TestRound2SpeedAndCorrectness(unittest.TestCase):
         finally:
             cad_sdk.adsk = orig_adsk
 
+    def test_safe_group_timeline_blocks_expanded_group_overlap_and_collapses(self):
+        class _FakeGrp:
+            def __init__(self, name):
+                self.name = name
+                self.isCollapsed = False
+
+        class _FakeItem:
+            def __init__(self, name, is_group=False, parent_group=None):
+                self.name = name
+                self.isGroup = is_group
+                self.parentGroup = parent_group
+
+        class _FakeGroups:
+            def __init__(self):
+                self.created = []
+            def add(self, s, e):
+                g = _FakeGrp("")
+                self.created.append((s, e, g))
+                return g
+
+        class _FakeTL:
+            def __init__(self, items):
+                self._items = items
+                self.markerPosition = len(items)
+                self.timelineGroups = _FakeGroups()
+            def item(self, i):
+                return self._items[i]
+
+        # 1. Expanded group child (parentGroup != None) MUST raise SequenceViolationError
+        existing = _FakeGrp("GRP_01_Existing")
+        tl_overlap = _FakeTL([
+            _FakeItem("F1", parent_group=existing),
+            _FakeItem("F2", parent_group=existing),
+        ])
+        with self.assertRaises(cad_sdk.SequenceViolationError):
+            cad_sdk.safe_group_timeline(tl_overlap, 0, 1, "GRP_DUP")
+
+        # 2. Clean ungrouped range succeeds and auto-collapses by default
+        tl_clean = _FakeTL([_FakeItem("Sk1"), _FakeItem("Ex1"), _FakeItem("Fl1")])
+        g = cad_sdk.safe_group_timeline(tl_clean, 0, 2, "GRP_02_Part")
+        self.assertEqual(g.name, "GRP_02_Part")
+        self.assertTrue(g.isCollapsed)
+
 
 if __name__ == "__main__":
     unittest.main()
