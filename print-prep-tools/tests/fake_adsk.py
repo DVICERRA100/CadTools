@@ -8,6 +8,7 @@ Behaviour copied from Fusion (Phase 0 measurements on V4 and scratch designs, Oc
 - writing an occurrence light bulb while an ancestor is hidden has no effect (forum-reported bug).
 """
 
+import collections
 import itertools
 import math
 import os
@@ -15,6 +16,11 @@ import sys
 import types
 
 WRITES = []
+IPC = collections.Counter()
+
+
+def reset_ipc():
+    IPC.clear()
 
 
 class _Base:
@@ -69,9 +75,10 @@ class TextCommandPalette(_Base):
 
 
 class FloatProperty(_Base):
-    def __init__(self, prop_id='', value=0.0):
+    def __init__(self, prop_id='', value=0.0, units=''):
         self.id = prop_id
         self.value = value
+        self.units = units
 
 
 core.DialogResults = types.SimpleNamespace(DialogOK=0, DialogCancel=1, DialogYes=2, DialogNo=3)
@@ -249,6 +256,7 @@ class Application:
         self.userInterface = FakeUI()
         self.documents = FList()
         self.materialLibraries = FList()
+        self.favoriteAppearances = _CountingFList('favoriteAppearances_scans')
         self.isOffLine = False
         self.activeProduct = None
         self.activeDocument = None
@@ -379,6 +387,16 @@ class FList(list):
         return next((x for x in self if getattr(x, 'id', None) == item_id), None)
 
 
+class _CountingFList(FList):
+    def __init__(self, counter_key, items=()):
+        super().__init__(items)
+        self._counter_key = counter_key
+
+    def itemByName(self, name):
+        IPC[self._counter_key] += 1
+        return super().itemByName(name)
+
+
 class DataFile:
     def __init__(self, did):
         self.id = did
@@ -407,9 +425,18 @@ class FakeAppearances(FList):
 
 
 class MaterialLibrary:
-    def __init__(self, name, appearance_names=()):
+    def __init__(self, name, appearance_names=(), fresh_proxies=False):
         self.name = name
-        self.appearances = FList(Appearance(n, owner_doc=None) for n in appearance_names)
+        self._appearance_names = list(appearance_names)
+        self._appearances = FList(Appearance(n, owner_doc=None) for n in appearance_names)
+        self.fresh_proxies = fresh_proxies
+
+    @property
+    def appearances(self):
+        IPC['materialLibraries_scans'] += 1
+        if self.fresh_proxies:
+            return FList(Appearance(n, owner_doc=None) for n in self._appearance_names)
+        return self._appearances
 
 
 class FakeTimeline:
@@ -500,27 +527,31 @@ class Doc:
 
 
 class Material:
-    def __init__(self, name, density=None):
+    def __init__(self, name, density=None, units=''):
         self.name = name
         self.materialProperties = FList()
         if density is not None:
-            self.materialProperties.append(FloatProperty('structural_Density', float(density)))
+            self.materialProperties.append(FloatProperty('structural_Density', float(density), units=units))
 
 
 _mats = {}
 
 
-def mat(name, density=None):
+def mat(name, density=None, units=None):
     m = _mats.get(name)
     if m is None:
-        m = Material(name, density=density)
+        m = Material(name, density=density, units='' if units is None else units)
         _mats[name] = m
-    elif density is not None:
+    elif density is not None or units is not None:
         prop = m.materialProperties.itemById('structural_Density')
         if prop:
-            prop.value = float(density)
-        else:
-            m.materialProperties.append(FloatProperty('structural_Density', float(density)))
+            if density is not None:
+                prop.value = float(density)
+            if units is not None:
+                prop.units = units
+        elif density is not None:
+            m.materialProperties.append(FloatProperty('structural_Density', float(density),
+                                                      units='' if units is None else units))
     return m
 
 
@@ -551,14 +582,26 @@ class NativeBody:
     assemblyContext = None
     isValid = True
 
-    def __init__(self, comp, name, material, is_solid=True, entity_token=None, mass_kg=None):
-        self.parentComponent, self.name, self.material = comp, name, mat(material)
+    def __init__(self, comp, name, material, is_solid=True, entity_token=None, mass_kg=None,
+                 bounding_box=None, center_of_mass=None):
+        self.parentComponent, self.name, self._material = comp, name, mat(material)
         self._on = True
         self.appearance = None
         self.mass_calls = 0
         self.isSolid = is_solid
         self.entityToken = entity_token
         self.mass_kg = mass_kg
+        self.boundingBox = bounding_box
+        self.center_of_mass = center_of_mass
+
+    @property
+    def material(self):
+        IPC['material_reads'] += 1
+        return self._material
+
+    @material.setter
+    def material(self, v):
+        self._material = v
 
     @property
     def isLightBulbOn(self):
@@ -575,7 +618,12 @@ class NativeBody:
 
     def getPhysicalProperties(self, _acc=0):
         self.mass_calls += 1
+        IPC['native_mass_calls'] += 1
         m = self.mass_kg if self.mass_kg is not None else 0.001 * len(self.name)
+        if self.center_of_mass is not None:
+            cm = self.center_of_mass
+            pt = cm if isinstance(cm, Point3D) else Point3D(*cm)
+            return types.SimpleNamespace(mass=m, centerOfMass=pt)
         return types.SimpleNamespace(mass=m)
 
 
@@ -593,6 +641,13 @@ class ProxyBody:
     entityToken = property(lambda s: s.nativeObject.entityToken)
 
     @property
+    def boundingBox(self):
+        per_occ = getattr(self.assemblyContext, 'body_bounding_boxes', None)
+        if per_occ and self.nativeObject.name in per_occ:
+            return per_occ[self.nativeObject.name]
+        return self.nativeObject.boundingBox
+
+    @property
     def isLightBulbOn(self):
         return self.nativeObject.isLightBulbOn
 
@@ -606,6 +661,7 @@ class ProxyBody:
                 and self.assemblyContext.isVisible)
 
     def getPhysicalProperties(self, acc=0):
+        IPC['proxy_mass_calls'] += 1
         return self.nativeObject.getPhysicalProperties(acc)
 
 
@@ -617,11 +673,17 @@ class Component:
         self.name, self.doc = name, doc
         self.id = comp_id if comp_id is not None else 'comp-{}'.format(next(_ids))
         self.parentDesign = types.SimpleNamespace(parentDocument=doc)
-        self.bRepBodies = FList(NativeBody(self, n, m) for n, m in bodies)
+        self._bRepBodies = FList(NativeBody(self, n, m) for n, m in bodies)
         self.occurrences = FList()
         self.defs = []
         self._folder = True
         self.broken = False
+
+    @property
+    def bRepBodies(self):
+        if self.broken:
+            raise RuntimeError('InternalValidationError : occ')
+        return self._bRepBodies
 
     def add(self, comp, n=1):
         self.defs += [comp] * n
@@ -645,11 +707,17 @@ class Occurrence:
         self.design, self.component, self.name, self.assemblyContext = design, comp, name, parent
         self.fullPathName = parent.fullPathName + '+' + name if parent else name
         self._on = True
-        self.childOccurrences = FList()
+        self._childOccurrences = FList()
         self.transform2 = Matrix3D.identity()
         self.boundingBox = None
+        self.body_bounding_boxes = {}
         self.nativeObject = None
         self.ignore_writes = False
+
+    @property
+    def childOccurrences(self):
+        IPC['occ_childOccurrences'] += 1
+        return self._childOccurrences
 
     @property
     def isLightBulbOn(self):
@@ -671,9 +739,10 @@ class Occurrence:
 
     @property
     def bRepBodies(self):
+        IPC['occ_bRepBodies'] += 1
         if self.component.broken:
             raise RuntimeError('InternalValidationError : occ')
-        return FList(ProxyBody(b, self) for b in self.component.bRepBodies)
+        return FList(ProxyBody(b, self) for b in self.component._bRepBodies)
 
     @property
     def isReferencedComponent(self):
@@ -713,7 +782,7 @@ class FakeDesign:
                 n[key] = n.get(key, 0) + 1
                 o = Occurrence(self, child, '{}:{}'.format(child.name, n[key]), parent)
                 out.append(o)
-                inst(child, o, o.childOccurrences)
+                inst(child, o, o._childOccurrences)
                 self.all.append(o)
         inst(self.rootComponent, None, self.rootComponent.occurrences)
         return self

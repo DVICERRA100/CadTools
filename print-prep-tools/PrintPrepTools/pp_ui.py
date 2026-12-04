@@ -4,8 +4,10 @@ import collections
 import contextlib
 import itertools
 import os
+import time
 import traceback
 
+import adsk
 import adsk.core
 import adsk.fusion
 
@@ -19,6 +21,7 @@ except ImportError:
 HERE = os.path.dirname(os.path.abspath(__file__))
 TITLE = 'Print Prep Tools'
 PROGRESS_MIN = 150
+DOEVENTS_INTERVAL = 0.15
 
 APP = adsk.core.Application.get()
 UI = APP.userInterface
@@ -157,6 +160,16 @@ def busy(cmd):
     return STATE['busy']
 
 
+def safe_hide(prog):
+    """Hide a progress dialog without ever masking an exception from the try block."""
+    if prog is None:
+        return
+    try:
+        prog.hide()
+    except Exception:
+        pass
+
+
 def progress_dialog(title, total):
     prog = UI.createProgressDialog()
     prog.isCancelButtonShown = True
@@ -164,12 +177,17 @@ def progress_dialog(title, total):
     return prog
 
 
-def ticker(prog, label=''):
+def ticker(prog, label='', interval=DOEVENTS_INTERVAL):
+    last = [time.perf_counter() - interval]
+
     def tick(i, total_or_label=None):
         prog.progressValue = i
         if label and isinstance(total_or_label, str):
             prog.message = label + ' %v of %m: ' + total_or_label
-        adsk.doEvents()
+        now = time.perf_counter()
+        if now - last[0] >= interval:
+            adsk.doEvents()
+            last[0] = now
         return not prog.wasCancelled
     return tick
 
@@ -182,7 +200,7 @@ def run_changes(changes, what):
     try:
         return vis.apply(changes, ticker(prog))
     finally:
-        prog.hide()
+        safe_hide(prog)
 
 
 def icon_folder(cmd_id, on=None):

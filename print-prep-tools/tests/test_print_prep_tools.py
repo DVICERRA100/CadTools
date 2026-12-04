@@ -3,9 +3,15 @@
     python3 -m unittest discover -s tests -v
 """
 
+import ast
+import builtins
+import contextlib
+import glob
 import json
+import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1265,6 +1271,707 @@ class SelfTestHardeningTest(unittest.TestCase):
         self.assertEqual(st.PROBE_HANDLERS, [])
         tm.join(timeout=1.0)
         self.assertFalse(tm.is_alive())
+
+
+def _find_undefined_globals(path):
+    """Lightweight lexical-scope AST analyzer checking for undefined free/global names."""
+    with open(path, encoding='utf-8') as f:
+        tree = ast.parse(f.read(), filename=path)
+
+    builtin_names = set(dir(builtins)) | {'__file__', '__name__', '__package__', '__doc__', '__spec__'}
+    undefined = []
+
+    def bound_in_target(target, out):
+        if isinstance(target, ast.Name):
+            out.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                bound_in_target(elt, out)
+        elif isinstance(target, ast.Starred):
+            bound_in_target(target.value, out)
+
+    def collect_scope_defs(stmts):
+        defs = set()
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defs.add(node.name)
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    defs.add(a.asname or a.name.split('.')[0])
+            elif isinstance(node, ast.ImportFrom):
+                for a in node.names:
+                    if a.name != '*':
+                        defs.add(a.asname or a.name)
+            elif isinstance(node, ast.Assign):
+                for t in node.targets:
+                    bound_in_target(t, defs)
+            elif isinstance(node, ast.AnnAssign):
+                bound_in_target(node.target, defs)
+            elif isinstance(node, ast.AugAssign):
+                bound_in_target(node.target, defs)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                bound_in_target(node.target, defs)
+                defs |= collect_scope_defs(node.body) | collect_scope_defs(node.orelse)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None:
+                        bound_in_target(item.optional_vars, defs)
+                defs |= collect_scope_defs(node.body)
+            elif isinstance(node, ast.If):
+                defs |= collect_scope_defs(node.body) | collect_scope_defs(node.orelse)
+            elif isinstance(node, ast.While):
+                defs |= collect_scope_defs(node.body) | collect_scope_defs(node.orelse)
+            elif isinstance(node, ast.Try):
+                defs |= collect_scope_defs(node.body) | collect_scope_defs(node.orelse) | collect_scope_defs(node.finalbody)
+                for h in node.handlers:
+                    if h.name:
+                        defs.add(h.name)
+                    defs |= collect_scope_defs(h.body)
+            elif hasattr(ast, 'TryStar') and isinstance(node, ast.TryStar):
+                defs |= collect_scope_defs(node.body) | collect_scope_defs(node.orelse) | collect_scope_defs(node.finalbody)
+                for h in node.handlers:
+                    if h.name:
+                        defs.add(h.name)
+                    defs |= collect_scope_defs(h.body)
+            elif isinstance(node, ast.NamedExpr):
+                bound_in_target(node.target, defs)
+        return defs
+
+    def collect_walrus(node, out):
+        for child in ast.walk(node):
+            if isinstance(child, ast.NamedExpr):
+                bound_in_target(child.target, out)
+
+    def check_expr(node, env):
+        if node is None:
+            return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in env:
+                undefined.append((node.lineno, node.id))
+            return
+        if isinstance(node, ast.Lambda):
+            args = {a.arg for a in (list(node.args.posonlyargs) + list(node.args.args)
+                                    + list(node.args.kwonlyargs))}
+            if node.args.vararg:
+                args.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                args.add(node.args.kwarg.arg)
+            for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x is not None]:
+                check_expr(d, env)
+            check_expr(node.body, env | args)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            cur = set(env)
+            for gen in node.generators:
+                check_expr(gen.iter, cur)
+                bound_in_target(gen.target, cur)
+                for cond in gen.ifs:
+                    check_expr(cond, cur)
+            if isinstance(node, ast.DictComp):
+                check_expr(node.key, cur)
+                check_expr(node.value, cur)
+            else:
+                check_expr(node.elt, cur)
+            return
+        if isinstance(node, ast.NamedExpr):
+            check_expr(node.value, env)
+            return
+        for child in ast.iter_child_nodes(node):
+            check_expr(child, env)
+
+    def check_block(stmts, env):
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    check_expr(dec, env)
+                for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x is not None]:
+                    check_expr(d, env)
+                args = {a.arg for a in (list(node.args.posonlyargs) + list(node.args.args)
+                                        + list(node.args.kwonlyargs))}
+                if node.args.vararg:
+                    args.add(node.args.vararg.arg)
+                if node.args.kwarg:
+                    args.add(node.args.kwarg.arg)
+                local_defs = collect_scope_defs(node.body)
+                for s in node.body:
+                    collect_walrus(s, local_defs)
+                check_block(node.body, env | args | local_defs)
+            elif isinstance(node, ast.ClassDef):
+                for dec in node.decorator_list:
+                    check_expr(dec, env)
+                for b in node.bases:
+                    check_expr(b, env)
+                for kw in node.keywords:
+                    check_expr(kw.value, env)
+                cls_defs = collect_scope_defs(node.body)
+                check_block(node.body, env | cls_defs)
+            elif isinstance(node, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            elif isinstance(node, ast.If):
+                check_expr(node.test, env)
+                check_block(node.body, env)
+                check_block(node.orelse, env)
+            elif isinstance(node, ast.While):
+                check_expr(node.test, env)
+                check_block(node.body, env)
+                check_block(node.orelse, env)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                check_expr(node.iter, env)
+                check_block(node.body, env)
+                check_block(node.orelse, env)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    check_expr(item.context_expr, env)
+                check_block(node.body, env)
+            elif isinstance(node, ast.Try):
+                check_block(node.body, env)
+                for h in node.handlers:
+                    check_expr(h.type, env)
+                    h_env = env | ({h.name} if h.name else set())
+                    check_block(h.body, h_env)
+                check_block(node.orelse, env)
+                check_block(node.finalbody, env)
+            else:
+                check_expr(node, env)
+
+    mod_defs = collect_scope_defs(tree.body)
+    for s in tree.body:
+        collect_walrus(s, mod_defs)
+    check_block(tree.body, builtin_names | mod_defs)
+    return undefined
+
+
+class OverhaulAuditTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._data_dir = core.data_dir
+        core.data_dir = lambda *p: os.path.join(self.tmp, *p)
+        iso.MEMORY.clear()
+        ph.SHOWN.clear()
+        pw.EVENT.clear()
+        ui.UI.messages.clear()
+        app = F.Application.get()
+        app.documents.clear()
+        app.materialLibraries.clear()
+        app.favoriteAppearances.clear()
+        app.isOffLine = False
+        F.reset_ipc()
+
+    def tearDown(self):
+        core.data_dir = self._data_dir
+        iso.MEMORY.clear()
+        ph.SHOWN.clear()
+        pw.EVENT.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def _assert_no_warnings(self):
+        records = []
+
+        class _Cap(logging.Handler):
+            def emit(self, record):
+                if record.levelno >= logging.WARNING:
+                    records.append(record.getMessage())
+
+        logger = logging.getLogger('PrintPrepTools')
+        h = _Cap()
+        logger.addHandler(h)
+        try:
+            yield
+        finally:
+            logger.removeHandler(h)
+        self.assertEqual(records, [], 'Unexpected warnings: {}'.format(records))
+
+    # ---- Static AST & shipped config.json checks ----
+
+    def test_ast_no_undefined_globals_across_all_addon_modules(self):
+        pkg_dir = os.path.join(os.path.dirname(HERE), 'PrintPrepTools')
+        py_files = sorted(glob.glob(os.path.join(pkg_dir, '*.py')))
+        self.assertGreaterEqual(len(py_files), 10)
+        for p in py_files:
+            undef = _find_undefined_globals(p)
+            self.assertEqual(undef, [], 'Undefined names in {}: {}'.format(os.path.basename(p), undef))
+
+    def test_shipped_config_json_loads_with_zero_warnings(self):
+        cfg_path = os.path.join(os.path.dirname(HERE), 'PrintPrepTools', 'config.json')
+        self.assertTrue(os.path.isfile(cfg_path))
+        with self._assert_no_warnings():
+            cfg = core.load_config(cfg_path)
+        self.assertEqual(cfg['schema'], 3)
+        self.assertTrue(cfg['printed_materials'])
+        self.assertIsInstance(cfg['features'], dict)
+
+    # ---- Finding 1: Top-down COTS-pruned & component-cached Scan ----
+
+    def test_scan_caches_components_and_prunes_repeated_cots_subtrees(self):
+        home, cots_doc = F.Doc('Robot'), F.Doc('COTS_Pack')
+        d = F.FakeDesign(home)
+        bolt = F.Component('M3_Bolt', cots_doc, [('BoltBody', 'Steel')])
+        washer = F.Component('M3_Washer', cots_doc, [('WasherBody', 'Steel')])
+        motor = F.Component('Motor_Assy', cots_doc, [('Stator', 'Copper')])
+        motor.add(bolt, 6)
+        motor.add(washer, 6)
+        # 12 repeated motor sub-assemblies (12 * 13 = 156 COTS occurrences)
+        d.rootComponent.add(motor, 12)
+        # Plus 2 printed brackets
+        bracket = F.Component('PrintedBracket', home, [('Body1', PA6)])
+        d.rootComponent.add(bracket, 2)
+        d.build()
+
+        F.reset_ipc()
+        scan = core.Scan(d, CFG, include_placeholders=False)
+        self.assertEqual(len(scan.printed), 2)
+        self.assertEqual(scan.placeholders, [])
+        self.assertEqual(scan.count, 12 * 13 + 2)
+        # Proxies created ONLY for the 2 matching printed occurrences, NEVER for the 156 COTS occurrences!
+        self.assertEqual(F.IPC['occ_bRepBodies'], 2)
+        # Material read once per unique component definition (4 definitions: Motor, Bolt, Washer, Bracket), not 158!
+        self.assertEqual(F.IPC['material_reads'], 4)
+        # Motor subtree walked ONCE on first instance, pruned in O(1) on the remaining 11 instances!
+        self.assertLess(F.IPC['occ_childOccurrences'], 20)
+
+    def test_scan_include_flags_skip_unused_work_and_fallback_without_occurrences(self):
+        home = F.Doc('FlagTest')
+        d = F.FakeDesign(home)
+        d.rootComponent.add(F.Component('P', home, [('Camera_FOV_Shroud', PA6)]))
+        d.rootComponent.add(F.Component('Ref', home, [('FOV_cone', 'Massless Optical Reference')]))
+        d.build()
+
+        bad_rx_cfg = json.loads(json.dumps(CFG))
+        bad_rx_cfg['placeholder']['name_patterns'] = ['[invalid(regex']
+        # include_placeholders=False must not even compile placeholder regexes (no warning logged)
+        with self._assert_no_warnings():
+            s_only_p = core.Scan(d, bad_rx_cfg, include_printed=True, include_placeholders=False)
+        self.assertEqual(len(s_only_p.printed), 1)
+        self.assertEqual(s_only_p.placeholders, [])
+
+        # include_printed=False finds only real placeholders, keeps printed FOV shroud excluded, and avoids proxy for P
+        F.reset_ipc()
+        s_only_ph = core.Scan(d, CFG, include_printed=False, include_placeholders=True)
+        self.assertEqual(s_only_ph.printed, [])
+        self.assertEqual(len(s_only_ph.placeholders), 1)
+        self.assertEqual(s_only_ph.placeholders[0][1].name, 'FOV_cone')
+        self.assertEqual(F.IPC['occ_bRepBodies'], 1)
+
+        # Graceful fallback when a mock root lacks .occurrences
+        class _AllOnlyRoot:
+            bRepBodies = F.FList()
+            allOccurrences = d.rootComponent.allOccurrences
+
+        mock_des = F.types.SimpleNamespace(rootComponent=_AllOnlyRoot())
+        s_fb = core.Scan(mock_des, CFG)
+        self.assertEqual(len(s_fb.printed), 1)
+        self.assertEqual(len(s_fb.placeholders), 1)
+
+    # ---- Finding 2: creationId tab-safety across Untitled tabs ----
+
+    def test_two_untitled_tabs_never_collide_across_features(self):
+        app = F.Application.get()
+        u1 = F.Doc('Untitled', unsaved=True)
+        u2 = F.Doc('Untitled', unsaved=True)
+        d1 = F.FakeDesign(u1)
+        d2 = F.FakeDesign(u2)
+        d1.rootComponent.add(F.Component('Part1', u1, [('P1', PA6), ('FOV_1', 'Massless Optical Reference')]))
+        d2.rootComponent.add(F.Component('Part2', u2, [('P2', PA6), ('FOV_2', 'Massless Optical Reference')]))
+        d1.build()
+        d2.build()
+        app.documents.extend([u1, u2])
+
+        self.assertNotEqual(core.tab_id(u1), core.tab_id(u2))
+        self.assertNotEqual(core.doc_id(u1), core.doc_id(u2))
+
+        # Owner distinguishes u1 vs u2 components
+        own1 = vis.Owner(d1)
+        self.assertTrue(own1.owned(d1.by_path()['Part1:1'].component))
+        self.assertFalse(own1.owned(d2.by_path()['Part2:1'].component))
+
+        # modified_docs() distinguishes two "Untitled" tabs
+        u1.isModified = True
+        u2.isModified = True
+        mod = core.modified_docs(app)
+        self.assertIn(core.tab_id(u1), mod)
+        self.assertIn(core.tab_id(u2), mod)
+        self.assertEqual(len(mod), 2)
+
+        # Placeholders SHOWN state stays isolated per Untitled tab
+        ui.CFG.clear()
+        ui.CFG.update(CFG)
+        u1.activate()
+        ph.execute(None)  # hides u1's placeholder -> SHOWN[u1] = False
+        ph.execute(None)  # shows u1's placeholder -> SHOWN[u1] = True
+        self.assertTrue(ph.SHOWN.get(core.doc_id(u1)))
+        self.assertNotIn(core.doc_id(u2), ph.SHOWN)
+
+        # Paint White: find_appearance with skip_design=d1 still sees appearance in u2
+        d2.appearances.append(F.Appearance(CFG['appearance'], owner_doc=u2))
+        found, from_lib = pw.find_appearance(app, CFG['appearance'], skip_design=d1)
+        self.assertIsNotNone(found)
+        self.assertFalse(from_lib)
+
+        # Paint White: switching from u1 to u2 before execute() is caught
+        u2.activate()
+        inputs_pw = F.FList([
+            F.types.SimpleNamespace(id='pp_end', value=True),
+            F.types.SimpleNamespace(id='pp_linked', value=False),
+        ])
+        pw.execute(F.types.SimpleNamespace(command=F.FakeCommand(inputs=inputs_pw)),
+                   {'local': {'change': [], 'white': []}, 'linked': {}, 'overrides': [], 'errors': []},
+                   expected_doc_id=core.doc_id(u1), expected_tab_id=core.tab_id(u1))
+        self.assertIn('active document changed', ui.UI.messages[-1][1].lower())
+
+        # Export 3MF: switching from u1 to u2 before execute() is caught
+        ui.UI.messages.clear()
+        inputs_ex = F.FList([F.types.SimpleNamespace(id='pp_visible', value=True)])
+        exp.execute(F.types.SimpleNamespace(command=F.FakeCommand(inputs=inputs_ex)),
+                    [], expected_doc_id=core.doc_id(u1), expected_tab_id=core.tab_id(u1))
+        self.assertIn('active document changed', ui.UI.messages[-1][1].lower())
+
+    # ---- Finding 3: structural_Density unit normalization ----
+
+    def test_density_unit_normalization_to_g_cm3(self):
+        cases = [
+            ('Rho_kg_mm3', 1e-6, 'kg/mm^3', 1.0),
+            ('Rho_kg_mm3_uni', 1.2e-6, ' kg / mm³ ', 1.2),
+            ('Rho_kg_m3', 1200.0, 'kg/m^3', 1.2),
+            ('Rho_kg_cm3', 0.0012, 'KG/CM3', 1.2),
+            ('Rho_g_cm3', 1.25, 'g/cm^3', 1.25),
+            ('Rho_g_mm3', 0.00125, 'g/mm^3', 1.25),
+            ('Rho_g_m3', 1250000.0, 'g/m^3', 1.25),
+            ('Rho_legacy_no_units', 0.85, '', 0.85),
+        ]
+        for name, raw, units, expected in cases:
+            m = F.Material(name, density=raw, units=units)
+            self.assertAlmostEqual(core.density(m), expected, places=6, msg=name)
+
+        # Scan with max_density = 0.05 g/cm^3 excludes 1e-6 kg/mm^3 (1.0 g/cm^3) and includes 1e-8 kg/mm^3 (0.01 g/cm^3)
+        home = F.Doc('DensityScan')
+        F.mat('WaterLike', density=1e-6, units='kg/mm^3')
+        F.mat('FoamLike', density=1e-8, units='kg/mm^3')
+        d = F.FakeDesign(home, root_bodies=[('Heavy', 'WaterLike'), ('Light', 'FoamLike')]).build()
+        cfg = json.loads(json.dumps(CFG))
+        cfg['placeholder']['max_density'] = 0.05
+        scan = core.Scan(d, cfg)
+        self.assertEqual([b.name for _, b in scan.placeholders], ['Light'])
+
+    # ---- Findings 4, 5, 11: Mirror Check live body-union AABB, native mass, spatial hash & 180-deg CoM ----
+
+    def test_mirror_check_live_body_union_aabb_ignores_polluted_occ_and_placeholders(self):
+        doc_l, doc_r = F.Doc('L', did='urn:ML'), F.Doc('R', did='urn:MR')
+        home = F.Doc('Assy', did='urn:MA')
+        d = F.FakeDesign(home)
+
+        top_l = F.Component('Leg', doc_l)
+        part_l = F.Component('Bracket', doc_l, [('SolidPart', PA6), ('FOV_cone', 'Massless Optical Reference')])
+        ph_only_l = F.Component('KeepoutOnly', doc_l, [('Keepout_1', 'Massless Optical Reference')])
+        top_l.add(part_l)
+        top_l.add(ph_only_l)
+
+        top_r = F.Component('Leg (Mirror)', doc_r)
+        part_r = F.Component('Bracket (Mirror)', doc_r, [('SolidPart', PA6), ('FOV_cone', 'Massless Optical Reference')])
+        ph_only_r = F.Component('KeepoutOnly (Mirror)', doc_r, [('Keepout_1', 'Massless Optical Reference')])
+        top_r.add(part_r)
+        top_r.add(ph_only_r)
+
+        d.rootComponent.add(top_l)
+        d.rootComponent.add(top_r)
+        d.build()
+
+        by = d.by_path()
+        ol = by['Leg:1+Bracket:1']
+        or_ = by['Leg (Mirror):1+Bracket (Mirror):1']
+        # Pollute occ.boundingBox wildly (stale / asymmetric) and give placeholder body an asymmetric bbox!
+        ol.boundingBox = F.BoundingBox3D((0, 0, 0), (99, 99, 99))
+        or_.boundingBox = F.BoundingBox3D((-5, -5, -5), (5, 5, 5))
+        ol.body_bounding_boxes['SolidPart'] = F.BoundingBox3D((2.0, 0.0, 0.0), (4.0, 1.0, 1.0))
+        ol.body_bounding_boxes['FOV_cone'] = F.BoundingBox3D((0.0, 0.0, 0.0), (50.0, 50.0, 50.0))
+        or_.body_bounding_boxes['SolidPart'] = F.BoundingBox3D((-4.0, 0.0, 0.0), (-2.0, 1.0, 1.0))
+        or_.body_bounding_boxes['FOV_cone'] = F.BoundingBox3D((-1.0, 0.0, 0.0), (0.0, 1.0, 1.0))
+
+        # Placeholder-only occurrence has wildly unmirrored boxes -> must be completely skipped!
+        by['Leg:1+KeepoutOnly:1'].boundingBox = F.BoundingBox3D((10, 0, 0), (20, 1, 1))
+        by['Leg (Mirror):1+KeepoutOnly (Mirror):1'].boundingBox = F.BoundingBox3D((80, 0, 0), (90, 1, 1))
+
+        cfg = json.loads(json.dumps(CFG))
+        cfg['mirror'].update(original='Leg:1', mirror='Leg (Mirror):1')
+        F.reset_ipc()
+        lines, diffs, _ = mir.mirror_report(d, cfg)
+        self.assertEqual(diffs, 0, str(lines))
+        # Mass must have been computed on NativeBody directly, zero ProxyBody mass calls!
+        self.assertEqual(F.IPC['proxy_mass_calls'], 0)
+        self.assertGreater(F.IPC['native_mass_calls'], 0)
+
+    def test_mirror_check_spatial_hash_and_180_deg_asymmetric_com_flip(self):
+        # 1) Spatial-hash fast path with 120 mirrored bolts + 1 shifted bolt
+        list_a = []
+        list_b = []
+        for i in range(120):
+            x = float(i * 10 + 10)
+            list_a.append(((x, 0.0, 0.0), (x - 2.0, -2.0, -2.0), (x + 2.0, 2.0, 2.0)))
+            list_b.append(((-x, 0.0, 0.0), (-x - 2.0, -2.0, -2.0), (-x + 2.0, 2.0, 2.0)))
+        list_a.append(((500.0, 0.0, 0.0), (498.0, -2.0, -2.0), (502.0, 2.0, 2.0)))
+        list_b.append(((-500.0, 15.0, 0.0), (-502.0, 13.0, -2.0), (-498.0, 17.0, 2.0)))
+        matched = mir._match_bijective(list_a, list_b, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), tol=0.5)
+        self.assertEqual(len(matched), 121)
+        self.assertAlmostEqual(max(c for c, _, _ in matched), 15.0, places=5)
+
+        # 2) 180-deg flip of asymmetric L-bracket inside identical AABB caught via reflected CoM
+        doc_l, doc_r, home = F.Doc('L2', did='urn:L2'), F.Doc('R2', did='urn:R2'), F.Doc('H2', did='urn:H2')
+        d = F.FakeDesign(home)
+        tl, tr = F.Component('Leg', doc_l), F.Component('Leg (Mirror)', doc_r)
+        bl = F.Component('LBracket', doc_l)
+        br = F.Component('LBracket (Mirror)', doc_r)
+        # Identical mirrored AABBs [2,4]x[0,2]x[0,2] cm vs [-4,-2]x[0,2]x[0,2] cm,
+        # but left CoM is near y=0.4 cm while right is flipped 180 deg so CoM is at y=1.6 cm!
+        bl.bRepBodies.append(F.NativeBody(bl, 'B', PA6, mass_kg=0.05,
+                                          bounding_box=F.BoundingBox3D((2, 0, 0), (4, 2, 2)),
+                                          center_of_mass=(3.0, 0.4, 1.0)))
+        br.bRepBodies.append(F.NativeBody(br, 'B', PA6, mass_kg=0.05,
+                                          bounding_box=F.BoundingBox3D((-4, 0, 0), (-2, 2, 2)),
+                                          center_of_mass=(-3.0, 1.6, 1.0)))
+        tl.add(bl)
+        tr.add(br)
+        d.rootComponent.add(tl)
+        d.rootComponent.add(tr)
+        d.build()
+        cfg = json.loads(json.dumps(CFG))
+        cfg['mirror'].update(original='Leg:1', mirror='Leg (Mirror):1')
+        lines, diffs, _ = mir.mirror_report(d, cfg)
+        self.assertGreater(diffs, 0)
+        self.assertTrue(any('orientation/CoM' in l for l in lines), str(lines))
+
+    # ---- Findings 8 & 10: Isolate entityToken duplicate Solid1, schema-1 fallback, rollback ----
+
+    def test_isolate_duplicate_solid1_entity_token_and_schema1_fallback_and_rollback(self):
+        home = F.Doc('StepImport', did='urn:step')
+        d = F.FakeDesign(home)
+        comp = F.Component('ImportedPart', home)
+        b_print = F.NativeBody(comp, 'Solid1', PA6, entity_token='tok-printed-1')
+        b_steel = F.NativeBody(comp, 'Solid1', 'Steel', entity_token='tok-steel-2')
+        comp.bRepBodies.extend([b_print, b_steel])
+        d.rootComponent.add(comp)
+        d.build()
+
+        # Plan & apply isolate: ONLY tok-steel-2 hidden, tok-printed-1 stays visible!
+        scan = core.Scan(d, CFG, include_placeholders=False)
+        changes, rep = iso.plan_isolate(d, CFG, scan.printed)
+        self.assertEqual(rep['targets'], 1)
+        vis.apply(changes)
+        self.assertTrue(b_print._on)
+        self.assertFalse(b_steel._on)
+
+        # Schema-2 snapshot stores entityToken and restores the exact hidden Solid1 (not the first Solid1!)
+        snap = json.loads(json.dumps(iso.snapshot(d, changes, rep)))
+        self.assertEqual(snap['schema'], 2)
+        self.assertEqual(len(snap['body'][0]), 4)
+        self.assertEqual(snap['body'][0][3], 'tok-steel-2')
+        self.assertTrue(iso._valid_snapshot(snap, home))
+        rc, missing = iso.restore_changes(d, snap)
+        self.assertEqual(missing, 0)
+        vis.apply(rc)
+        self.assertTrue(b_print._on)
+        self.assertTrue(b_steel._on)
+
+        # Schema-1 snapshot (3-element body row without token) still validates & restores via itemByName
+        b_print._on = False
+        s1 = {'schema': 1, 'doc_id': 'urn:step', 'occ': [], 'body': [['ImportedPart:1', 'Solid1', True]], 'folder': []}
+        self.assertTrue(iso._valid_snapshot(s1, home))
+        rc1, miss1 = iso.restore_changes(d, s1)
+        self.assertEqual(miss1, 0)
+        vis.apply(rc1)
+        self.assertTrue(b_print._on)
+
+        # Rollback on exception inside run_changes()
+        ui.CFG.clear()
+        ui.CFG.update(CFG)
+        orig_run = ui.run_changes
+        ui.run_changes = lambda _c, _w: (_ for _ in ()).throw(RuntimeError('API exploded'))
+        try:
+            with self.assertRaises(RuntimeError):
+                iso._isolate(d)
+        finally:
+            ui.run_changes = orig_run
+        self.assertIsNone(iso.isolation_state(d), 'snapshot must be cleared if run_changes raises')
+
+        # Rollback on zero writes (all writes fail)
+        ui.run_changes = lambda ch, _w: (0, True)
+        try:
+            lines, isolated = iso._isolate(d)
+        finally:
+            ui.run_changes = orig_run
+        self.assertFalse(isolated)
+        self.assertIn('discarded', lines[0].lower())
+        self.assertIsNone(iso.isolation_state(d), 'snapshot must be cleared when writes == 0')
+
+    # ---- Findings 6, 7, 8, 9, 10: Paint White library cache + SWIG fix + local whiten_source + Placeholders + UI ----
+
+    def test_paint_white_library_cache_swig_fix_local_whiten_and_home_tab_id(self):
+        app = F.Application.get()
+        # 1) SWIG fresh-proxy bug fix: library returns a new Appearance object every call, addByCopy fails
+        doc_a = F.Doc('A', did='urn:pwa')
+        da = F.FakeDesign(doc_a)
+        app.documents.append(doc_a)
+        app.materialLibraries.append(F.MaterialLibrary('Fusion Lib', [CFG['appearance']], fresh_proxies=True))
+        calls = []
+
+        def fail_add(_src, _name):
+            calls.append(1)
+            return None
+
+        da.appearances.addByCopy = fail_add
+        F.reset_ipc()
+        with self.assertRaises(RuntimeError):
+            pw.ensure_appearance(app, da, CFG)
+        # Must NOT retry the same failing library appearance a second time!
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(F.IPC['materialLibraries_scans'], 2)  # 1 for primary, 1 for fallback
+
+        # 2) Shared lib_cache across a batch of 3 linked docs scans libraries at most ONCE
+        app.documents.clear()
+        app.materialLibraries.clear()
+        app.favoriteAppearances.clear()
+        app.materialLibraries.append(F.MaterialLibrary('Fusion Lib', [CFG['appearance']]))
+        home = F.Doc('HomeAssy', did='urn:home')
+        F.FakeDesign(home)
+        other = F.Doc('OtherTab', did='urn:other')
+        F.FakeDesign(other)
+        nested_ext = F.Doc('NestedCOTS', did='urn:cots')
+        nested_comp = F.Component('COTS', nested_ext, [('Fastener', 'Steel')])
+
+        linked_docs = []
+        for idx in range(3):
+            ld = F.Doc('Src{}'.format(idx), did='urn:src:{}'.format(idx))
+            ldes = F.FakeDesign(ld, root_bodies=[('Print{}'.format(idx), PA6)])
+            ldes.rootComponent.add(nested_comp, 5)  # linked COTS inside linked source!
+            ldes.build()
+            ld.isModified = False
+            linked_docs.append(ld)
+        app.documents.extend([home, other] + linked_docs)
+        # Simulate user switching to OtherTab between fireCustomEvent and linked_apply!
+        other.activate()
+        ui.CFG.clear()
+        ui.CFG.update(CFG)
+        F.reset_ipc()
+        payload = json.dumps({
+            'groups': [['urn:src:{}'.format(i), 'Src{}'.format(i)] for i in range(3)],
+            'summary': ['Local: 0 changed'],
+            'home_tab_id': core.tab_id(home),
+        })
+        pw.EVENT['pending'] = True
+        pw.linked_apply(F.types.SimpleNamespace(additionalInfo=payload))
+        self.assertNotIn('pending', pw.EVENT)
+        # Libraries & favorites scanned ONCE total across all 3 linked source docs!
+        self.assertEqual(F.IPC['materialLibraries_scans'], 1)
+        self.assertEqual(F.IPC['favoriteAppearances_scans'], 1)
+        # Local-only whiten_source never created any occurrence body proxies!
+        self.assertEqual(F.IPC['occ_bRepBodies'], 0)
+        # All 3 linked source docs were painted
+        for i, ld in enumerate(linked_docs):
+            self.assertEqual(ld.design.rootComponent.bRepBodies[0].appearance.name, CFG['appearance'])
+        # Original home tab was reactivated (not OtherTab!)
+        self.assertIs(app.activeDocument, home)
+
+    def test_placeholders_zero_writes_does_not_flip_state_or_icon(self):
+        home, ext = F.Doc('Home', did='urn:phh'), F.Doc('Linked', did='urn:phl')
+        d = F.FakeDesign(home)
+        # Only placeholder is inside a mixed linked component -> 0 writable changes!
+        d.rootComponent.add(F.Component('Sensor', ext, [('Body', 'Aluminum'), ('FOV', 'Massless Optical Reference')]))
+        d.build()
+        ui.APP.activeProduct = d
+        ui.CFG.clear()
+        ui.CFG.update(CFG)
+        did = core.doc_id(home)
+        ph.SHOWN[did] = True
+        ph.execute(None)
+        self.assertTrue(ph.SHOWN[did], 'SHOWN must not flip when writes == 0')
+
+    def test_export_hand_off_non_blocking_and_ui_safe_hide_and_throttled_ticker(self):
+        # 1) hand_off returns '' without killing process on TimeoutExpired, and reports stderr on non-zero exit
+        orig_popen = exp.subprocess.Popen
+
+        class _SlowProc:
+            def __init__(self, *_a, **_kw):
+                self.returncode = None
+                self.stderr = F.types.SimpleNamespace(closed=False, close=lambda: setattr(self.stderr, 'closed', True))
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(cmd='open', timeout=timeout)
+
+        exp.subprocess.Popen = _SlowProc
+        try:
+            self.assertEqual(exp.hand_off('Bambu Studio', ['/tmp/a.3mf']), '')
+        finally:
+            exp.subprocess.Popen = orig_popen
+
+        class _FailProc:
+            returncode = 1
+            stderr = None
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def communicate(self, timeout=None):
+                return '', 'Unable to find application named BadApp'
+
+        exp.subprocess.Popen = _FailProc
+        try:
+            self.assertIn('BadApp', exp.hand_off('BadApp', ['/tmp/a.3mf']))
+        finally:
+            exp.subprocess.Popen = orig_popen
+
+        # 2) safe_hide never raises even if prog.hide() explodes
+        bad_prog = F.types.SimpleNamespace(hide=lambda: (_ for _ in ()).throw(RuntimeError('hide boom')))
+        ui.safe_hide(bad_prog)  # must not raise
+
+        # 3) ticker throttles adsk.doEvents() via perf_counter
+        prog = F.FakeProgressDialog()
+        ev_calls = []
+        orig_ev = F.adsk.doEvents
+        orig_pc = ui.time.perf_counter
+        t_now = [100.0]
+        F.adsk.doEvents = lambda: ev_calls.append(t_now[0])
+        ui.time.perf_counter = lambda: t_now[0]
+        try:
+            tk = ui.ticker(prog, 'Export', interval=0.15)
+            tk(0, 'A')           # fires immediately
+            t_now[0] = 100.05
+            tk(1, 'B')           # throttled
+            t_now[0] = 100.10
+            tk(2, 'C')           # throttled
+            t_now[0] = 100.20
+            tk(3, 'D')           # fires again
+            self.assertEqual(len(ev_calls), 2)
+        finally:
+            F.adsk.doEvents = orig_ev
+            ui.time.perf_counter = orig_pc
+
+        # 4) export_groups checks p.isVisible at most once per proxy
+        home = F.Doc('VisCount', did='urn:vc')
+        d = F.FakeDesign(home)
+        part = F.Component('P', home, [('Body1', PA6)])
+        d.rootComponent.add(part, 2)
+        d.build()
+        vis_reads = []
+        scan = core.Scan(d, CFG, include_placeholders=False)
+
+        class _CountingProxy:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+                self.nativeObject = inner.nativeObject
+                self.parentComponent = inner.parentComponent
+                self.entityToken = inner.entityToken
+
+            @property
+            def isVisible(self):
+                vis_reads.append(self._inner.assemblyContext.fullPathName)
+                return self._inner.isVisible
+
+        d.by_path()['P:1']._on = False
+        scan.printed = [(o, _CountingProxy(b)) for o, b in scan.printed]
+        groups = exp.export_groups(d, scan)
+        self.assertEqual(len(groups), 1)
+        self.assertTrue(groups[0][3])
+        self.assertEqual(vis_reads, ['P:1', 'P:2'], 'each proxy isVisible must be read at most once')
 
 
 if __name__ == '__main__':

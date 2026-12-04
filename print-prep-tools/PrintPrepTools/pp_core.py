@@ -194,6 +194,12 @@ def doc_name(doc):
     return doc.name.replace('\n', ' ').strip()
 
 
+def tab_id(doc):
+    """Per-session unique identifier for an open document tab (never collides for Untitled docs)."""
+    cid = getattr(doc, 'creationId', None)
+    return str(cid) if cid else str(id(doc))
+
+
 def doc_id(doc):
     try:
         df = doc.dataFile
@@ -201,7 +207,7 @@ def doc_id(doc):
             return df.id
     except Exception:
         pass
-    return doc_name(doc)
+    return 'unsaved:' + tab_id(doc)
 
 
 def design_of(doc):
@@ -209,12 +215,13 @@ def design_of(doc):
 
 
 def modified_docs(app):
-    out = set()
+    """Mapping {tab_id(doc): doc_name(doc)} for every open modified document."""
+    out = {}
     for i in range(app.documents.count):
         try:
             d = app.documents.item(i)
             if d.isModified:
-                out.add(doc_name(d))
+                out[tab_id(d)] = doc_name(d)
         except Exception:
             pass
     return out
@@ -356,7 +363,35 @@ def is_printed(body, cfg):
     return mat_name(body) in cfg['printed_materials']
 
 
+_DENSITY_TO_G_CM3 = {
+    'g/cm^3': 1.0,
+    'g/cm3': 1.0,
+    'kg/mm^3': 1e6,
+    'kg/mm3': 1e6,
+    'kg/cm^3': 1e3,
+    'kg/cm3': 1e3,
+    'kg/m^3': 1e-3,
+    'kg/m3': 1e-3,
+    'g/mm^3': 1e3,
+    'g/mm3': 1e3,
+    'g/m^3': 1e-6,
+    'g/m3': 1e-6,
+}
+
+
+def _density_scale(units):
+    if not units or not isinstance(units, str):
+        return 1.0
+    norm = re.sub(r'\s+', '', units).lower().replace('\u00b3', '^3').replace('**3', '^3')
+    scale = _DENSITY_TO_G_CM3.get(norm)
+    if scale is not None:
+        return scale
+    _log.warning('unrecognized structural_Density units %r; assuming g/cm^3', units)
+    return 1.0
+
+
 def density(material, cache=None):
+    """Material density normalized to g/cm^3, or None if unavailable."""
     if material is None:
         return None
     key = material.name
@@ -364,7 +399,10 @@ def density(material, cache=None):
         return cache[key]
     try:
         p = adsk.core.FloatProperty.cast(material.materialProperties.itemById('structural_Density'))
-        val = p.value if p is not None else None
+        if p is not None and p.value is not None:
+            val = float(p.value) * _density_scale(getattr(p, 'units', None))
+        else:
+            val = None
     except Exception:
         val = None
     if cache is not None:
@@ -372,38 +410,198 @@ def density(material, cache=None):
     return val
 
 
-class Scan:
-    """One pass over every body instance, shared by everything a command needs."""
+def _comp_cache_key(comp):
+    cid = getattr(comp, 'id', None)
+    if cid is None:
+        return None
+    try:
+        did = doc_id(comp.parentDesign.parentDocument)
+    except Exception:
+        did = ''
+    return did, cid
 
-    def __init__(self, design, cfg):
+
+class Scan:
+    """One pass over every body instance, shared by everything a command needs.
+
+    Traverses top-down (root.occurrences -> occ.childOccurrences), caches per-component native body
+    classification by (doc_id, comp.id) so occ.bRepBodies proxies are only created when a component
+    has matching bodies, and memoizes zero-match subtrees to prune repeated COTS/linked assemblies
+    in O(1). Falls back to all_occurrences() if a mock lacks root.occurrences."""
+
+    def __init__(self, design, cfg, include_printed=True, include_placeholders=True):
         self.design = design
         self.printed, self.placeholders, self.errors = [], [], []
         self._density = {}
-        printed = set(cfg['printed_materials'])
-        rule = cfg['placeholder']
-        ph_mats = set(rule.get('materials', ()))
-        pats = []
-        for p in rule.get('name_patterns', ()):
-            try:
-                pats.append(re.compile(p, re.I))
-            except (re.error, TypeError) as e:
-                _log.warning('ignoring invalid placeholder regex %r: %s', p, e)
-        max_rho = rule.get('max_density')
         self.count = 0
-        for occ, b in instances(design, self.errors):
+        self._include_printed = bool(include_printed)
+        self._include_placeholders = bool(include_placeholders)
+        printed = set(cfg['printed_materials']) if (include_printed or include_placeholders) else set()
+        rule = cfg['placeholder'] if include_placeholders else {}
+        ph_mats = set(rule.get('materials', ())) if include_placeholders else set()
+        pats = []
+        if include_placeholders:
+            for p in rule.get('name_patterns', ()):
+                try:
+                    pats.append(re.compile(p, re.I))
+                except (re.error, TypeError) as e:
+                    _log.warning('ignoring invalid placeholder regex %r: %s', p, e)
+        max_rho = rule.get('max_density') if include_placeholders else None
+
+        comp_cache = {}
+        subtree_cache = {}
+
+        def classify_body(b):
+            m = b.material
+            name = m.name if m else ''
+            if name in printed:
+                return 'printed' if include_printed else None
+            if include_placeholders:
+                rho = density(m, self._density) if (max_rho is not None and m is not None) else None
+                if (name in ph_mats or any(p.search(b.name) for p in pats)
+                        or (rho is not None and rho <= max_rho)):
+                    return 'placeholder'
+            return None
+
+        def classify_comp(comp):
+            ck = _comp_cache_key(comp)
+            if ck is not None and ck in comp_cache:
+                return ck, comp_cache[ck]
+            try:
+                native_bodies = list(comp.bRepBodies)
+            except Exception:
+                info = {'error': True, 'printed_idx': (), 'placeholder_idx': (), 'body_errors': 0, 'count': 0}
+                if ck is not None:
+                    comp_cache[ck] = info
+                return ck, info
+            p_idx, ph_idx, b_err = [], [], 0
+            for idx, nb in enumerate(native_bodies):
+                try:
+                    kind = classify_body(nb)
+                    if kind == 'printed':
+                        p_idx.append(idx)
+                    elif kind == 'placeholder':
+                        ph_idx.append(idx)
+                except Exception:
+                    b_err += 1
+            info = {
+                'error': False,
+                'printed_idx': tuple(p_idx),
+                'placeholder_idx': tuple(ph_idx),
+                'body_errors': b_err,
+                'count': len(native_bodies),
+            }
+            if ck is not None:
+                comp_cache[ck] = info
+            return ck, info
+
+        def emit_occ(occ):
+            """Classify an occurrence's own bodies; return (ck, had_match_or_error, body_count)."""
+            try:
+                comp = occ.component
+            except Exception:
+                self.errors.append(path_of(occ))
+                return None, True, 0
+            ck, info = classify_comp(comp)
+            if info['error']:
+                self.errors.append(path_of(occ))
+                return ck, True, 0
+            self.count += info['count']
+            if info['body_errors']:
+                p = path_of(occ) + '|?'
+                for _ in range(info['body_errors']):
+                    self.errors.append(p)
+            p_idx = info['printed_idx']
+            ph_idx = info['placeholder_idx']
+            has_match = bool(p_idx or ph_idx)
+            if has_match:
+                try:
+                    occ_bodies = list(occ.bRepBodies)
+                except Exception:
+                    self.errors.append(path_of(occ))
+                    return ck, True, info['count']
+                for idx in p_idx:
+                    if idx < len(occ_bodies):
+                        self.printed.append((occ, occ_bodies[idx]))
+                for idx in ph_idx:
+                    if idx < len(occ_bodies):
+                        self.placeholders.append((occ, occ_bodies[idx]))
+            return ck, (has_match or bool(info['body_errors'])), info['count']
+
+        # 1) Root component bodies
+        root = design.rootComponent
+        try:
+            root_bodies = list(root.bRepBodies)
+        except Exception:
+            root_bodies = []
+            self.errors.append('ROOT')
+        for b in root_bodies:
             self.count += 1
             try:
-                m = b.material
-                name = m.name if m else ''
-                if name in printed:
-                    self.printed.append((occ, b))
-                else:
-                    rho = density(m, self._density) if (max_rho is not None and m is not None) else None
-                    if (name in ph_mats or any(p.search(b.name) for p in pats)
-                            or (rho is not None and rho <= max_rho)):
-                        self.placeholders.append((occ, b))
+                kind = classify_body(b)
+                if kind == 'printed':
+                    self.printed.append((None, b))
+                elif kind == 'placeholder':
+                    self.placeholders.append((None, b))
             except Exception:
-                self.errors.append(path_of(occ) + '|?')
+                self.errors.append('|?')
+
+        # 2) Top-down traversal with O(1) subtree pruning for zero-match repeated components
+        top_kids = None
+        if hasattr(root, 'occurrences'):
+            try:
+                top_kids = root.occurrences
+                _ = top_kids.count
+            except Exception:
+                top_kids = None
+
+        if top_kids is not None:
+            def walk_list(kids, parent_path):
+                try:
+                    n = kids.count
+                except Exception:
+                    self.errors.append(parent_path + '+*')
+                    return True, 0
+                any_active = False
+                total_bodies = 0
+                for i in range(n):
+                    try:
+                        occ = kids.item(i)
+                    except Exception:
+                        self.errors.append('{}+#{}'.format(parent_path, i))
+                        any_active = True
+                        continue
+                    ck, own_active, own_bodies = emit_occ(occ)
+                    total_bodies += own_bodies
+                    if own_active:
+                        any_active = True
+                    cached_sub = subtree_cache.get(ck) if ck is not None else None
+                    if cached_sub is not None and not cached_sub['active']:
+                        self.count += cached_sub['child_bodies']
+                        total_bodies += cached_sub['child_bodies']
+                        continue
+                    try:
+                        child_kids = occ.childOccurrences
+                        child_n = child_kids.count
+                    except Exception:
+                        self.errors.append((path_of(occ) or parent_path) + '+*')
+                        any_active = True
+                        continue
+                    if child_n > 0:
+                        sub_active, sub_bodies = walk_list(child_kids, path_of(occ))
+                        total_bodies += sub_bodies
+                        if sub_active:
+                            any_active = True
+                        if ck is not None and ck not in subtree_cache:
+                            subtree_cache[ck] = {'active': sub_active, 'child_bodies': sub_bodies}
+                    elif ck is not None and ck not in subtree_cache:
+                        subtree_cache[ck] = {'active': False, 'child_bodies': 0}
+                return any_active, total_bodies
+
+            walk_list(top_kids, '')
+        else:
+            for occ in all_occurrences(root, self.errors):
+                emit_occ(occ)
 
     def error_text(self):
         if not self.errors:

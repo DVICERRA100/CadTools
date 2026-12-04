@@ -34,13 +34,43 @@ _VER_RE = re.compile(r'\s+v\d+$', re.I)
 
 # ---------------------------------------------------------------- appearance
 
-def find_appearance(app, name, skip_design=None, libraries_only=False):
-    skip_id = None
+def _find_in_libraries(app, name, lib_cache=None):
+    if lib_cache is not None and name in lib_cache:
+        cached = lib_cache[name]
+        if cached is None or getattr(cached, 'isValid', True):
+            return cached
+    found = None
+    favs = getattr(app, 'favoriteAppearances', None)
+    if favs is not None:
+        try:
+            found = favs.itemByName(name)
+        except Exception:
+            found = None
+    if found is None:
+        libs = getattr(app, 'materialLibraries', None)
+        if libs is not None:
+            for i in range(libs.count):
+                try:
+                    a = libs.item(i).appearances.itemByName(name)
+                except Exception:
+                    a = None
+                if a:
+                    found = a
+                    break
+    if lib_cache is not None:
+        lib_cache[name] = found
+    return found
+
+
+def find_appearance(app, name, skip_design=None, libraries_only=False, lib_cache=None):
+    """Find appearance by name across open documents then libraries.
+    Returns (appearance, from_library) — or (None, False) when not found."""
+    skip_tab = None
     if skip_design is not None:
         try:
-            skip_id = core.doc_id(skip_design.parentDocument)
+            skip_tab = core.tab_id(skip_design.parentDocument)
         except Exception:
-            skip_id = None
+            skip_tab = None
     if not libraries_only:
         for i in range(app.documents.count):
             try:
@@ -51,51 +81,49 @@ def find_appearance(app, name, skip_design=None, libraries_only=False):
             if not des:
                 continue
             try:
-                if skip_id is not None and core.doc_id(des.parentDocument) == skip_id:
+                if skip_tab is not None and core.tab_id(des.parentDocument) == skip_tab:
                     continue
                 a = des.appearances.itemByName(name)
             except Exception:
                 a = None
             if a:
-                return a
-    libs = getattr(app, 'materialLibraries', None)
-    if libs is not None:
-        for i in range(libs.count):
-            try:
-                a = libs.item(i).appearances.itemByName(name)
-            except Exception:
-                a = None
-            if a:
-                return a
-    return None
+                return a, False
+    a = _find_in_libraries(app, name, lib_cache=lib_cache)
+    if a:
+        return a, True
+    return None, False
 
 
-def _copy_or_library(app, design, name, src_name, label_doc, label_lib):
-    src = find_appearance(app, src_name, design)
+def _copy_or_library(app, design, name, src_name, label_doc, label_lib, lib_cache=None):
+    src, from_lib = find_appearance(app, src_name, design, lib_cache=lib_cache)
     if src:
         try:
             copied = design.appearances.addByCopy(src, name)
             if copied:
-                return copied, label_doc
+                return copied, (label_lib if from_lib else label_doc)
         except Exception:
             pass
-        lib_src = find_appearance(app, src_name, design, libraries_only=True)
-        if lib_src and lib_src is not src:
-            try:
-                copied = design.appearances.addByCopy(lib_src, name)
-                if copied:
-                    return copied, label_lib
-            except Exception:
-                pass
+        if not from_lib:
+            lib_src, _ = find_appearance(app, src_name, design, libraries_only=True, lib_cache=lib_cache)
+            if lib_src:
+                try:
+                    copied = design.appearances.addByCopy(lib_src, name)
+                    if copied:
+                        return copied, label_lib
+                except Exception:
+                    pass
     return None, None
 
 
-def ensure_appearance(app, design, cfg):
+def ensure_appearance(app, design, cfg, lib_cache=None):
+    if lib_cache is None:
+        lib_cache = {}
     name = cfg['appearance']
     a = design.appearances.itemByName(name)
     if a:
         return a, 'in design'
-    a, how = _copy_or_library(app, design, name, name, 'copied into design', 'copied from library')
+    a, how = _copy_or_library(app, design, name, name, 'copied into design', 'copied from library',
+                              lib_cache=lib_cache)
     if a:
         return a, how
     fb = cfg.get('appearance_fallback') or ''
@@ -110,7 +138,8 @@ def ensure_appearance(app, design, cfg):
                 pass
         a, how = _copy_or_library(app, design, name, fb,
                                   'created from fallback ' + fb,
-                                  'created from library fallback ' + fb)
+                                  'created from library fallback ' + fb,
+                                  lib_cache=lib_cache)
         if a:
             return a, how
     raise RuntimeError('appearance {!r} not found in open documents or libraries'.format(name))
@@ -120,15 +149,26 @@ def plan_whiten(design, cfg, scan):
     """Unique printed bodies split into local (editable here) and linked (per source doc)."""
     me = core.doc_id(design.parentDocument)
     seen = set()
+    checked_occs = set()
     local = {'change': [], 'white': []}
     linked = collections.OrderedDict()
     overrides = set()
     errors = []
     for occ, b in scan.printed:
+        path_chain = []
         for o in core.ancestors(occ):
             try:
+                p = o.fullPathName
+            except Exception:
+                continue
+            if p in checked_occs:
+                break
+            path_chain.append((p, o))
+        for p, o in path_chain:
+            checked_occs.add(p)
+            try:
                 if o.appearance:
-                    overrides.add(o.fullPathName)
+                    overrides.add(p)
             except Exception:
                 pass
         try:
@@ -148,6 +188,75 @@ def plan_whiten(design, cfg, scan):
         except Exception as e:
             errors.append('{} ({})'.format(core.path_of(occ) or 'ROOT', e))
     return {'local': local, 'linked': linked, 'overrides': sorted(overrides), 'errors': errors}
+
+
+def _plan_local_whiten(design, cfg):
+    """Inspect only local owned components directly via native comp.bRepBodies, pruning
+    referenced/linked sub-assemblies and skipping placeholder rules."""
+    me = core.doc_id(design.parentDocument)
+    printed = set(cfg['printed_materials'])
+    target_app = cfg['appearance']
+    local = {'change': [], 'white': []}
+    seen_comp = set()
+    seen_body = set()
+
+    def inspect_comp(comp, path):
+        try:
+            did = core.doc_id(comp.parentDesign.parentDocument)
+        except Exception:
+            return
+        if did != me:
+            return
+        ck = (did, getattr(comp, 'id', id(comp)))
+        if ck in seen_comp:
+            return
+        seen_comp.add(ck)
+        try:
+            bodies = list(comp.bRepBodies)
+        except Exception:
+            return
+        for nb in bodies:
+            try:
+                m = nb.material
+                if (m.name if m else '') not in printed:
+                    continue
+                bk = core.body_key(nb)
+                if bk in seen_body:
+                    continue
+                seen_body.add(bk)
+                bucket = 'white' if core.app_name(nb) == target_app else 'change'
+                local[bucket].append((path, nb))
+            except Exception:
+                continue
+
+    root = design.rootComponent
+    inspect_comp(root, 'ROOT')
+
+    def walk(kids):
+        try:
+            n = kids.count
+        except Exception:
+            return
+        for i in range(n):
+            try:
+                occ = kids.item(i)
+                if getattr(occ, 'isReferencedComponent', False):
+                    continue
+                comp = occ.component
+                path = core.path_of(occ) or 'ROOT'
+            except Exception:
+                continue
+            inspect_comp(comp, path)
+            try:
+                walk(occ.childOccurrences)
+            except Exception:
+                pass
+
+    if getattr(root, 'occurrences', None) is not None:
+        walk(root.occurrences)
+    else:
+        return plan_whiten(design, cfg, core.Scan(design, cfg, include_placeholders=False))['local']
+    return local
 
 
 def plan_text(plan):
@@ -225,7 +334,7 @@ def open_source(app, dfid):
     return d, True
 
 
-def whiten_source(app, dfid, name, cfg):
+def whiten_source(app, dfid, name, cfg, lib_cache=None):
     """Open a linked component's source doc and whiten its own printed bodies. Never saves.
     Returns a report line."""
     if app.isOffLine:
@@ -240,22 +349,35 @@ def whiten_source(app, dfid, name, cfg):
     des = core.design_of(doc)
     if des is None:
         return 'SKIPPED "{}": document has no Fusion design'.format(name)
-    plan = plan_whiten(des, cfg, core.Scan(des, cfg))
-    if not plan['local']['change']:
+    local = _plan_local_whiten(des, cfg)
+    if not local['change']:
         return '"{}": 0 changed, {} already white{}'.format(
-            name, len(plan['local']['white']), ', opened' if opened else '')
+            name, len(local['white']), ', opened' if opened else '')
     if not core.at_timeline_end(des):
         return 'SKIPPED "{}": timeline marker is not at the end'.format(name)
-    a, _how = ensure_appearance(app, des, cfg)
-    n, failed = apply_white(plan['local']['change'], a)
+    a, _how = ensure_appearance(app, des, cfg, lib_cache=lib_cache)
+    n, failed = apply_white(local['change'], a)
     msg = '"{}": {} changed, {} already white{}{}'.format(
-        name, n, len(plan['local']['white']), ', opened' if opened else '', ', left UNSAVED' if n else '')
+        name, n, len(local['white']), ', opened' if opened else '', ', left UNSAVED' if n else '')
     if failed:
         msg += ', {} failed'.format(len(failed))
     return msg
 
 
 # ---------------------------------------------------------------- command
+
+def _find_doc_by_tab(app, tab):
+    if not tab:
+        return None
+    for i in range(app.documents.count):
+        try:
+            d = app.documents.item(i)
+            if core.tab_id(d) == tab:
+                return d
+        except Exception:
+            pass
+    return None
+
 
 def start():
     # Documents can't be opened from inside a command event: the linked sources are handled from a custom event.
@@ -278,6 +400,11 @@ def stop():
 
 
 def created(args):
+    if EVENT.get('pending'):
+        cmd = args.command
+        ui.auto_execute(cmd)
+        log.palette(['Busy applying linked source appearances; try again when it finishes.'])
+        return
     cmd, handlers = ui.begin_command(args)
     if cmd is None:
         return
@@ -287,7 +414,7 @@ def created(args):
         return
     cmd.isExecutedWhenPreEmpted = False
     t = log.Timer('Paint Prints White plan')
-    scan = core.Scan(des, ui.CFG)
+    scan = core.Scan(des, ui.CFG, include_placeholders=False)
     plan = plan_whiten(des, ui.CFG, scan)
     t.lap('scan+plan')
     log.info(t.summary())
@@ -301,13 +428,19 @@ def created(args):
     lk.tooltip = ('Opens each source document and applies the appearance to its own bodies. You confirm '
                   'the list first; sources are never saved.')
     expected_doc_id = core.doc_id(des.parentDocument)
-    ui.on(cmd.execute, ui.Event, lambda a: execute(a, plan, expected_doc_id), handlers)
+    expected_tab_id = core.tab_id(des.parentDocument)
+    ui.on(cmd.execute, ui.Event, lambda a: execute(a, plan, expected_doc_id, expected_tab_id), handlers)
 
 
-def execute(args, plan, expected_doc_id=None):
+def execute(args, plan, expected_doc_id=None, expected_tab_id=None):
     inputs = args.command.commandInputs
     des = ui.active_design()
-    if not des or (expected_doc_id and core.doc_id(des.parentDocument) != expected_doc_id):
+    if not des:
+        ui.UI.messageBox('The active document changed before Paint Prints White ran; please re-run it.', ui.TITLE)
+        return
+    doc = des.parentDocument
+    if (expected_tab_id and core.tab_id(doc) != expected_tab_id) or (
+            expected_doc_id and not expected_tab_id and core.doc_id(doc) != expected_doc_id):
         ui.UI.messageBox('The active document changed before Paint Prints White ran; please re-run it.', ui.TITLE)
         return
     local = plan['local']
@@ -342,9 +475,20 @@ def execute(args, plan, expected_doc_id=None):
     if pending and inputs.itemById('pp_linked').value:
         if ui.APP.isOffLine:
             lines += ['', 'Fusion is offline: linked source documents were not opened.']
+        elif EVENT.get('pending'):
+            lines += ['', 'A linked source document update is already pending; wait for it to finish.']
         elif confirm_linked(pending):
-            ui.APP.fireCustomEvent(EVENT_ID, json.dumps({
-                'groups': [[k, g['name']] for k, g in pending], 'summary': lines}))
+            payload = {
+                'groups': [[k, g['name']] for k, g in pending],
+                'summary': lines,
+                'home_tab_id': core.tab_id(doc),
+            }
+            EVENT['pending'] = True
+            try:
+                ui.APP.fireCustomEvent(EVENT_ID, json.dumps(payload))
+            except Exception:
+                EVENT.pop('pending', None)
+                raise
             return
         else:
             lines += ['', 'Linked source documents left alone.']
@@ -369,24 +513,29 @@ def confirm_linked(pending):
 
 
 def linked_apply(args):
-    with ui.busy_guard():
-        p = json.loads(args.additionalInfo)
-        home = ui.APP.activeDocument
-        lines = list(p['summary']) + ['', 'Source documents:']
-        try:
-            for dfid, name in p['groups']:
-                try:
-                    lines.append('   ' + whiten_source(ui.APP, dfid, name, ui.CFG))
-                except Exception as e:
-                    lines.append('   FAILED "{}": {}'.format(name, e))
-        finally:
+    try:
+        with ui.busy_guard():
+            p = json.loads(args.additionalInfo)
+            home_tab_id = p.get('home_tab_id')
+            home = _find_doc_by_tab(ui.APP, home_tab_id) if home_tab_id else ui.APP.activeDocument
+            lines = list(p['summary']) + ['', 'Source documents:']
+            lib_cache = {}
             try:
-                if home and home.isValid:
-                    home.activate()
-                    adsk.doEvents()
-            except Exception:
-                pass
-        lines += ['', 'Sources were left unsaved: the assembly shows the change only after you save them '
-                      'and update the references.']
-        log.palette(lines)
-        ui.UI.messageBox('\n'.join(lines), ui.TITLE)
+                for dfid, name in p['groups']:
+                    try:
+                        lines.append('   ' + whiten_source(ui.APP, dfid, name, ui.CFG, lib_cache=lib_cache))
+                    except Exception as e:
+                        lines.append('   FAILED "{}": {}'.format(name, e))
+            finally:
+                try:
+                    if home and home.isValid:
+                        home.activate()
+                        adsk.doEvents()
+                except Exception:
+                    pass
+            lines += ['', 'Sources were left unsaved: the assembly shows the change only after you save them '
+                          'and update the references.']
+            log.palette(lines)
+            ui.UI.messageBox('\n'.join(lines), ui.TITLE)
+    finally:
+        EVENT.pop('pending', None)

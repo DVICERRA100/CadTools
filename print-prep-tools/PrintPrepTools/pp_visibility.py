@@ -8,8 +8,11 @@ except ImportError:
     import pp_core as core
 
 
-def change(kind, path, entity, want, name=None):
-    return {'kind': kind, 'path': path, 'name': name, 'entity': entity, 'want': want}
+def change(kind, path, entity, want, name=None, token=None):
+    c = {'kind': kind, 'path': path, 'name': name, 'entity': entity, 'want': want}
+    if token is not None:
+        c['token'] = token
+    return c
 
 
 def _depth(c):

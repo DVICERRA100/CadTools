@@ -79,9 +79,13 @@ def export_groups(design, scan):
         grouped.setdefault(k, []).append((occ, b))
     used, out = set(), []
     for proxies in grouped.values():
-        chosen = next(((o, p) for o, p in proxies if bool(p.isVisible)), proxies[0])
-        occ, b = chosen
-        visible = any(bool(p.isVisible) for _, p in proxies)
+        chosen = None
+        for o, p in proxies:
+            if bool(p.isVisible):
+                chosen = (o, p)
+                break
+        visible = chosen is not None
+        occ, b = chosen if visible else proxies[0]
         comp = occ.component.name if occ else design.rootComponent.name
         stem = safe(comp if GENERIC.match(b.name) else '{} - {}'.format(comp, b.name))
         base, n = stem, 2
@@ -173,6 +177,7 @@ def _argv_chunks(util, files, limit=28000):
 
 def hand_off(util, files):
     """Open all files in the print utility with a single launch (chunking argv on Windows if very long).
+    Uses a non-blocking launch with a brief check on macOS so Fusion's UI thread never stalls.
     Returns an error text or ''."""
     if not files:
         return ''
@@ -182,8 +187,19 @@ def hand_off(util, files):
             for chunk in chunks:
                 subprocess.Popen([util] + chunk, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return ''
-        r = subprocess.run(['open', '-a', util] + list(files), capture_output=True, text=True, timeout=30)
-        return '' if r.returncode == 0 else (r.stderr.strip() or 'open exited with {}'.format(r.returncode))
+        proc = subprocess.Popen(['open', '-a', util] + list(files),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            _, err = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            # LaunchServices is still handing off to the slicer; let it finish without freezing Fusion.
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            return ''
+        return '' if proc.returncode == 0 else ((err or '').strip() or 'open exited with {}'.format(proc.returncode))
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)
 
@@ -350,7 +366,7 @@ def created(args):
     cmd.isExecutedWhenPreEmpted = False
     ex = export_settings(ui.CFG, ui.ST)
     t = log.Timer('Export dialog')
-    scan = core.Scan(des, ui.CFG)
+    scan = core.Scan(des, ui.CFG, include_placeholders=False)
     groups = export_groups(des, scan)
     utils = print_utilities(des, groups)
     t.lap('scan')
@@ -389,8 +405,9 @@ def created(args):
             util.isEnabled = a.input.value
 
     expected_doc_id = core.doc_id(des.parentDocument)
+    expected_tab_id = core.tab_id(des.parentDocument)
     ui.on(cmd.inputChanged, ui.Changed, changed, handlers)
-    ui.on(cmd.execute, ui.Event, lambda a: execute(a, groups, expected_doc_id), handlers)
+    ui.on(cmd.execute, ui.Event, lambda a: execute(a, groups, expected_doc_id, expected_tab_id), handlers)
 
 
 def _select_todo(items, visible_only):
@@ -413,10 +430,16 @@ def _select_todo(items, visible_only):
     return todo
 
 
-def execute(args, items, expected_doc_id=None):
+def execute(args, items, expected_doc_id=None, expected_tab_id=None):
     inputs = args.command.commandInputs
     des = ui.active_design()
-    if not des or (expected_doc_id and core.doc_id(des.parentDocument) != expected_doc_id):
+    if not des:
+        ui.UI.messageBox('The active document changed before export started; please re-run Export Prints (3MF).',
+                         ui.TITLE)
+        return
+    doc = des.parentDocument
+    if (expected_tab_id and core.tab_id(doc) != expected_tab_id) or (
+            expected_doc_id and not expected_tab_id and core.doc_id(doc) != expected_doc_id):
         ui.UI.messageBox('The active document changed before export started; please re-run Export Prints (3MF).',
                          ui.TITLE)
         return
@@ -459,7 +482,7 @@ def execute(args, items, expected_doc_id=None):
             lines, n, files = export_3mf(des, todo, folder, mesh_name, None if single or not util else util,
                                          ui.ticker(prog, 'Exporting'))
         finally:
-            prog.hide()
+            ui.safe_hide(prog)
         t.lap('export')
         head = ['{} file(s) to {}'.format(n['body'] + n['occurrence'], folder),
                 '{} via body geometry, {} via occurrence fallback (isOneFilePerBody), {} failed{}'.format(

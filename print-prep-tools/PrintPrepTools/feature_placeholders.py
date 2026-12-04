@@ -126,7 +126,7 @@ def execute(_args):
     did = core.doc_id(des.parentDocument)
     with ui.busy_guard():
         t = log.Timer('Show Placeholders')
-        scan = core.Scan(des, ui.CFG)
+        scan = core.Scan(des, ui.CFG, include_printed=False)
         t.lap('scan')
         if not scan.placeholders:
             SHOWN[did] = False
@@ -139,14 +139,18 @@ def execute(_args):
         show, changes, linked_left = plan_placeholders(des, ui.CFG, scan.placeholders)
         writes, done = ui.run_changes(changes, 'Showing placeholders' if show else 'Hiding placeholders')
         t.lap('write')
-    SHOWN[did] = show
-    ui.set_checked(COMMAND.id, show)
+    failed = [c for c in changes if c.get('failed')]
+    if writes > 0:
+        SHOWN[did] = show
+        ui.set_checked(COMMAND.id, show)
     vp = getattr(ui.APP, 'activeViewport', None)
     if vp:
         vp.refresh()
     lines = ['{} {} placeholder body instance(s) ({} light bulb write(s)).{}'.format(
         'Showed' if show else 'Hid', len(scan.placeholders), writes,
         '' if done else ' CANCELLED part-way.')]
+    if failed:
+        lines.append('{} light bulb write(s) failed to apply.'.format(len(failed)))
     if linked_left:
         if show:
             lines.append('Skipped (hidden in linked components; showing them would modify their source documents): '
