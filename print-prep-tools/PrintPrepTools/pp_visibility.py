@@ -17,16 +17,20 @@ def _depth(c):
 
 
 def ordered(changes):
-    """Turn occurrences on parents-first and off children-first, bodies/folders in between, so every
-    light bulb is written while its parents are on (child writes under a hidden parent are unreliable)."""
+    """Turn occurrences on parents-first and off children-first, with bodies-folder ON before body
+    writes and bodies-folder OFF after body writes, so every light bulb is written while its
+    parents and folder are on (child writes under a hidden parent are unreliable)."""
     ons = sorted((c for c in changes if c['kind'] == 'occ' and c['want']), key=_depth)
-    rest = [c for c in changes if c['kind'] != 'occ']
+    folder_ons = [c for c in changes if c['kind'] == 'folder' and c['want']]
+    bodies = [c for c in changes if c['kind'] == 'body']
+    folder_offs = [c for c in changes if c['kind'] == 'folder' and not c['want']]
     offs = sorted((c for c in changes if c['kind'] == 'occ' and not c['want']), key=_depth, reverse=True)
-    return ons + rest + offs
+    return ons + folder_ons + bodies + folder_offs + offs
 
 
 def apply(changes, progress=None, every=25):
-    """Idempotent: only writes values that differ. Returns (writes, completed)."""
+    """Idempotent: only writes values that differ and verifies post-write state.
+    Returns (writes, completed)."""
     seq = ordered(changes)
     writes = 0
     for i, c in enumerate(seq):
@@ -37,10 +41,16 @@ def apply(changes, progress=None, every=25):
             if c['kind'] == 'folder':
                 if e.isBodiesFolderLightBulbOn != c['want']:
                     e.isBodiesFolderLightBulbOn = c['want']
-                    writes += 1
+                    if e.isBodiesFolderLightBulbOn == c['want']:
+                        writes += 1
+                    else:
+                        c['failed'] = True
             elif e.isLightBulbOn != c['want']:
                 e.isLightBulbOn = c['want']
-                writes += 1
+                if e.isLightBulbOn == c['want']:
+                    writes += 1
+                else:
+                    c['failed'] = True
         except Exception:
             c['failed'] = True
     return writes, True
@@ -59,10 +69,11 @@ class Owner:
         self._c = {}
 
     def owned(self, comp):
-        k = comp.id
+        try:
+            doc = comp.parentDesign.parentDocument
+            k = (core.doc_id(doc), comp.id)
+        except Exception:
+            return False
         if k not in self._c:
-            try:
-                self._c[k] = core.doc_id(comp.parentDesign.parentDocument) == self.home
-            except Exception:
-                self._c[k] = False
+            self._c[k] = (k[0] == self.home)
         return self._c[k]

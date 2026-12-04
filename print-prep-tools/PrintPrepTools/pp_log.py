@@ -24,6 +24,8 @@ def log_path():
 
 def setup():
     # The logger outlives importlib.reload, so only attach the file handler once.
+    _log.setLevel(logging.INFO)
+    _log.propagate = False
     if any(isinstance(h, RotatingFileHandler) for h in _log.handlers):
         return
     try:
@@ -33,8 +35,6 @@ def setup():
         return
     h.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
     _log.addHandler(h)
-    _log.setLevel(logging.INFO)
-    _log.propagate = False
 
 
 def shutdown():
@@ -55,10 +55,11 @@ def error(msg):
     _log.error(msg)
 
 
-def palette(lines, show=False):
+def palette(lines, show=False, write_log=True):
     """Text Commands palette. Writes without popping the palette open unless show=True."""
-    for line in lines:
-        _log.info(line)
+    if write_log:
+        for line in lines:
+            _log.info(line)
     try:
         ui = adsk.core.Application.get().userInterface
         p = adsk.core.TextCommandPalette.cast(ui.palettes.itemById('TextCommands'))

@@ -27,29 +27,61 @@ COMMAND = ui.Command(
     'Writes files only; never saves the design.', True, None)
 
 STATE_EXPORT_KEYS = ('last_folder', 'mesh_refinement', 'send_to_print_utility', 'print_utility')
+VALID_MESH = ('Low', 'Medium', 'High')
 GENERIC = re.compile(r'^Body\d+$')
+_WIN_RESERVED = frozenset(
+    {'CON', 'PRN', 'AUX', 'NUL'}
+    | {'COM{}'.format(i) for i in range(1, 10)}
+    | {'LPT{}'.format(i) for i in range(1, 10)}
+)
+MAX_STEM = 120
 
 
 def export_settings(cfg, state):
     """Last-used export values (state.json) over the defaults in config.json. A schema-1 config kept
     the last-used values itself, so they still act as the defaults until the first export."""
-    ex = dict(cfg['export'])
-    ex.update({k: v for k, v in state.get('export', {}).items() if k in STATE_EXPORT_KEYS})
+    defaults = core.DEFAULTS['export']
+    ex = dict(defaults)
+    cfg_ex = cfg.get('export') if isinstance(cfg, dict) else None
+    if isinstance(cfg_ex, dict):
+        ex.update(cfg_ex)
+    st_ex = state.get('export') if isinstance(state, dict) else None
+    if isinstance(st_ex, dict):
+        ex.update({k: v for k, v in st_ex.items() if k in STATE_EXPORT_KEYS})
+    if not isinstance(ex.get('last_folder'), str):
+        ex['last_folder'] = defaults['last_folder']
+    if ex.get('mesh_refinement') not in VALID_MESH:
+        ex['mesh_refinement'] = defaults['mesh_refinement']
+    if not isinstance(ex.get('send_to_print_utility'), bool):
+        ex['send_to_print_utility'] = defaults['send_to_print_utility']
+    if not isinstance(ex.get('print_utility'), str):
+        ex['print_utility'] = defaults['print_utility']
     return ex
 
 
 def safe(s):
-    return re.sub(r'[^\w\- ()]+', '_', s).strip()
+    cleaned = re.sub(r'[^\w\- ()]+', '_', str(s or '')).strip(' .')
+    if not cleaned or not cleaned.strip(' _-'):
+        cleaned = 'body'
+    if len(cleaned) > MAX_STEM:
+        cleaned = cleaned[:MAX_STEM].rstrip(' .') or 'body'
+    if cleaned.upper() in _WIN_RESERVED:
+        cleaned = cleaned + '_'
+    return cleaned
 
 
-def export_items(design, scan):
-    """One (occ, body proxy, filename stem, visible) per unique printed native body."""
-    seen, used, out = set(), set(), []
+def export_groups(design, scan):
+    """One (preferred occ, preferred body proxy, filename stem, visible, all proxies) per unique
+    printed native body. Prefers a visible proxy so a hidden earlier instance never omits a visible body."""
+    grouped = collections.OrderedDict()
     for occ, b in scan.printed:
         k = core.body_key(b)
-        if k in seen:
-            continue
-        seen.add(k)
+        grouped.setdefault(k, []).append((occ, b))
+    used, out = set(), []
+    for proxies in grouped.values():
+        chosen = next(((o, p) for o, p in proxies if bool(p.isVisible)), proxies[0])
+        occ, b = chosen
+        visible = any(bool(p.isVisible) for _, p in proxies)
         comp = occ.component.name if occ else design.rootComponent.name
         stem = safe(comp if GENERIC.match(b.name) else '{} - {}'.format(comp, b.name))
         base, n = stem, 2
@@ -57,8 +89,13 @@ def export_items(design, scan):
             stem = '{} {}'.format(base, n)
             n += 1
         used.add(stem.lower())
-        out.append((occ, b, stem, bool(b.isVisible)))
+        out.append((occ, b, stem, visible, proxies))
     return out
+
+
+def export_items(design, scan):
+    """One (occ, body proxy, filename stem, visible) per unique printed native body."""
+    return [(o, b, s, v) for o, b, s, v, _ in export_groups(design, scan)]
 
 
 def refinement(name):
@@ -70,31 +107,82 @@ def refinement(name):
 _utilities = []
 
 
-def print_utilities(design, body):
-    """From options on one body: options on the whole root assembly are needlessly expensive."""
-    if not _utilities and body is not None:
+def print_utilities(design, candidates=None):
+    """Probe available print utilities from up to the first 3 candidate bodies/occurrences, falling
+    back to rootComponent. Stops immediately once createC3MFExportOptions returns a non-None options
+    object (availablePrintUtilities is app-wide). Never caches an empty list permanently."""
+    if _utilities:
+        return list(_utilities)
+    probes = []
+    if candidates is not None:
+        if isinstance(candidates, (list, tuple)):
+            for c in candidates:
+                if len(probes) >= 3:
+                    break
+                if isinstance(c, (list, tuple)) and len(c) >= 2:
+                    if c[1] is not None:
+                        probes.append(c[1])
+                    if len(probes) < 3 and c[0] is not None:
+                        probes.append(c[0])
+                elif c is not None:
+                    probes.append(c)
+        else:
+            probes.append(candidates)
+    if design is not None and getattr(design, 'rootComponent', None) is not None:
+        probes.append(design.rootComponent)
+    tmp = os.path.join(tempfile.gettempdir(), 'print_prep_probe.3mf')
+    for geom in probes:
+        if geom is None:
+            continue
         try:
-            o = design.exportManager.createC3MFExportOptions(
-                body, os.path.join(tempfile.gettempdir(), 'print_prep_probe.3mf'))
-            _utilities[:] = list(o.availablePrintUtilities) if o else []
+            o = design.exportManager.createC3MFExportOptions(geom, tmp)
         except Exception:
-            pass
-    return list(_utilities)
+            continue
+        if o is None:
+            continue
+        try:
+            found = list(o.availablePrintUtilities)
+        except Exception:
+            found = []
+        if found:
+            _utilities[:] = found
+        return found
+    return []
 
 
 def can_hand_off(util):
-    return bool(util) and (sys.platform == 'darwin' or os.path.isfile(util))
+    if not util:
+        return False
+    if sys.platform == 'darwin':
+        return util.strip().lower() != 'custom'
+    return os.path.isfile(util)
+
+
+def _argv_chunks(util, files, limit=28000):
+    batch, size = [], len(util) + 4
+    for f in files:
+        need = len(f) + 3
+        if batch and size + need > limit:
+            yield batch
+            batch, size = [], len(util) + 4
+        batch.append(f)
+        size += need
+    if batch:
+        yield batch
 
 
 def hand_off(util, files):
-    """Open all files in the print utility with a single launch. Returns an error text or ''."""
+    """Open all files in the print utility with a single launch (chunking argv on Windows if very long).
+    Returns an error text or ''."""
     if not files:
         return ''
     try:
         if os.path.isfile(util) and not util.endswith('.app'):
-            subprocess.Popen([util] + files, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            chunks = list(_argv_chunks(util, files)) if sys.platform == 'win32' else [list(files)]
+            for chunk in chunks:
+                subprocess.Popen([util] + chunk, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return ''
-        r = subprocess.run(['open', '-a', util] + files, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(['open', '-a', util] + list(files), capture_output=True, text=True, timeout=30)
         return '' if r.returncode == 0 else (r.stderr.strip() or 'open exited with {}'.format(r.returncode))
     except (OSError, subprocess.SubprocessError) as e:
         return str(e)
@@ -111,18 +199,41 @@ def _options(em, geom, path, mesh, util):
     return o
 
 
-def _match(files, base, body_name):
-    want = safe(body_name).lower()
-    for f in files:
-        rest = os.path.splitext(f)[0][len(base):].strip(' _-').lower()
-        if rest == want or rest == body_name.lower():
+def _match(files, base, body_name, single_body=False):
+    mf_files = [f for f in files if f.lower().endswith('.3mf')]
+    if not mf_files:
+        return None
+    bare = base + '.3mf'
+    if single_body and len(mf_files) == 1 and mf_files[0].lower() == bare.lower():
+        return mf_files[0]
+    wants = {w for w in (safe(body_name).lower(), (body_name or '').strip().lower()) if w}
+    if not wants:
+        return None
+    base_low = base.lower()
+    suffix_hits = []
+    for f in mf_files:
+        stem = os.path.splitext(f)[0]
+        rest = stem[len(base):] if stem.lower().startswith(base_low) else stem
+        rest = rest.strip(' _-').lower()
+        if not rest:
+            continue
+        if rest in wants:
             return f
-    hits = [f for f in files if body_name.lower() in f.lower()]
-    return hits[0] if len(hits) == 1 else None
+        if any(rest.endswith(sep + w) for w in wants for sep in ('_', '-', ' ')):
+            suffix_hits.append(f)
+    return suffix_hits[0] if len(suffix_hits) == 1 else None
+
+
+def _is_single_body_occ(design, occ):
+    try:
+        return (occ.bRepBodies.count if occ is not None else design.rootComponent.bRepBodies.count) == 1
+    except Exception:
+        return False
 
 
 def export_3mf(design, items, folder, mesh, send_util=None, progress=None):
-    """Body first; fall back to the parent occurrence with isOneFilePerBody.
+    """Body first (into a fresh temp file, verified non-empty, then copied to folder); fall back to
+    the parent occurrence with isOneFilePerBody.
     send_util: let Fusion send each body file to that utility (used when a single hand-off isn't possible).
     Returns report lines, counts and the written paths."""
     em = design.exportManager
@@ -138,44 +249,99 @@ def export_3mf(design, items, folder, mesh, send_util=None, progress=None):
                 break
             path = os.path.join(folder, stem + '.3mf')
             how = None
-            try:
-                o = _options(em, b, path, mesh, send_util)
-                if o and em.execute(o) and os.path.exists(path):
-                    how = 'body'
-            except Exception:
-                pass
-            if not how:
+            copy_err = None
+            if send_util:
+                backup_path = None
+                tmp_dir = tempfile.mkdtemp(dir=tmp_root)
+                if os.path.exists(path):
+                    try:
+                        backup_path = os.path.join(tmp_dir, 'backup.3mf')
+                        shutil.copyfile(path, backup_path)
+                        os.remove(path)
+                    except OSError as e:
+                        copy_err = str(e)
+                        backup_path = None
+                if not copy_err:
+                    try:
+                        o = _options(em, b, path, mesh, send_util)
+                        if o and em.execute(o) and os.path.isfile(path) and os.path.getsize(path) > 0:
+                            how = 'body'
+                    except Exception:
+                        pass
+                    if not how:
+                        if os.path.isfile(path):
+                            try:
+                                os.remove(path)
+                            except OSError:
+                                pass
+                        if backup_path and os.path.isfile(backup_path):
+                            try:
+                                shutil.copyfile(backup_path, path)
+                            except OSError:
+                                pass
+            else:
+                try:
+                    tmp_dir = tempfile.mkdtemp(dir=tmp_root)
+                    tmp_path = os.path.join(tmp_dir, stem + '.3mf')
+                    o = _options(em, b, tmp_path, mesh, None)
+                    if o and em.execute(o) and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+                        try:
+                            shutil.copyfile(tmp_path, path)
+                            how = 'body'
+                        except OSError as e:
+                            copy_err = str(e)
+                except Exception:
+                    pass
+            if not how and not copy_err:
                 ok = cache.get(core.path_of(occ))
                 if ok is None:
                     d = tempfile.mkdtemp(dir=tmp_root)
                     base = 'occ'
                     try:
                         o = _options(em, occ or design.rootComponent, os.path.join(d, base + '.3mf'), mesh, None)
-                        o.isOneFilePerBody = True
-                        em.execute(o)
+                        if o:
+                            o.isOneFilePerBody = True
+                            em.execute(o)
                     except Exception as e:
                         lines.append('  occurrence export failed for {}: {}'.format(stem, e))
                     ok = (d, base, sorted(os.listdir(d)))
                     cache[core.path_of(occ)] = ok
                 d, base, files = ok
-                f = _match(files, base, b.name)
+                f = _match(files, base, b.name, single_body=_is_single_body_occ(design, occ))
                 if f:
-                    shutil.copyfile(os.path.join(d, f), path)
-                    how = 'occurrence'
+                    src = os.path.join(d, f)
+                    if os.path.isfile(src) and os.path.getsize(src) > 0:
+                        try:
+                            shutil.copyfile(src, path)
+                            how = 'occurrence'
+                        except OSError as e:
+                            copy_err = str(e)
             n[how or 'failed'] += 1
             if how:
                 written.append(path)
-            lines.append('  [{}] {}'.format(how or 'FAILED', stem))
+                lines.append('  [{}] {}'.format(how, stem))
+            elif copy_err:
+                lines.append('  [FAILED] {}: {}'.format(stem, copy_err))
+            else:
+                lines.append('  [FAILED] {}'.format(stem))
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
     return lines, n, written
 
 
+def _folder_writable(folder):
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, prefix='.pp_write_test_', delete=True):
+            return True, ''
+    except OSError as e:
+        return False, str(e)
+
+
 # ---------------------------------------------------------------- command
 
 def created(args):
-    cmd = ui.new_command(args)
-    if ui.busy(cmd):
+    cmd, handlers = ui.begin_command(args)
+    if cmd is None:
         return
     des = ui.need_design()
     if not des:
@@ -185,19 +351,28 @@ def created(args):
     ex = export_settings(ui.CFG, ui.ST)
     t = log.Timer('Export dialog')
     scan = core.Scan(des, ui.CFG)
-    items = export_items(des, scan)
-    utils = print_utilities(des, items[0][1] if items else None)
+    groups = export_groups(des, scan)
+    utils = print_utilities(des, groups)
     t.lap('scan')
     log.info(t.summary())
-    n_vis = sum(1 for it in items if it[3])
+    n_vis = sum(1 for it in groups if it[3])
+    info_lines = [
+        '{} unique printed bodies ({} visible).'.format(len(groups), n_vis),
+        'Last folder: {}'.format(ex['last_folder'] or '(none)'),
+    ]
+    if scan.errors:
+        info_lines.append(scan.error_text())
     inputs = cmd.commandInputs
-    inputs.addTextBoxCommandInput('pp_info', 'Bodies', '{} unique printed bodies ({} visible).<br>Last folder: {}'.format(
-        len(items), n_vis, html.escape(ex['last_folder'] or '(none)')), 2, True)
+    inputs.addTextBoxCommandInput('pp_info', 'Bodies',
+                                  '<br>'.join(html.escape(s) for s in info_lines),
+                                  3 if scan.errors else 2, True)
     inputs.addBoolValueInput('pp_visible', 'Only visible bodies', True, '', True)
     mesh = inputs.addDropDownCommandInput('pp_mesh', 'Mesh refinement',
                                           adsk.core.DropDownStyles.TextListDropDownStyle)
-    for m in ('Low', 'Medium', 'High'):
+    for m in VALID_MESH:
         mesh.listItems.add(m, m == ex['mesh_refinement'])
+    if not mesh.selectedItem:
+        mesh.listItems.item(len(VALID_MESH) - 1).isSelected = True
     send = inputs.addBoolValueInput('pp_send', 'Send to print utility', True, '',
                                     bool(utils) and ex['send_to_print_utility'])
     send.isEnabled = bool(utils)
@@ -212,13 +387,44 @@ def created(args):
     def changed(a):
         if a.input.id == 'pp_send':
             util.isEnabled = a.input.value
-    ui.on(cmd.inputChanged, ui.Changed, changed)
-    ui.on(cmd.execute, ui.Event, lambda a: execute(a, items))
+
+    expected_doc_id = core.doc_id(des.parentDocument)
+    ui.on(cmd.inputChanged, ui.Changed, changed, handlers)
+    ui.on(cmd.execute, ui.Event, lambda a: execute(a, groups, expected_doc_id), handlers)
 
 
-def execute(args, items):
+def _select_todo(items, visible_only):
+    todo = []
+    for it in items:
+        if len(it) >= 5:
+            _o, _b, stem, _v, proxies = it[:5]
+            valid = [(po, pb) for po, pb in proxies if pb.isValid]
+            if not valid:
+                continue
+            vis_proxies = [(po, pb) for po, pb in valid if pb.isVisible]
+            if visible_only and not vis_proxies:
+                continue
+            chosen_o, chosen_b = vis_proxies[0] if vis_proxies else valid[0]
+            todo.append((chosen_o, chosen_b, stem))
+        else:
+            o, b, stem, v = it
+            if b.isValid and ((b.isVisible if hasattr(b, 'isVisible') else v) or not visible_only):
+                todo.append((o, b, stem))
+    return todo
+
+
+def execute(args, items, expected_doc_id=None):
     inputs = args.command.commandInputs
     des = ui.active_design()
+    if not des or (expected_doc_id and core.doc_id(des.parentDocument) != expected_doc_id):
+        ui.UI.messageBox('The active document changed before export started; please re-run Export Prints (3MF).',
+                         ui.TITLE)
+        return
+    visible_only = inputs.itemById('pp_visible').value
+    todo = _select_todo(items, visible_only)
+    if not todo:
+        ui.UI.messageBox('No matching printed bodies to export.', ui.TITLE)
+        return
     ex = export_settings(ui.CFG, ui.ST)
     dlg = ui.UI.createFolderDialog()
     dlg.title = 'Folder for printed 3MF files'
@@ -227,42 +433,47 @@ def execute(args, items):
     if dlg.showDialog() != adsk.core.DialogResults.DialogOK:
         return
     folder = dlg.folder
+    ok_write, write_err = _folder_writable(folder)
+    if not ok_write:
+        ui.UI.messageBox('Cannot write to folder {}:\n{}'.format(folder, write_err), ui.TITLE)
+        return
     send = inputs.itemById('pp_send').value
     util_in = inputs.itemById('pp_util')
     util = util_in.selectedItem.name if send and util_in.selectedItem else None
-    mesh_name = inputs.itemById('pp_mesh').selectedItem.name
+    mesh_in = inputs.itemById('pp_mesh')
+    mesh_name = mesh_in.selectedItem.name if mesh_in.selectedItem else 'High'
     ui.ST.setdefault('export', {}).update({'last_folder': folder, 'mesh_refinement': mesh_name,
                                            'send_to_print_utility': send})
     if util:
         ui.ST['export']['print_utility'] = util
-    core.save_json(core.data_dir('state.json'), ui.ST)
+    try:
+        core.save_json(core.data_dir('state.json'), ui.ST)
+    except OSError as e:
+        log.warning('failed to save export settings: {}'.format(e))
 
-    visible_only = inputs.itemById('pp_visible').value
-    todo = [(o, b, s) for o, b, s, v in items if b.isValid and (v or not visible_only)]
     single = bool(util) and can_hand_off(util)
     t = log.Timer('Export Prints (3MF)')
-    ui.STATE['busy'] = True
-    prog = ui.progress_dialog('Exporting', len(todo))
-    try:
-        lines, n, files = export_3mf(des, todo, folder, mesh_name, None if single or not util else util,
-                                     ui.ticker(prog, 'Exporting'))
-    finally:
-        prog.hide()
-        ui.STATE['busy'] = False
-    t.lap('export')
-    head = ['{} file(s) to {}'.format(n['body'] + n['occurrence'], folder),
-            '{} via body geometry, {} via occurrence fallback (isOneFilePerBody), {} failed{}'.format(
-                n['body'], n['occurrence'], n['failed'], ', cancelled' if n['cancelled'] else '')]
-    if util and single and files and not n['cancelled']:
-        err = hand_off(util, files)
-        head.append('Handed {} file(s) to {} in one go.'.format(len(files), util) if not err
-                    else 'Could not open the files in {}: {}'.format(util, err))
-    elif util and not single:
-        head.append('Each body file was sent to {} by Fusion (single hand-off needs macOS or an executable '
-                    'path).'.format(util))
-        if n['occurrence']:
-            head.append('Occurrence-fallback files were not sent to {}.'.format(util))
-    t.lap('hand-off')
+    with ui.busy_guard():
+        prog = ui.progress_dialog('Exporting', len(todo))
+        try:
+            lines, n, files = export_3mf(des, todo, folder, mesh_name, None if single or not util else util,
+                                         ui.ticker(prog, 'Exporting'))
+        finally:
+            prog.hide()
+        t.lap('export')
+        head = ['{} file(s) to {}'.format(n['body'] + n['occurrence'], folder),
+                '{} via body geometry, {} via occurrence fallback (isOneFilePerBody), {} failed{}'.format(
+                    n['body'], n['occurrence'], n['failed'], ', cancelled' if n['cancelled'] else '')]
+        if util and single and files and not n['cancelled']:
+            err = hand_off(util, files)
+            head.append('Handed {} file(s) to {} in one go.'.format(len(files), util) if not err
+                        else 'Could not open the files in {}: {}'.format(util, err))
+        elif util and not single:
+            head.append('Each body file was sent to {} by Fusion (single hand-off needs macOS or an executable '
+                        'path).'.format(util))
+            if n['occurrence']:
+                head.append('Occurrence-fallback files were not sent to {}.'.format(util))
+        t.lap('hand-off')
     head.append(t.summary())
     log.palette(head + lines)
     ui.UI.messageBox('\n'.join(head + [''] + lines[:40] + (['...'] if len(lines) > 40 else [])), ui.TITLE)

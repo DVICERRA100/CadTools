@@ -15,6 +15,7 @@ constant and adds detail at 32). Odd-pixel strokes sit on pixel centres so they 
 import math
 import os
 import shutil
+import tempfile
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
@@ -132,7 +133,7 @@ class Canvas:
         self.paint(ImageChops.subtract(outer, inner), stroke, sa, back=True)
 
     def render(self):
-        out = self.layers[0][0]
+        out = self.layers[0][0].copy()
         for img, knock in self.layers[1:]:
             if knock:
                 m = img.getchannel('A')
@@ -149,7 +150,7 @@ class Canvas:
 
 def dashes(pts, on, off, closed=False):
     pts = list(pts) + ([pts[0]] if closed else [])
-    segs, pos, draw = [], 0.0, True
+    segs, draw = [], True
     budget = on
     for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
         L, t = math.hypot(x1 - x0, y1 - y0), 0.0
@@ -301,7 +302,7 @@ def mirror_halves(c):
 def icon_mirror(c, on=None):
     mirror_halves(c)
     c.badge()
-    check_badge(c, 7.5, 12.5, 3.5)
+    check_badge(c, 7.5, 12.0, 3.25)
 
 
 # (command id, label for the preview, draw function, is toggle) in panel order
@@ -383,20 +384,39 @@ def toolclip(cid):
 # ---------------------------------------------------------------- write + preview
 
 def write_all():
-    if os.path.isdir(OUT):
-        shutil.rmtree(OUT)
+    parent = os.path.dirname(OUT)
+    os.makedirs(parent, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix='.resources_tmp_', dir=parent)
     out = {}
-    for cid, _, fn, toggle in ICONS:
-        for on in ((False, True) if toggle else (None,)):
-            folder = os.path.join(OUT, cid, ('on' if on else 'off') if toggle else '')
-            os.makedirs(folder, exist_ok=True)
-            for theme, sfx in SUFFIX.items():
-                for grid, scale, name in SIZES:
-                    img = draw(fn, grid, scale, theme, on)
-                    img.save(os.path.join(folder, name + sfx + '.png'))
-                    out[cid, on, theme, grid, scale] = img
-        toolclip(cid).save(os.path.join(OUT, cid, 'toolclip.png'))
-        print('wrote', os.path.relpath(os.path.join(OUT, cid), ROOT))
+    try:
+        for cid, _, fn, toggle in ICONS:
+            for on in ((False, True) if toggle else (None,)):
+                folder = os.path.join(staging, cid, ('on' if on else 'off') if toggle else '')
+                os.makedirs(folder, exist_ok=True)
+                for theme, sfx in SUFFIX.items():
+                    for grid, scale, name in SIZES:
+                        img = draw(fn, grid, scale, theme, on)
+                        img.save(os.path.join(folder, name + sfx + '.png'))
+                        out[cid, on, theme, grid, scale] = img
+            toolclip(cid).save(os.path.join(staging, cid, 'toolclip.png'))
+        backup = None
+        if os.path.isdir(OUT):
+            backup = tempfile.mkdtemp(prefix='.resources_old_', dir=parent)
+            os.rmdir(backup)
+            os.rename(OUT, backup)
+        try:
+            os.rename(staging, OUT)
+        except Exception:
+            if backup and os.path.isdir(backup) and not os.path.exists(OUT):
+                os.rename(backup, OUT)
+            raise
+        if backup:
+            shutil.rmtree(backup, ignore_errors=True)
+        for cid, *_ in ICONS:
+            print('wrote', os.path.relpath(os.path.join(OUT, cid), ROOT))
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return out
 
 
@@ -467,7 +487,9 @@ def preview(icons):
         x = 16 + (i % 3) * 312
         y = clips_top + 34 + (i // 3) * (104 + 34)
         d.text((x, y), label, font=font(11), fill=(104, 110, 118))
-        sheet.alpha_composite(Image.open(os.path.join(OUT, cid, 'toolclip.png')), (x, y + 16))
+        with Image.open(os.path.join(OUT, cid, 'toolclip.png')) as clip:
+            sheet.alpha_composite(clip, (x, y + 16))
+    os.makedirs(os.path.dirname(PREVIEW), exist_ok=True)
     sheet.convert('RGB').save(PREVIEW)
     print('wrote', os.path.relpath(PREVIEW, ROOT))
 

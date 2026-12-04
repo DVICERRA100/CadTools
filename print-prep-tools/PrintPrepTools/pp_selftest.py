@@ -27,7 +27,11 @@ APP = adsk.core.Application.get()
 UI = APP.userInterface
 T = {}
 HANDLERS = []
+PROBE_HANDLERS = []
 EVENTS = []
+TIMERS = []
+_TIMER_LOCK = threading.Lock()
+PROBE_TIMEOUT_S = 10.0
 
 
 class _Handler:
@@ -59,13 +63,23 @@ class Execute(_Handler, adsk.core.CommandEventHandler):
 
 
 def created(args):
-    cmd = ui.new_command(args)
+    cmd, handlers = ui.begin_command(args)
+    if cmd is None:
+        return
     ui.auto_execute(cmd)
-    ui.on(cmd.execute, ui.Event, lambda _a: begin())
+    ui.on(cmd.execute, ui.Event, lambda _a: begin(), handlers)
 
 
 def start():
-    ev = APP.registerCustomEvent(EVENT_ID)
+    try:
+        APP.unregisterCustomEvent(EVENT_ID)
+    except Exception:
+        pass
+    try:
+        ev = APP.registerCustomEvent(EVENT_ID)
+    except Exception as e:
+        log.warning('self test could not register custom event: {}'.format(e))
+        return
     h = Custom(step)
     ev.add(h)
     HANDLERS.append(h)
@@ -76,21 +90,44 @@ def start():
     EVENTS.append((UI.commandTerminated, h))
 
 
+def _cancel_timers():
+    with _TIMER_LOCK:
+        timers = list(TIMERS)
+        TIMERS.clear()
+    for tm in timers:
+        try:
+            tm.cancel()
+        except Exception:
+            pass
+
+
+def _release_busy():
+    if T.pop('owns_busy', False):
+        ui.STATE['busy'] = False
+
+
 def stop():
-    for ev, h in EVENTS:
+    _cancel_timers()
+    for ev, h in list(EVENTS):
         try:
             ev.remove(h)
         except Exception:
             pass
     EVENTS.clear()
     HANDLERS.clear()
+    PROBE_HANDLERS.clear()
+    _release_busy()
+    T.clear()
     try:
         APP.unregisterCustomEvent(EVENT_ID)
     except Exception:
         pass
-    d = UI.commandDefinitions.itemById(PROBE_ID)
-    if d:
-        d.deleteMe()
+    try:
+        d = UI.commandDefinitions.itemById(PROBE_ID)
+        if d:
+            d.deleteMe()
+    except Exception:
+        pass
 
 
 def begin():
@@ -98,11 +135,33 @@ def begin():
     if T.get('stage'):
         log.palette(['Self test already running (stage {})'.format(T['stage'])])
         return
+    if ui.STATE['busy']:
+        log.palette(['Busy with another {} operation; try again when it finishes.'.format(ui.TITLE)])
+        return
     APP.fireCustomEvent(EVENT_ID, 'start')
 
 
 def later(seconds, what):
-    threading.Timer(seconds, lambda: APP.fireCustomEvent(EVENT_ID, what)).start()
+    holder = []
+
+    def _fire():
+        with _TIMER_LOCK:
+            if holder and holder[0] in TIMERS:
+                TIMERS.remove(holder[0])
+        if not T.get('stage'):
+            return
+        try:
+            APP.fireCustomEvent(EVENT_ID, what)
+        except Exception:
+            pass
+
+    tm = threading.Timer(seconds, _fire)
+    tm.daemon = True
+    holder.append(tm)
+    with _TIMER_LOCK:
+        TIMERS.append(tm)
+    tm.start()
+    return tm
 
 
 def res(label, value):
@@ -142,11 +201,18 @@ def step(args):
         do_start()
     elif what == 'check':
         do_check()
+    elif what == 'probe_timeout':
+        if T.get('stage') == 'probe':
+            res('probe command', 'TIMED OUT after {:.0f} s'.format(PROBE_TIMEOUT_S))
+            finish()
 
 
 def do_start():
+    _cancel_timers()
+    PROBE_HANDLERS.clear()
     T.clear()
-    T.update(stage='start', lines=[], prev=APP.activeDocument, docs=[], t0=time.time())
+    ui.STATE['busy'] = True
+    T.update(stage='start', lines=[], prev=APP.activeDocument, docs=[], t0=time.time(), owns_busy=True)
     a = APP.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
     T['docs'].append(a)
     res('fresh design isModified', a.isModified)
@@ -196,8 +262,9 @@ def do_start():
     d = UI.commandDefinitions.addButtonDefinition(PROBE_ID, 'Print Prep Tools self-test probe', 'temporary')
     h = Created(probe_created)
     d.commandCreated.add(h)
-    HANDLERS.append(h)
+    PROBE_HANDLERS.append(h)
     T['stage'] = 'probe'
+    later(PROBE_TIMEOUT_S, 'probe_timeout')
     d.execute()
 
 
@@ -206,10 +273,12 @@ def probe_created(args):
     cmd.isAutoExecute = True
     h = Execute(probe_execute)
     cmd.execute.add(h)
-    HANDLERS.append(h)
+    PROBE_HANDLERS.append(h)
 
 
 def probe_execute(_args):
+    if not T or not T.get('docs'):
+        return
     by = by_path(T['docs'][0])
     t = time.perf_counter()
     for k in range(50):
@@ -230,6 +299,8 @@ def terminated(args):
 
 
 def do_check():
+    if not T or not T.get('docs') or not T.get('stage'):
+        return
     a = T['docs'][0]
     if T['stage'] == 'undo':
         res('probe command ran (3 visibility changes in one execute)', bool(T.get('probe_ran')))
@@ -257,6 +328,7 @@ def do_check():
 
 
 def finish():
+    _cancel_timers()
     for d in list(T.get('docs', [])):
         try:
             if d.isValid and d.dataFile is None:
@@ -265,11 +337,19 @@ def finish():
             pass
     prev = T.get('prev')
     if prev and prev.isValid:
-        prev.activate()
-    d = UI.commandDefinitions.itemById(PROBE_ID)
-    if d:
-        d.deleteMe()
-    lines = T.get('lines', [])
+        try:
+            prev.activate()
+        except Exception:
+            pass
+    try:
+        d = UI.commandDefinitions.itemById(PROBE_ID)
+        if d:
+            d.deleteMe()
+    except Exception:
+        pass
+    PROBE_HANDLERS.clear()
+    _release_busy()
+    lines = list(T.get('lines', []))
     T.clear()
     log.palette(['Self test:'] + ['   ' + x for x in lines])
     UI.messageBox('\n'.join(lines), TITLE)
@@ -277,8 +357,10 @@ def finish():
 
 def fail(tb):
     log.error('self test failed\n' + tb)
-    T.setdefault('lines', []).append('FAILED: ' + tb.strip().splitlines()[-1])
+    tb_lines = tb.strip().splitlines()
+    T.setdefault('lines', []).append('FAILED: ' + (tb_lines[-1] if tb_lines else 'Unknown error'))
     try:
         finish()
     except Exception:
+        _release_busy()
         log.error(traceback.format_exc())

@@ -1,6 +1,8 @@
 """Fusion UI plumbing shared by every feature: event handlers, settings, busy guard, progress, icons."""
 
 import collections
+import contextlib
+import itertools
 import os
 import traceback
 
@@ -23,7 +25,8 @@ UI = APP.userInterface
 CFG = {}
 ST = {}
 STATE = {'busy': False}
-CMD_HANDLERS = []
+CMD_HANDLERS = {}
+_cmd_seq = itertools.count(1)
 
 # A feature's toolbar button. toggle: the icon swaps between resources/<id>/off and /on.
 # promoted: shown on the toolbar, not only in the panel drop-down. separator: id of a separator placed before it.
@@ -33,9 +36,12 @@ Command = collections.namedtuple('Command', 'id name toggle tooltip promoted sep
 def fail():
     tb = traceback.format_exc()
     log.error(tb)
+    lines = tb.strip().splitlines()
+    summary = lines[-1] if lines else 'Unknown error'
     UI.messageBox('{} failed: {}\n\nFull traceback in the Text Commands palette and in\n{}'.format(
-        TITLE, tb.strip().splitlines()[-1], log.log_path()), TITLE)
-    log.palette(tb.strip().splitlines())
+        TITLE, summary, log.log_path()), TITLE)
+    if lines:
+        log.palette(lines, write_log=False)
 
 
 def active_design():
@@ -56,6 +62,17 @@ def auto_execute(cmd):
         pass
 
 
+@contextlib.contextmanager
+def busy_guard():
+    """Hold STATE['busy'] for the owning operation and always restore it on exit."""
+    prev = STATE['busy']
+    STATE['busy'] = True
+    try:
+        yield
+    finally:
+        STATE['busy'] = prev
+
+
 class _Handler:
     quiet = False
 
@@ -67,7 +84,6 @@ class _Handler:
         try:
             self.fn(args)
         except Exception:
-            STATE['busy'] = False
             if not self.quiet:
                 fail()
                 return
@@ -103,16 +119,34 @@ class Custom(_Handler, adsk.core.CustomEventHandler):
     pass
 
 
-def on(event, cls, fn, store=CMD_HANDLERS):
+def on(event, cls, fn, store=None):
+    if store is None:
+        store = CMD_HANDLERS.setdefault('_misc', [])
     h = cls(fn)
     event.add(h)
     store.append(h)
     return h
 
 
-def new_command(args):
-    CMD_HANDLERS.clear()
-    return args.command
+def begin_command(args, on_destroy=None):
+    """Check busy() before mutating handler storage, then allocate a per-command handler bucket
+    that cleans itself up on cmd.destroy. Returns (cmd, handlers) or (None, None) when busy."""
+    cmd = args.command
+    if busy(cmd):
+        return None, None
+    token = next(_cmd_seq)
+    bucket = []
+    CMD_HANDLERS[token] = bucket
+
+    def _cleanup(a):
+        try:
+            if on_destroy is not None:
+                on_destroy(a)
+        finally:
+            CMD_HANDLERS.pop(token, None)
+
+    on(cmd.destroy, Event, _cleanup, bucket)
+    return cmd, bucket
 
 
 def busy(cmd):
@@ -161,5 +195,5 @@ def set_checked(cmd_id, value):
     # is shown by swapping between the off/on icon folders.
     d = UI.commandDefinitions.itemById(cmd_id)
     folder = icon_folder(cmd_id, value)
-    if d and d.resourceFolder != folder:
+    if d and os.path.isdir(folder) and d.resourceFolder != folder:
         d.resourceFolder = folder

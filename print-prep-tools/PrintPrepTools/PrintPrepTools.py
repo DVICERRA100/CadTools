@@ -56,13 +56,21 @@ def enabled_features():
 def sync_checks(_args=None):
     for m in STATE['features']:
         if m.COMMAND.toggle:
-            m.sync()
+            try:
+                m.sync()
+            except Exception:
+                log.warning('sync failed for {}'.format(m.COMMAND.id))
 
 
 def get_panel():
     ws = ui.UI.workspaces.itemById(WS_ID)
+    if ws is None:
+        return None, False
     try:
-        panels = ws.toolbarTabs.itemById(TAB_ID).toolbarPanels
+        tab = ws.toolbarTabs.itemById(TAB_ID)
+        if tab is None:
+            return ws.toolbarPanels.itemById(FALLBACK_PANEL_ID), False
+        panels = tab.toolbarPanels
         panel = panels.itemById(PANEL_ID)
         if not panel:
             try:
@@ -71,10 +79,17 @@ def get_panel():
                 panel = panels.add(PANEL_ID, ui.TITLE)
         return panel, True
     except Exception:
-        return ws.toolbarPanels.itemById(FALLBACK_PANEL_ID), False
+        try:
+            return ws.toolbarPanels.itemById(FALLBACK_PANEL_ID), False
+        except Exception:
+            return None, False
 
 
 def add_command(panel, c, created):
+    if panel:
+        stale = panel.controls.itemById(c.id)
+        if stale:
+            stale.deleteMe()
     defs = ui.UI.commandDefinitions
     old = defs.itemById(c.id)
     if old:
@@ -85,11 +100,12 @@ def add_command(panel, c, created):
     if os.path.exists(clip):
         d.toolClipFilename = clip
     ui.on(d.commandCreated, ui.Created, created, HANDLERS)
-    if c.separator and not panel.controls.itemById(c.separator):
-        panel.controls.addSeparator(c.separator)
-    ctl = panel.controls.itemById(c.id) or panel.controls.addCommand(d)
-    ctl.isPromoted = c.promoted
-    ctl.isPromotedByDefault = c.promoted
+    if panel:
+        if c.separator and not panel.controls.itemById(c.separator):
+            panel.controls.addSeparator(c.separator)
+        ctl = panel.controls.addCommand(d)
+        ctl.isPromoted = c.promoted
+        ctl.isPromotedByDefault = c.promoted
 
 
 def run(_context):
@@ -97,9 +113,12 @@ def run(_context):
         for m in MODULES:
             importlib.reload(m)
         log.setup()
-        migrated = core.migrate_legacy_data()
-        if migrated:
-            log.info('copied settings and isolation snapshots from ' + migrated)
+        try:
+            migrated = core.migrate_legacy_data()
+            if migrated:
+                log.info('copied settings and isolation snapshots from ' + migrated)
+        except OSError as e:
+            log.warning('legacy data migration failed: {}'.format(e))
         ui.CFG.clear()
         ui.CFG.update(core.load_config(CFG_PATH))
         ui.ST.clear()
@@ -108,6 +127,8 @@ def run(_context):
         log.info('started; config schema {}, features {}'.format(
             ui.CFG.get('schema'), ', '.join(m.COMMAND.name for m in STATE['features'])))
         panel, own = get_panel()
+        if panel is None:
+            raise RuntimeError('Fusion Solid workspace toolbar panel not found')
         STATE.update(panel=panel, own_panel=own)
         for m in STATE['features']:
             add_command(panel, m.COMMAND, m.created)
@@ -122,11 +143,12 @@ def run(_context):
             EVENTS.append((ui.APP.startupCompleted, h))
     except Exception:
         ui.fail()
+        stop(None)
 
 
 def stop(_context):
     try:
-        for ev, h in EVENTS:
+        for ev, h in list(EVENTS):
             try:
                 ev.remove(h)
             except Exception:
@@ -135,19 +157,39 @@ def stop(_context):
         panel = STATE['panel']
         for m in [m for _, m in FEATURES] + [selftest]:
             if hasattr(m, 'stop'):
-                m.stop()
+                try:
+                    m.stop()
+                except Exception:
+                    log.warning('stop failed for {}'.format(m.COMMAND.id))
             for ctl_id in (m.COMMAND.id, m.COMMAND.separator):
-                ctl = panel.controls.itemById(ctl_id) if panel and ctl_id else None
-                if ctl:
-                    ctl.deleteMe()
-            d = ui.UI.commandDefinitions.itemById(m.COMMAND.id)
-            if d:
-                d.deleteMe()
-        if panel and STATE['own_panel'] and panel.controls.count == 0:
-            panel.deleteMe()
-        HANDLERS.clear()
-        ui.CMD_HANDLERS.clear()
+                if panel and ctl_id:
+                    try:
+                        ctl = panel.controls.itemById(ctl_id)
+                        if ctl:
+                            ctl.deleteMe()
+                    except Exception:
+                        pass
+            try:
+                d = ui.UI.commandDefinitions.itemById(m.COMMAND.id)
+                if d:
+                    d.deleteMe()
+            except Exception:
+                pass
+        if panel and STATE['own_panel']:
+            try:
+                if panel.controls.count == 0:
+                    panel.deleteMe()
+            except Exception:
+                pass
         log.info('stopped')
-        log.shutdown()
     except Exception:
         ui.fail()
+    finally:
+        STATE.update(panel=None, own_panel=False, features=[])
+        HANDLERS.clear()
+        ui.CMD_HANDLERS.clear()
+        ui.STATE['busy'] = False
+        try:
+            log.shutdown()
+        except Exception:
+            pass

@@ -5,6 +5,7 @@ toggle off restores exactly that. Designs isolated by Cricket Tools v1.0 carry t
 design attribute instead; those are restored from it once and the attribute is removed."""
 
 import collections
+import hashlib
 import json
 import os
 import re
@@ -34,31 +35,111 @@ MEMORY = {}
 
 # ---------------------------------------------------------------- snapshot storage (outside the design)
 
-def state_file(doc):
+def _has_data_file(doc):
+    try:
+        return bool(doc.dataFile and doc.dataFile.id)
+    except Exception:
+        return False
+
+
+def _unsaved_key(doc):
+    cid = getattr(doc, 'creationId', None)
+    return 'unsaved:' + (cid if cid else str(id(doc)))
+
+
+def _doc_key(doc):
+    if _has_data_file(doc):
+        return core.doc_id(doc)
+    return _unsaved_key(doc)
+
+
+def _comp_key(comp):
+    try:
+        return core.doc_id(comp.parentDesign.parentDocument), comp.id
+    except Exception:
+        return '', comp.id
+
+
+def _legacy_state_file(doc):
     return core.data_dir('state', re.sub(r'[^\w.-]+', '_', core.doc_id(doc)) + '.json')
 
 
+def state_file(doc):
+    did = core.doc_id(doc)
+    prefix = re.sub(r'[^\w.-]+', '_', did)[:60]
+    digest = hashlib.sha256(did.encode('utf-8')).hexdigest()[:12]
+    return core.data_dir('state', '{}_{}.json'.format(prefix, digest))
+
+
+def _valid_snapshot(snap, doc):
+    if not isinstance(snap, dict):
+        return False
+    if snap.get('doc_id') != core.doc_id(doc):
+        return False
+    if not any(k in snap for k in ('occ', 'body', 'folder')):
+        return False
+    for k in ('occ', 'folder'):
+        rows = snap.get(k, [])
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not (isinstance(row, (list, tuple)) and len(row) == 2
+                    and isinstance(row[0], str) and isinstance(row[1], bool)):
+                return False
+    rows = snap.get('body', [])
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not (isinstance(row, (list, tuple)) and len(row) == 3
+                and isinstance(row[0], str) and isinstance(row[1], str) and isinstance(row[2], bool)):
+            return False
+    return True
+
+
 def load_snapshot(doc):
-    k = core.doc_id(doc)
-    if k not in MEMORY:
-        snap = core.load_json(state_file(doc))
-        if not snap:
+    k = _doc_key(doc)
+    if k in MEMORY:
+        return MEMORY[k]
+    if not _has_data_file(doc):
+        return None
+    path = state_file(doc)
+    if not os.path.exists(path):
+        legacy = _legacy_state_file(doc)
+        if os.path.exists(legacy):
+            path = legacy
+        else:
+            uk = _unsaved_key(doc)
+            if uk in MEMORY:
+                snap = dict(MEMORY.pop(uk))
+                snap['doc_id'] = core.doc_id(doc)
+                MEMORY[k] = snap
+                return snap
             return None
-        MEMORY[k] = snap
-    return MEMORY[k]
+    snap = core.load_json(path)
+    if not _valid_snapshot(snap, doc):
+        return None
+    MEMORY[k] = snap
+    return snap
 
 
 def save_snapshot(doc, snap):
-    MEMORY[core.doc_id(doc)] = snap
-    core.save_json(state_file(doc), snap)
+    data = dict(snap)
+    data.setdefault('doc_id', core.doc_id(doc))
+    if _has_data_file(doc):
+        core.save_json(state_file(doc), data)
+        MEMORY.pop(_unsaved_key(doc), None)
+    MEMORY[_doc_key(doc)] = data
 
 
 def clear_snapshot(doc):
-    MEMORY.pop(core.doc_id(doc), None)
-    try:
-        os.remove(state_file(doc))
-    except OSError:
-        pass
+    MEMORY.pop(_doc_key(doc), None)
+    MEMORY.pop(_unsaved_key(doc), None)
+    if _has_data_file(doc):
+        for p in (state_file(doc), _legacy_state_file(doc)):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 def legacy_attribute(design):
@@ -70,7 +151,9 @@ def isolation_state(design):
     if legacy_attribute(design):
         return 'legacy'
     doc = design.parentDocument
-    if core.doc_id(doc) in MEMORY or os.path.exists(state_file(doc)):
+    if _doc_key(doc) in MEMORY or _unsaved_key(doc) in MEMORY:
+        return 'snapshot'
+    if _has_data_file(doc) and (os.path.exists(state_file(doc)) or os.path.exists(_legacy_state_file(doc))):
         return 'snapshot'
     return None
 
@@ -133,6 +216,9 @@ def plan_isolate(design, cfg, printed, state=None):
         for o in core.ancestors(occ):
             nodes.setdefault(o.fullPathName, o)
 
+    if report['targets'] == 0:
+        return [], report
+
     changes = []
     for path, occ in nodes.items():
         if occ is not None and not st.occ(occ, path):
@@ -141,10 +227,14 @@ def plan_isolate(design, cfg, printed, state=None):
     seen = set()
     for path, occ in nodes.items():
         comp = occ.component if occ else root
-        bodies = list(occ.bRepBodies if occ else root.bRepBodies)
-        if not bodies or comp.id in seen:
+        try:
+            bodies = list(occ.bRepBodies if occ else root.bRepBodies)
+        except Exception:
             continue
-        seen.add(comp.id)
+        ck = _comp_key(comp)
+        if not bodies or ck in seen:
+            continue
+        seen.add(ck)
         mine = targets.get(path, set())
         folder_on = st.folder(comp, path)
         if not (allow_linked or own.owned(comp)):
@@ -165,14 +255,20 @@ def plan_isolate(design, cfg, printed, state=None):
                 changes.append(vis.change('body', path, b, want, b.name))
 
     for path, occ in nodes.items():
-        kids = root.occurrences if occ is None else occ.childOccurrences
+        try:
+            kids = list(root.occurrences if occ is None else occ.childOccurrences)
+        except Exception:
+            continue
         parent_owned = occ is None or own.owned(occ.component)
         for c in kids:
-            p = c.fullPathName
-            if p not in nodes and st.occ(c, p):
-                changes.append(vis.change('occ', p, c, False))
-                if not parent_owned:
-                    report['nested_linked_occ'] += 1
+            try:
+                p = c.fullPathName
+                if p not in nodes and st.occ(c, p):
+                    changes.append(vis.change('occ', p, c, False))
+                    if not parent_owned:
+                        report['nested_linked_occ'] += 1
+            except Exception:
+                continue
     return changes, report
 
 
@@ -198,6 +294,45 @@ def occurrence_map(design):
     return out
 
 
+def _ensure_visible_ancestors(changes, occ_by_path):
+    """For any pending write whose target currently differs from want and sits under a hidden
+    ancestor not already being turned ON, temporarily turn that ancestor ON before the child
+    write and back OFF afterwards so Fusion applies the child write reliably."""
+    turning_on = {c['path'] for c in changes if c['kind'] == 'occ' and c['want']}
+    turning_off = {c['path'] for c in changes if c['kind'] == 'occ' and not c['want']}
+    temp = collections.OrderedDict()
+    for c in changes:
+        e = c['entity']
+        try:
+            needs_write = (e.isBodiesFolderLightBulbOn != c['want'] if c['kind'] == 'folder'
+                           else e.isLightBulbOn != c['want'])
+        except Exception:
+            needs_write = False
+        if not needs_write:
+            continue
+        path = c['path']
+        if not path:
+            continue
+        occ = occ_by_path.get(path)
+        if occ is None:
+            continue
+        anc = occ.assemblyContext if c['kind'] == 'occ' else occ
+        while anc is not None:
+            try:
+                ap = anc.fullPathName
+                if ap not in turning_on and not anc.isLightBulbOn:
+                    temp.setdefault(ap, anc)
+                anc = anc.assemblyContext
+            except Exception:
+                break
+    extra = []
+    for ap, anc in temp.items():
+        extra.append(vis.change('occ', ap, anc, True))
+        if ap not in turning_off:
+            extra.append(vis.change('occ', ap, anc, False))
+    return changes + extra
+
+
 def restore_changes(design, snap):
     """Changes back to the recorded values. Returns (changes, entries no longer found)."""
     by = occurrence_map(design)
@@ -211,7 +346,10 @@ def restore_changes(design, snap):
             changes.append(vis.change('occ', path, o, old))
     for node, name, old in snap.get('body', []):
         holder = root if node == '' else by.get(node)
-        b = holder.bRepBodies.itemByName(name) if holder else None
+        try:
+            b = holder.bRepBodies.itemByName(name) if holder else None
+        except Exception:
+            b = None
         if b is None:
             missing += 1
         else:
@@ -222,30 +360,43 @@ def restore_changes(design, snap):
             missing += 1
         else:
             changes.append(vis.change('folder', node, comp, old))
-    return changes, missing
+    return _ensure_visible_ancestors(changes, by), missing
 
 
 def legacy_state(design):
     a = legacy_attribute(design)
-    return json.loads(a.value) if a else None
+    if not a:
+        return None
+    try:
+        state = json.loads(a.value)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(state, dict):
+        return None
+    for k in ('occ', 'body', 'folder'):
+        if k in state and not isinstance(state[k], dict):
+            return None
+    return state
 
 
 def legacy_changes(design, state):
     """Changes back to a legacy (v1, full visibility) snapshot, for values that differ now."""
     occ_s, body_s, folder_s = state.get('occ', {}), state.get('body', {}), state.get('folder', {})
     root = design.rootComponent
-    changes, seen, errors = [], set(), 0
+    changes, seen_comp, seen_body, errors = [], set(), set(), 0
+    occ_by_path = {}
 
     def comp_changes(comp, path, bodies, prefix):
-        if comp.id not in seen:
-            seen.add(comp.id)
+        ck = _comp_key(comp)
+        if ck not in seen_comp:
+            seen_comp.add(ck)
             if comp.name in folder_s and comp.isBodiesFolderLightBulbOn != folder_s[comp.name]:
                 changes.append(vis.change('folder', path, comp, folder_s[comp.name]))
         for b in bodies:
             k = '{}|{}'.format(prefix, b.name)
-            nk = (comp.id, b.name)
-            if k in body_s and nk not in seen and b.isLightBulbOn != body_s[k]:
-                seen.add(nk)
+            bk = core.body_key(b)
+            if k in body_s and bk not in seen_body and b.isLightBulbOn != body_s[k]:
+                seen_body.add(bk)
                 changes.append(vis.change('body', path, b, body_s[k], b.name))
 
     comp_changes(root, '', list(root.bRepBodies), 'ROOT')
@@ -253,12 +404,13 @@ def legacy_changes(design, state):
     for o in core.all_occurrences(root, broken):
         try:
             p = o.fullPathName
+            occ_by_path[p] = o
             if p in occ_s and o.isLightBulbOn != occ_s[p]:
                 changes.append(vis.change('occ', p, o, occ_s[p]))
             comp_changes(o.component, p, list(o.bRepBodies), p)
         except Exception:
             errors += 1
-    return changes, errors + len(broken)
+    return _ensure_visible_ancestors(changes, occ_by_path), errors + len(broken)
 
 
 # ---------------------------------------------------------------- command
@@ -274,12 +426,11 @@ def sync(_args=None):
 
 
 def created(args):
-    cmd = ui.new_command(args)
-    if ui.busy(cmd):
+    cmd, handlers = ui.begin_command(args, on_destroy=sync)
+    if cmd is None:
         return
     ui.auto_execute(cmd)
-    ui.on(cmd.execute, ui.Event, execute)
-    ui.on(cmd.destroy, ui.Event, sync)
+    ui.on(cmd.execute, ui.Event, execute, handlers)
 
 
 def execute(_args):
@@ -287,8 +438,7 @@ def execute(_args):
     if not des:
         return
     doc = des.parentDocument
-    ui.STATE['busy'] = True
-    try:
+    with ui.busy_guard():
         before = core.modified_docs(ui.APP)
         mode = isolation_state(des)
         if mode == 'legacy':
@@ -304,10 +454,11 @@ def execute(_args):
         dirty = sorted(core.modified_docs(ui.APP) - before - {core.doc_name(doc)})
         if dirty:
             lines.append('Now also marked modified (unsaved): ' + ', '.join(dirty))
-    finally:
-        ui.STATE['busy'] = False
     ui.set_checked(COMMAND.id, isolated)
-    ui.APP.activeViewport.refresh()
+    sync()
+    vp = getattr(ui.APP, 'activeViewport', None)
+    if vp:
+        vp.refresh()
     log.palette(lines)
 
 
@@ -317,12 +468,24 @@ def _isolate(des):
     t.lap('scan')
     changes, rep = plan_isolate(des, ui.CFG, scan.printed)
     t.lap('plan')
+    if rep['targets'] == 0:
+        if rep['skipped_hidden']:
+            msg = ('Isolate: no visible printed bodies to isolate ({} hidden printed body instance(s) '
+                   'skipped; visibility unchanged).').format(rep['skipped_hidden'])
+        else:
+            msg = 'Isolate: no printed bodies found; visibility unchanged.'
+        lines = [msg]
+        if scan.errors:
+            lines.append(scan.error_text())
+        lines.append(t.summary())
+        return lines, False
     if not changes:
         return ['Isolate: nothing to change ({} printed body instance(s) found).'.format(len(scan.printed))], False
     save_snapshot(des.parentDocument, snapshot(des, changes, rep))
     t.lap('snapshot')
     writes, done = ui.run_changes(changes, 'Isolating')
     t.lap('write')
+    sync()
     lines = ['Isolated {} printed body instance(s): {} light bulb write(s) ({}).{}'.format(
         rep['targets'], writes, vis.counts(changes), '' if done else ' CANCELLED part-way; click again to restore.')]
     if rep['skipped_hidden']:
@@ -347,8 +510,18 @@ def _restore(des, snap):
     writes, done = ui.run_changes(changes, 'Restoring')
     t.lap('write')
     if not done:
+        sync()
         return ['Restore CANCELLED part-way ({} write(s)); click again to finish.'.format(writes), t.summary()], True
+    failed = [c for c in changes if c.get('failed')]
+    if failed:
+        sync()
+        lines = ['Restore incomplete: {} write(s) succeeded, {} failed (snapshot kept; click again to retry).'.format(
+            writes, len(failed))]
+        if missing:
+            lines.append('{} recorded item(s) no longer exist (renamed or deleted) and were skipped.'.format(missing))
+        return lines + [t.summary()], True
     clear_snapshot(des.parentDocument)
+    sync()
     lines = ['Visibility restored: {} light bulb write(s) of {} recorded change(s).'.format(writes, len(changes))]
     if missing:
         lines.append('{} recorded item(s) no longer exist (renamed or deleted) and were skipped.'.format(missing))
@@ -358,19 +531,38 @@ def _restore(des, snap):
 def _restore_legacy(des):
     t = log.Timer('Restore legacy isolation')
     attr = legacy_attribute(des)
-    state = json.loads(attr.value)
+    state = legacy_state(des)
     t.lap('read attribute')
+    if state is None:
+        if attr:
+            try:
+                attr.deleteMe()
+            except Exception:
+                pass
+        clear_snapshot(des.parentDocument)
+        sync()
+        return ['The old in-design isolation attribute could not be read and was discarded.', t.summary()], False
     changes, errors = legacy_changes(des, state)
     t.lap('compare')
     writes, done = ui.run_changes(changes, 'Restoring')
     t.lap('write')
     if not done:
+        sync()
         return ['Restore CANCELLED part-way ({} write(s)); the old snapshot is kept, click again to finish.'.format(
             writes), t.summary()], True
+    failed = [c for c in changes if c.get('failed')]
+    if failed:
+        sync()
+        lines = ['Restore from old snapshot incomplete: {} write(s) succeeded, {} failed '
+                 '(old snapshot kept; click again to retry).'.format(writes, len(failed))]
+        if errors:
+            lines.append('{} item(s) could not be read and were skipped.'.format(errors))
+        return lines + [t.summary()], True
     attr.deleteMe()
     clear_snapshot(des.parentDocument)
+    sync()
     lines = ['Visibility restored from the old in-design snapshot ({} write(s): {}); the snapshot attribute '
              'was removed from the design.'.format(writes, vis.counts(changes))]
     if errors:
-        lines.append('{} occurrence(s) could not be read and were skipped.'.format(errors))
+        lines.append('{} item(s) could not be read and were skipped.'.format(errors))
     return lines + [t.summary()], False
