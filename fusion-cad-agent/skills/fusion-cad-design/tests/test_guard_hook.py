@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import unittest
+
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
 
 import _helpers
 
@@ -400,6 +406,126 @@ class TestFusionCadGuardHook(unittest.TestCase):
                 os.unlink(long_job)
             except OSError:
                 pass
+
+    def test_extract_comment_directives_fast_path_and_string_literal_isolation(self):
+        from unittest import mock
+
+        clean_script = "import cad_sdk as sdk\nwith sdk.stage('cid'):\n    x = 1 + 2\n"
+        with mock.patch("tokenize.generate_tokens", side_effect=AssertionError("fast-path should skip tokenize")):
+            self.assertEqual(self.guard._extract_comment_directives(clean_script), set())
+
+        str_only = (
+            "a = 'USER_APPROVED_SAVE'\n"
+            'b = """ALLOW_RAW_REAL ALLOW_BASE_FEATURE_FALLBACK"""\n'
+            "c = f'STAGE_0_SETUP'\n"
+        )
+        self.assertEqual(self.guard._extract_comment_directives(str_only), set())
+
+        comment_script = "x = 'ALLOW_RAW_REAL'\n# USER_APPROVED_SAVE\n# ALLOW_SDK_RELOAD\n"
+        self.assertEqual(
+            self.guard._extract_comment_directives(comment_script),
+            {"USER_APPROVED_SAVE", "ALLOW_SDK_RELOAD"},
+        )
+
+    def test_compact_2line_cad_job_loader_matches_3line_loader(self):
+        import uuid
+
+        jobs_dir = "/tmp/cad_jobs"
+        os.makedirs(jobs_dir, exist_ok=True)
+        tag = uuid.uuid4().hex[:10]
+        clean_job = os.path.join(jobs_dir, f"test_2l_clean_{tag}.py")
+        dirty_job = os.path.join(jobs_dir, f"test_2l_dirty_{tag}.py")
+
+        def _loader_2line(path: str) -> str:
+            return f"import runpy\ndef run(c): runpy.run_path({path!r})['run'](c)\n"
+
+        def _loader_3line(path: str) -> str:
+            return f"import runpy\ndef run(_context: str):\n    runpy.run_path({path!r})['run'](_context)\n"
+
+        try:
+            with open(clean_job, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import cad_sdk as sdk\n"
+                    "def run(c):\n"
+                    "    with sdk.stage('cid-2l') as (doc, des, root):\n"
+                    "        sdk.extrude_distance(root, prof, '10 mm')\n"
+                )
+            with open(dirty_job, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import cad_sdk as sdk\n"
+                    "def run(c):\n"
+                    "    with sdk.stage('cid-2l'):\n"
+                    "        comp.features.filletFeatures.add(inp)\n"
+                )
+
+            res_ok = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader_2line(clean_job)))
+            self.assertEqual(res_ok["permission"], "allow", res_ok)
+
+            viols_2l = self.guard.lint_fusion_script(_loader_2line(dirty_job))
+            viols_3l = self.guard.lint_fusion_script(_loader_3line(dirty_job))
+            self.assertGreaterEqual(len(viols_2l), 1)
+            self.assertEqual(viols_2l, viols_3l)
+
+            res_dirty = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader_2line(dirty_job)))
+            self.assertEqual(res_dirty["permission"], "deny")
+            self.assertIn("apply_fillet", res_dirty["agent_message"])
+
+            res_trav = _helpers.run_hook_cli(_helpers.mcp_script_payload(_loader_2line("/tmp/cad_jobs/../etc/passwd.py")))
+            self.assertEqual(res_trav["permission"], "deny")
+            self.assertIn("escapes", res_trav["agent_message"])
+        finally:
+            for p in (clean_job, dirty_job):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+    def test_conditional_taint_fast_path_blocks_aliased_doc_save_and_close(self):
+        cases = (
+            (
+                "multi_hop_alias_save",
+                "import cad_sdk as sdk\nwith sdk.stage('c'):\n    d1 = app.activeDocument\n    d2 = d1\n    f = d2\n    f.save('boom')\n",
+            ),
+            (
+                "ann_assign_alias_close",
+                "import cad_sdk as sdk\nwith sdk.stage('c'):\n    tmp: object = app.activeDocument\n    tmp.close(False)\n",
+            ),
+            (
+                "named_expr_alias_save",
+                "import cad_sdk as sdk\nwith sdk.stage('c'):\n    if (fh := app.activeDocument):\n        fh.save('boom')\n",
+            ),
+            (
+                "for_loop_documents_close",
+                "import cad_sdk as sdk\nwith sdk.stage('c'):\n    for f in app.documents:\n        f.close(False)\n",
+            ),
+            (
+                "stage_tuple_img_alias_close",
+                "import cad_sdk as sdk\nwith sdk.stage('c') as (img, des, root):\n    img.close(False)\n",
+            ),
+        )
+        for label, src in cases:
+            with self.subTest(taint=label):
+                viols = self.guard.lint_fusion_script(src)
+                self.assertGreaterEqual(len(viols), 1, f"Failed to block aliased doc handle '{label}'")
+
+        approved = (
+            "# USER_APPROVED_SAVE\nimport cad_sdk as sdk\nwith sdk.stage('c'):\n"
+            "    d1 = app.activeDocument\n    f = d1\n    f.save('ok')\n"
+        )
+        self.assertEqual(self.guard.lint_fusion_script(approved), [])
+
+    def test_compact_json_stdout_formatting(self):
+        import json
+        import subprocess
+
+        proc = subprocess.run(
+            [sys.executable, _helpers.HOOK_PATH],
+            input=json.dumps({"tool_name": "Shell", "tool_input": {"command": "ls"}}),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), '{"permission":"allow"}')
 
 
 if __name__ == "__main__":

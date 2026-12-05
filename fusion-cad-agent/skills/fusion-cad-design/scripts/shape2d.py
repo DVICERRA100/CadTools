@@ -1,27 +1,4 @@
-"""
-Declarative 2D Boolean Shape Composer ("SVG-style CSG -> Native Parametric Fusion Sketch").
-
-LLMs compose complex mechanical 2D silhouettes (dogleg links, flanged housings, clevis ears,
-contoured PCB covers, lightening cutouts) from simple primitives combined with Python Boolean
-operators (`|`, `-`, `&`, `^`):
-
-    shape = (
-        TangentHull([(0, 0, "r_hip"), (55, 18, "r_elbow"), (110, 0, "r_knee")])
-        | Rect(cx=55, cy=-12, w=20, h=14)
-        - Circle(0, 0, "r_hip_bore")
-        - Circle(110, 0, "r_knee_bore")
-    )
-
-When compiled into a Fusion sketch via `compose_sketch_profiles(sk, shape, design)`:
-  1. Every leaf primitive is drawn as 100% NATIVE, fully constrained Fusion sketch geometry
-     (real circles, lines, exact bitangent constraints, `fx`-bound dimensions — zero dead SVG splines).
-  2. Fusion's 2D kernel automatically computes all exact curve intersections into `sk.profiles`.
-  3. Each profile's guaranteed interior point (safe for C-shapes, rings, and concave doglegs)
-     is classified against the exact Boolean tree, returning an `ObjectCollection` of ONLY
-     the matching profiles for a single clean Extrude/Revolve.
-  4. The exact same shape tree can be previewed as an annotated SVG (`render_svg`) in pure Python
-     before ever mutating Fusion.
-"""
+"""Declarative 2D Boolean shape composer compiling CSG trees into constrained Fusion sketches and SVG previews."""
 
 from __future__ import annotations
 
@@ -38,9 +15,10 @@ MM = 0.1  # 1 mm = 0.1 cm in Fusion
 Val = TUnion[int, float, str]
 
 
-# ---------------------------------------------------------------------------
 # Safe numeric / fx expression evaluation (ast imported lazily only outside Fusion)
-# ---------------------------------------------------------------------------
+
+_SAFE_FUNCS = {"sqrt": math.sqrt, "abs": abs, "sin": math.sin, "cos": math.cos, "tan": math.tan, "min": min, "max": max}
+
 
 def _safe_eval_ast(node, params: Dict[str, float], ast_mod) -> float:
     if isinstance(node, ast_mod.Expression):
@@ -73,7 +51,7 @@ def _safe_eval_ast(node, params: Dict[str, float], ast_mod) -> float:
             return math.pi
         raise ValueError(f"Unknown parameter '{node.id}' in expression. Provide it in `params` or design.userParameters.")
     if isinstance(node, ast_mod.Call) and isinstance(node.func, ast_mod.Name):
-        fn = {"sqrt": math.sqrt, "abs": abs, "sin": math.sin, "cos": math.cos, "tan": math.tan, "min": min, "max": max}.get(node.func.id)
+        fn = _SAFE_FUNCS.get(node.func.id)
         if fn is not None:
             return float(fn(*[_safe_eval_ast(a, params, ast_mod) for a in node.args]))
     raise ValueError(f"Unsupported expression syntax: {ast_mod.dump(node)}")
@@ -113,17 +91,12 @@ def to_expr(val: Val) -> str:
     return str(val).strip()
 
 
-# ---------------------------------------------------------------------------
 # Pure-Python 2D computational geometry helpers
-# ---------------------------------------------------------------------------
 
 def compute_outer_bitangents(
     c1: Tuple[float, float], r1: float, c2: Tuple[float, float], r2: float
 ) -> Optional[Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], Tuple[float, float]]]:
-    """
-    Closed-form exact outer bitangent lines between circles (c1, r1) and (c2, r2).
-    Returns (p1_pos, p2_pos, p1_neg, p2_neg), or None if one circle contains the other.
-    """
+    """Return exact outer bitangents `(p1_pos, p2_pos, p1_neg, p2_neg)` between two circles, or None if nested."""
     dx = c2[0] - c1[0]
     dy = c2[1] - c1[1]
     d = math.hypot(dx, dy)
@@ -177,11 +150,7 @@ def find_interior_point_in_rings(
     inner_rings: Sequence[Sequence[Tuple[float, float]]] = (),
     centroid_hint: Optional[Tuple[float, float]] = None,
 ) -> Tuple[float, float]:
-    """
-    Guaranteed strictly interior 2D point for ANY polygon with holes (convex, concave,
-    C-shaped, annular ring, or dogleg). Picks the widest horizontal scanline chord midpoint
-    when `centroid_hint` falls outside the outer ring or inside a hole.
-    """
+    """Return a guaranteed interior 2D point for any polygon with holes using widest scanline chord midpoint."""
     def _is_inside(px: float, py: float) -> bool:
         if not point_in_polygon(px, py, outer_ring):
             return False
@@ -218,9 +187,7 @@ def find_interior_point_in_rings(
     return (sum(p[0] for p in outer_ring) / len(outer_ring), sum(p[1] for p in outer_ring) / len(outer_ring))
 
 
-# ---------------------------------------------------------------------------
 # Declarative 2D Shape AST (Primitives + Boolean Combinators)
-# ---------------------------------------------------------------------------
 
 class Shape2D:
     """Base node for declarative 2D Boolean shape trees."""
@@ -417,6 +384,29 @@ class _BakedTangentHull(Shape2D):
         return self._bbox
 
 
+class _BakedRoundedRect(Shape2D):
+    __slots__ = ("cx", "cy", "hw_r", "hh_r", "r2", "x0", "y0", "x1", "y1")
+
+    def __init__(self, cx: float, cy: float, w: float, h: float, r: float):
+        hw, hh = 0.5 * w, 0.5 * h
+        self.cx, self.cy = cx, cy
+        self.hw_r, self.hh_r = hw - r, hh - r
+        self.r2 = (r + 1e-6) ** 2
+        self.x0, self.y0, self.x1, self.y1 = cx - hw, cy - hh, cx + hw, cy + hh
+
+    def contains(self, x, y, params=None, design=None) -> bool:
+        if x < self.x0 - 1e-6 or x > self.x1 + 1e-6 or y < self.y0 - 1e-6 or y > self.y1 + 1e-6:
+            return False
+        dx = abs(x - self.cx) - self.hw_r
+        dy = abs(y - self.cy) - self.hh_r
+        if dx <= 0.0 or dy <= 0.0:
+            return True
+        return dx * dx + dy * dy <= self.r2
+
+    def bounds(self, params=None, design=None):
+        return (self.x0, self.y0, self.x1, self.y1)
+
+
 class _BakedPolygon(Shape2D):
     __slots__ = ("pts", "_bbox")
 
@@ -504,10 +494,7 @@ class Rect(Shape2D):
 
 
 class TangentHull(Shape2D):
-    """
-    Chain (or closed loop) of circular hubs `[(cx, cy, r), ...]` joined by exact analytical
-    outer bitangent lines. Ideal for straight links, dogleg arms, rocker links, and flanged mounts.
-    """
+    """Chain or closed loop of circular hubs `[(cx, cy, r), ...]` joined by outer bitangent lines."""
 
     def __init__(self, nodes: Sequence[Tuple[Val, Val, Val]], closed: bool = False):
         if len(nodes) < 2:
@@ -604,7 +591,17 @@ class Polygon(Shape2D):
         return _BakedPolygon(self._resolved(params, design, eval_cache=eval_cache))
 
     def contains(self, x, y, params=None, design=None) -> bool:
-        return point_in_polygon(x, y, self._resolved(params, design))
+        pts = self._resolved(params, design)
+        min_x = max_x = pts[0][0]
+        min_y = max_y = pts[0][1]
+        for px, py in pts[1:]:
+            if px < min_x: min_x = px
+            elif px > max_x: max_x = px
+            if py < min_y: min_y = py
+            elif py > max_y: max_y = py
+        if x < min_x - 1e-6 or x > max_x + 1e-6 or y < min_y - 1e-6 or y > max_y + 1e-6:
+            return False
+        return point_in_polygon(x, y, pts)
 
     def bounds(self, params=None, design=None):
         pts = self._resolved(params, design)
@@ -711,9 +708,9 @@ class RoundedRect(Shape2D):
         r = min(eval_mm(self.r, params, design, eval_cache=eval_cache), 0.5 * min(w, h) - 1e-6)
         return cx, cy, w, h, max(0.0, r)
 
-    def bake(self, params=None, design=None, eval_cache=None) -> "RoundedRect":
+    def bake(self, params=None, design=None, eval_cache=None) -> _BakedRoundedRect:
         cx, cy, w, h, r = self._eval(params, design, eval_cache=eval_cache)
-        return RoundedRect(cx, cy, w, h, r)
+        return _BakedRoundedRect(cx, cy, w, h, r)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
         cx, cy, w, h, r = self._eval(params, design)
@@ -782,20 +779,16 @@ class RoundedPoly(Shape2D):
 
 
 class Loop2D(Shape2D):
-    """
-    Declarative 2D closed profile built directly from compact chained blueprint segments:
-      - `["L", u0, v0, u1, v1]`
-      - `["A", su, sv, mu, mv, eu, ev, cu, cv, r]`
-      - `["C", cu, cv, r]` (single-segment full circle loop)
-    Compiles directly into native Fusion lines/arcs/circles with coincident endpoints and origin anchoring.
-    """
+    """Closed 2D profile from compact chained `['L', ...]`, `['A', ...]`, or `['C', ...]` segments."""
 
     def __init__(self, segments: Sequence[Sequence], anchor_params: Optional[Dict[str, Val]] = None):
         if not segments:
             raise ValueError("Loop2D requires at least one segment.")
         self.segments = [list(s) for s in segments]
         self.anchor_params = dict(anchor_params or {})
+        self._is_single_circle = len(self.segments) == 1 and str(self.segments[0][0]).upper() == "C"
         self._cached_ring: Optional[List[Tuple[float, float]]] = None
+        self._cached_bbox: Optional[Tuple[float, float, float, float]] = None
 
     def _eval_segments(self, params=None, design=None, eval_cache=None) -> List[list]:
         out = []
@@ -806,14 +799,14 @@ class Loop2D(Shape2D):
         return out
 
     def _circle_spec(self, params=None, design=None) -> Optional[Tuple[float, float, float]]:
-        if len(self.segments) == 1 and str(self.segments[0][0]).upper() == "C":
+        if self._is_single_circle:
             s = self._eval_segments(params, design)[0]
             return (s[1], s[2], abs(s[3]))
         return None
 
-    def _ring(self, params=None, design=None) -> List[Tuple[float, float]]:
+    def _ring_and_bbox(self, params=None, design=None) -> Tuple[List[Tuple[float, float]], Optional[Tuple[float, float, float, float]]]:
         if params is None and design is None and self._cached_ring is not None:
-            return self._cached_ring
+            return self._cached_ring, self._cached_bbox
         segs = self._eval_segments(params, design)
         ring: List[Tuple[float, float]] = []
         for s in segs:
@@ -834,32 +827,43 @@ class Loop2D(Shape2D):
                         ring.append(p)
         if len(ring) > 1 and math.hypot(ring[0][0] - ring[-1][0], ring[0][1] - ring[-1][1]) < 1e-4:
             ring.pop()
+        bbox = (min(p[0] for p in ring), min(p[1] for p in ring), max(p[0] for p in ring), max(p[1] for p in ring)) if ring else None
         if params is None and design is None:
             self._cached_ring = ring
-        return ring
+            self._cached_bbox = bbox
+        return ring, bbox
 
-    def bake(self, params=None, design=None, eval_cache=None) -> "Loop2D":
-        return Loop2D(self._eval_segments(params, design, eval_cache=eval_cache), self.anchor_params)
+    def _ring(self, params=None, design=None) -> List[Tuple[float, float]]:
+        return self._ring_and_bbox(params, design)[0]
+
+    def bake(self, params=None, design=None, eval_cache=None) -> Shape2D:
+        segs = self._eval_segments(params, design, eval_cache=eval_cache)
+        if len(segs) == 1 and segs[0][0] == "C":
+            return _BakedCircle(segs[0][1], segs[0][2], abs(segs[0][3]))
+        return Loop2D(segs, self.anchor_params)
 
     def contains(self, x: float, y: float, params=None, design=None) -> bool:
         cspec = self._circle_spec(params, design)
         if cspec is not None:
             cx, cy, r = cspec
-            return math.hypot(x - cx, y - cy) <= r + 1e-6
-        ring = self._ring(params, design)
-        return len(ring) >= 3 and point_in_polygon(x, y, ring)
+            dx, dy = x - cx, y - cy
+            return dx * dx + dy * dy <= (r + 1e-6) ** 2
+        ring, bbox = self._ring_and_bbox(params, design)
+        if len(ring) < 3 or bbox is None:
+            return False
+        if x < bbox[0] - 1e-6 or x > bbox[2] + 1e-6 or y < bbox[1] - 1e-6 or y > bbox[3] + 1e-6:
+            return False
+        return point_in_polygon(x, y, ring)
 
     def bounds(self, params=None, design=None) -> Tuple[float, float, float, float]:
         cspec = self._circle_spec(params, design)
         if cspec is not None:
             cx, cy, r = cspec
             return (cx - r, cy - r, cx + r, cy + r)
-        ring = self._ring(params, design)
-        if not ring:
+        _, bbox = self._ring_and_bbox(params, design)
+        if bbox is None:
             raise ValueError("Loop2D contains no drawable geometry segments.")
-        xs = [p[0] for p in ring]
-        ys = [p[1] for p in ring]
-        return (min(xs), min(ys), max(xs), max(ys))
+        return bbox
 
     def svg_outline(self, params=None, design=None) -> List[str]:
         cspec = self._circle_spec(params, design)
@@ -871,9 +875,7 @@ class Loop2D(Shape2D):
         return [f'<polygon points="{s}" fill="none" stroke="#1e293b" stroke-width="0.45" stroke-dasharray="1.5,1"/>']
 
 
-# ---------------------------------------------------------------------------
-# Instant Pure-Python SVG Preview (inspect shapes before mutating Fusion!)
-# ---------------------------------------------------------------------------
+# Pure-Python SVG Preview
 
 def render_svg(
     shape: Shape2D,
@@ -882,10 +884,7 @@ def render_svg(
     width_px: int = 640,
     grid_res: int = 96,
 ) -> str:
-    """
-    Render a declarative `Shape2D` Boolean tree into a crisp, annotated SVG string
-    (and optionally write it to `path`) using pure Python stdlib.
-    """
+    """Render a `Shape2D` Boolean tree to an annotated SVG string (optionally writing to `path`)."""
     baked = shape.bake(params)
     x0, y0, x1, y1 = baked.bounds()
     w = max(x1 - x0, 1.0)
@@ -895,17 +894,17 @@ def render_svg(
     vw, vh = w + 2 * pad, h + 2 * pad
     height_px = max(200, int(round(width_px * (vh / vw))))
 
-    # Evaluate exact boolean occupancy on a fine scanline grid using the pre-baked tree
     nx = grid_res
     ny = max(24, int(round(grid_res * (h / w))))
     dx = w / nx
     dy = h / ny
+    contains = baked.contains
     fill_rects: List[str] = []
     for iy in range(ny):
         yc = y0 + (iy + 0.5) * dy
         run_start: Optional[int] = None
         for ix in range(nx + 1):
-            inside = (ix < nx) and baked.contains(x0 + (ix + 0.5) * dx, yc)
+            inside = (ix < nx) and contains(x0 + (ix + 0.5) * dx, yc)
             if inside and run_start is None:
                 run_start = ix
             elif not inside and run_start is not None:
@@ -938,9 +937,7 @@ def render_svg(
     return svg
 
 
-# ---------------------------------------------------------------------------
 # Native Parametric Fusion Sketch Compiler + Exact Profile Selector
-# ---------------------------------------------------------------------------
 
 def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: float):
     """Constrain a SketchPoint to `sk.originPoint` using coincident or fx-bound H/V dimensions."""
@@ -1273,17 +1270,27 @@ def _profile_area_props(prof):
     return prof.areaProperties()
 
 
+def _is_xy_aligned_sketch(sk) -> bool:
+    sk_xf = getattr(sk, "transform", None)
+    return (
+        sk_xf is None
+        or (
+            abs(sk_xf.getCell(0, 0) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(1, 1) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(2, 2) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(0, 3)) < 1e-6
+            and abs(sk_xf.getCell(1, 3)) < 1e-6
+        )
+    )
+
+
 def compose_sketch_profiles(
     sk,
     shape: Shape2D,
     design=None,
     constrain_check: bool = True,
 ):
-    """
-    Compile a declarative `Shape2D` Boolean tree into native, constrained Fusion sketch
-    geometry and deterministically return an `ObjectCollection` of ONLY the Fusion
-    `Profile`s matching the Boolean expression (ready to pass straight to `extrude_*`).
-    """
+    """Compile a `Shape2D` Boolean tree into constrained Fusion sketch curves and return matching `Profile`s."""
     if adsk is None:
         raise RuntimeError("compose_sketch_profiles must run inside Autodesk Fusion.")
     if design is None:
@@ -1333,17 +1340,7 @@ def compose_sketch_profiles(
         except Exception:
             shape_bounds = None
         # prof.boundingBox is in 3D component space; only safe for direct 2D XY fast-reject when sketch plane == XY
-        sk_xf = getattr(sk, "transform", None)
-        is_xy_aligned = (
-            sk_xf is None
-            or (
-                abs(sk_xf.getCell(0, 0) - 1.0) < 1e-4
-                and abs(sk_xf.getCell(1, 1) - 1.0) < 1e-4
-                and abs(sk_xf.getCell(2, 2) - 1.0) < 1e-4
-                and abs(sk_xf.getCell(0, 3)) < 1e-6
-                and abs(sk_xf.getCell(1, 3)) < 1e-6
-            )
-        )
+        is_xy_aligned = _is_xy_aligned_sketch(sk)
         matched = adsk.core.ObjectCollection.create()
         debug_pts = []
         circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
@@ -1401,17 +1398,7 @@ def compose_sketch_profiles(
 
 def find_profile_containing(sk, x_mm: float, y_mm: float):
     """Deterministically pick the single Fusion `Profile` containing sketch point `(x_mm, y_mm)`."""
-    sk_xf = getattr(sk, "transform", None)
-    is_xy_aligned = (
-        sk_xf is None
-        or (
-            abs(sk_xf.getCell(0, 0) - 1.0) < 1e-4
-            and abs(sk_xf.getCell(1, 1) - 1.0) < 1e-4
-            and abs(sk_xf.getCell(2, 2) - 1.0) < 1e-4
-            and abs(sk_xf.getCell(0, 3)) < 1e-6
-            and abs(sk_xf.getCell(1, 3)) < 1e-6
-        )
-    )
+    is_xy_aligned = _is_xy_aligned_sketch(sk)
     for pi in range(sk.profiles.count):
         prof = sk.profiles.item(pi)
         if is_xy_aligned:

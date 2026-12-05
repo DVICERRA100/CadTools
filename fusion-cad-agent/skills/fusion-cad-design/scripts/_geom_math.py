@@ -1,10 +1,4 @@
-"""
-_geom_math.py — Pure-Python shared geometry, rigid-transform, COTS-tree, timeline-leaf,
-and clean-fingerprint utilities shared across `cad_sdk.py`, `cad_parity.py`, `audit_design.py`,
-`cad_blueprint.py`, and `cad_compiler.py`.
-
-Zero Fusion imports required at module import time (100% unit-testable offline).
-"""
+"""Pure-Python geometry, rigid-transform, COTS-tree, timeline-leaf, and clean-fingerprint helpers (zero Fusion imports)."""
 
 from __future__ import annotations
 
@@ -37,11 +31,7 @@ def matrix_pose_delta(m1: Sequence[float], m2: Sequence[float]) -> Tuple[float, 
 
 
 def orthonormalize_rigid_4x4(arr: Sequence[float]) -> List[float]:
-    """
-    Re-orthonormalize the 3x3 rotation block of a row-major 4x4 rigid matrix so Fusion's
-    `addByInsert` never rejects JSON-rounded or drifted rigid transforms.
-    Handles near-parallel columns (`c1 || c0`), degenerate vectors, and reflections cleanly.
-    """
+    """Re-orthonormalize the 3x3 rotation block of a row-major 4x4 rigid matrix (handles degenerate columns and reflections)."""
     a = [float(v) for v in arr]
     if len(a) != 16:
         raise ValueError(f"Expected 16-element 4x4 matrix, got {len(a)}")
@@ -137,12 +127,7 @@ def _is_occ_self_cots(occ) -> bool:
 
 
 def is_cots_occ(occ) -> bool:
-    """
-    Return True if `occ` OR ANY of its ancestor occurrences in `assemblyContext` is a linked
-    external reference (`isReferencedComponent`) or tagged as `local_cots_fallback`.
-    Fixes the flat `root.allOccurrences` pitfall where nested children of a linked COTS
-    sub-assembly report `occ.isReferencedComponent == False`.
-    """
+    """Return True if `occ` or any ancestor in `assemblyContext` is a linked reference or `local_cots_fallback`."""
     if occ is None:
         return False
     if _is_occ_self_cots(occ):
@@ -169,13 +154,7 @@ def is_cots_occ(occ) -> bool:
 
 
 def walk_custom_occs(root, *, is_cots_fn=None):
-    """
-    Top-down COTS-pruned occurrence generator traversing `root.occurrences` and recursing
-    into `occ.childOccurrences` ONLY for non-COTS occurrences. Immediately stops recursion
-    whenever `occ.isReferencedComponent` is True or `is_cots_fn(occ)` (defaulting to
-    `is_cots_occ(occ)`) is True, avoiding descending into deep linked COTS sub-assemblies.
-    Yields each custom occurrence once.
-    """
+    """Yield non-COTS occurrences top-down from `root.occurrences`, pruning linked/COTS subtrees."""
     if root is None:
         return
     top_occs = getattr(root, "occurrences", None)
@@ -227,12 +206,7 @@ def walk_custom_occs(root, *, is_cots_fn=None):
 
 
 def iter_timeline_leaves(tl) -> List[Tuple[Any, Optional[Any]]]:
-    """
-    Yield every leaf TimelineObject as `(item, parent_group)` cleanly, handling BOTH:
-      - Collapsed `TimelineGroup`s (iterated via `grp.item(j)`)
-      - Expanded `TimelineGroup`s (flattened into `tl.item(i)` with `item.parentGroup != None`)
-    Avoids duplicate visits when Fusion exposes items in both places.
-    """
+    """Return deduplicated `(item, parent_group)` pairs for every leaf TimelineObject across collapsed and expanded groups."""
     leaves: List[Tuple[Any, Optional[Any]]] = []
     seen_indices = set()
     try:
@@ -328,12 +302,7 @@ def _custom_components_for_glyphs(design) -> List[Any]:
 
 
 def suppress_ui_glyphs(design, *, best_effort_readonly: bool = False) -> Optional[List[Tuple[Any, str, bool]]]:
-    """
-    Temporarily turn off joint/origin/construction/sketch UI glyph folders on root + custom components
-    (strictly skipping linked COTS sub-assembly components).
-    Returns a restore list `[(comp, attr, prev_bool), ...]`.
-    When `best_effort_readonly=True`, catches read-only exceptions, restores partial changes, and returns `None`.
-    """
+    """Hide joint/origin/construction/sketch glyph folders on custom components and return a restore list (or None if read-only)."""
     saved: List[Tuple[Any, str, bool]] = []
     if design is None:
         return saved
@@ -371,11 +340,7 @@ def compute_clean_fingerprint_from_records(
     timeline_count: int,
     visible_custom_records: Sequence[dict],
 ) -> dict:
-    """
-    Canonical single-source-of-truth clean document fingerprint used by BOTH `audit_design.py`
-    and `cad_parity.py`. Always counts ONLY visible custom solid bodies (excluding COTS and
-    hidden `REF_`/`KEEP_OUT_` bodies) so `audit_design` and `cad_parity` receipts are byte-identical!
-    """
+    """Compute the canonical clean-document fingerprint from visible custom solid body records (excluding COTS and REF_/KEEP_OUT_)."""
     filtered = []
     total_vol = 0.0
     for r in visible_custom_records:

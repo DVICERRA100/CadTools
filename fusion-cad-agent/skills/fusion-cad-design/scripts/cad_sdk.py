@@ -1,23 +1,4 @@
-"""
-Poka-Yoke Guarded Python SDK for Principal-Engineer CAD in Autodesk Fusion.
-
-Single source of truth for Fusion modeling verbs, persisted DesignBrief contracts
-(`design.attributes`), process-aware DFM guards (FDM Print-Z overhang ban, CNC tool-R
-and bottom-fillet guards), fx-bound offsets, pre-fastener component promotion guards,
-closed-loop kinematic rigging, 5-pose sweeps, and 4-invariant parameter stress tests.
-
-Import from disk inside Fusion scripts (never paste drifting copies):
-
-    import sys, os
-    p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
-    if p not in sys.path:
-        sys.path.insert(0, p)
-    import cad_sdk as sdk  # skip importlib.reload unless editing cad_sdk.py itself
-
-All user-facing lengths are millimeters (mm) and converted to Fusion's cm kernel units
-internally. Errors follow the 1-step self-correction format: what failed, measured vs.
-required values, and the exact corrective sdk call.
-"""
+"""Poka-Yoke guarded Python SDK for parametric mechanical CAD in Autodesk Fusion (mm user units -> cm kernel)."""
 
 from __future__ import annotations
 
@@ -88,6 +69,9 @@ _PARITY_EXPORTS = frozenset({
     "compose_parity_triptych",
     "classify_xor_lump",
     "compute_t_eff_mm",
+    "inspect_part_blueprint",
+    "summarize_part_blueprint",
+    "verify_part_parity",
 })
 
 _COMPILER_EXPORTS = frozenset({
@@ -175,9 +159,7 @@ class SequenceViolationError(CADRuleError):
     """Raised when a modeling step violates Gold-Standard timeline causality."""
 
 
-# ---------------------------------------------------------------------------
 # Session safety, DesignBrief persistence & staging
-# ---------------------------------------------------------------------------
 
 def ctx() -> Tuple[Any, Any, Any, Any]:
     """Return `(app, doc, design, root)` for boilerplate-free Fusion scripts."""
@@ -191,6 +173,13 @@ def ctx() -> Tuple[Any, Any, Any, Any]:
         design = prod
     root = getattr(design, "rootComponent", None) if design is not None else None
     return app, doc, design, root
+
+
+def emit(obj) -> str:
+    """Print compact single-line JSON to stdout and return the serialized string."""
+    s = json.dumps(obj, separators=(",", ":"))
+    print(s)
+    return s
 
 
 def assert_active_document(expected_creation_id: str) -> adsk.core.Document:
@@ -289,25 +278,7 @@ def validate_brief(brief: dict) -> dict:
 
 
 def declare_brief(design: adsk.fusion.Design, brief: dict) -> dict:
-    """
-    Persist the Pre-CAD Principal Engineer Brief directly in `design.attributes` so every
-    downstream sdk verb, checkpoint, and independent `fusion-cad-review` audit reads the
-    exact same manufacturing & clearance contract.
-
-    Required keys in `brief`:
-      - up_axis: [0, 1, 0] or [0, 0, 1]
-      - architecture: one of VALID_ARCHS
-      - parts: {
-            "<PartName>": {
-                "process": "fdm" | "cnc" | "sls" | "sla" | "sheet_metal" | "injection_mold",
-                "material": "PA6-CF" | "Aluminum 6061" | ...,
-                "primary_axis": [nx, ny, nz],   # FDM Print-Z (upward from bed) / CNC Setup-Z / Mold Pull
-                "tool_radius_mm": 1.5875,       # optional (CNC default 1.5 mm -> min R 1.75 mm)
-            }
-        }
-      - clearances: [{"a": "PartA", "b": "PartB", "min_mm": 0.15, "reason": "..."}] (optional)
-      - param_roles: {"wall_t": "calibration", "clevis_gap": "stackup", "pose_hip": "pose"} (optional)
-    """
+    """Validate and persist the DesignBrief contract into `design.attributes`."""
     validate_brief(brief)
     payload = json.dumps(brief, sort_keys=True)
     design.attributes.add(ATTR_GROUP, ATTR_BRIEF, payload)
@@ -374,10 +345,7 @@ def save_session_state(
     last_clean_fingerprint: Optional[dict] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """
-    Persist lightweight compaction-resilient session state (~300-600 bytes compact JSON)
-    to `/tmp/cad_session_<cid>.json` using an atomic write-and-replace.
-    """
+    """Atomically persist compact session state JSON to `/tmp/cad_session_<cid>.json`."""
     import time as _time
 
     cid = str(creation_id or "").strip()
@@ -407,10 +375,7 @@ def load_session_state(
     *,
     validate_id: bool = True,
 ) -> Optional[dict]:
-    """
-    Load compaction-resilient session state from `/tmp/cad_session_<cid>.json`.
-    Returns the state dict, or `None` if missing, unreadable, corrupt, or `creation_id` mismatches.
-    """
+    """Load session state from `/tmp/cad_session_<cid>.json`, returning `None` if missing, corrupt, or mismatched."""
     try:
         cid = str(creation_id or "").strip()
         path = _session_state_path(cid)
@@ -448,11 +413,7 @@ def rollback_stage(design: adsk.fusion.Design, marker: int) -> None:
 
 @contextmanager
 def stage(expected_creation_id: str):
-    """
-    Transactional stage context manager: verifies active document identity, snapshots the
-    timeline marker, yields `(doc, design, root)`, and auto-rolls back on any exception.
-    Recognized by `fusion-cad-guard` in place of manual `assert_active_document` boilerplate.
-    """
+    """Transactional stage context manager: checks active document, yields `(doc, design, root)`, rolls back on error."""
     doc = assert_active_document(expected_creation_id)
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
     if design is None:
@@ -466,11 +427,7 @@ def stage(expected_creation_id: str):
 
 
 def tag_component(comp: adsk.fusion.Component, tag_name: str, value: str = "1") -> None:
-    """
-    Tag a component with a persistent `senior_cad` attribute (e.g., `local_cots_fallback` for
-    isolated local-only STEP COTS or `organic_seed_fallback` for user-approved T-Spline/Mesh seeds).
-    Recognized by `audit_design.py`, `cad_parity.py`, and `cad_sdk.py`.
-    """
+    """Tag a component with a persistent `senior_cad` attribute (e.g., `local_cots_fallback`, `organic_seed_fallback`)."""
     if not tag_name or not tag_name.strip():
         raise CADRuleError("tag_component requires a non-empty tag_name.")
     comp.attributes.add(ATTR_GROUP, tag_name.strip(), str(value))
@@ -509,14 +466,7 @@ def _doc_immutability_fingerprint(doc: adsk.core.Document) -> tuple:
 
 @contextmanager
 def cleanup_stage(clean_creation_id: str, dirty_creation_id: str):
-    """
-    Transactional Clean-Sheet / Cleanup stage context manager:
-      1. Refuses `clean_creation_id == dirty_creation_id` (Dirty source is strictly read-only!).
-      2. Snapshots Dirty document's `(isModified, timeline.count, total_bodies, occs, params)` before entry.
-      3. Verifies active document is `clean_creation_id` and snapshots Clean timeline marker.
-      4. Rolls back Clean on exception AND asserts Dirty is still open and byte-identical in `finally`.
-    Recognized by `fusion-cad-guard` in place of `sdk.stage(...)`.
-    """
+    """Transactional cleanup stage: guards read-only Dirty doc immutability and rolls back Clean doc on error."""
     if not clean_creation_id or not dirty_creation_id:
         raise CADRuleError("cleanup_stage requires both clean_creation_id and dirty_creation_id.")
     if clean_creation_id == dirty_creation_id:
@@ -571,12 +521,7 @@ def save_new_clean_document(
     folder,
     dirty_creation_id: str,
 ) -> bool:
-    """
-    Save a brand-new, never-previously-saved Clean document to a Fusion project folder
-    so linked COTS (`insert_cots(..., linked=True)`) can be inserted cleanly.
-    Hard-refuses to save the Dirty document, overwrite any already-saved document, or collide
-    with an existing file of the same name in `folder`!
-    """
+    """Save a brand-new Clean document to `folder`, refusing Dirty doc, already-saved docs, or name collisions."""
     if not dirty_creation_id:
         raise CADRuleError("save_new_clean_document requires dirty_creation_id for isolation verification.")
     if getattr(clean_doc, "creationId", None) == dirty_creation_id:
@@ -611,11 +556,7 @@ def edit_sketch(
     require_constrained: bool = False,
     allow_spline_or_text: bool = True,
 ):
-    """
-    Pause Fusion's 2D constraint solver & profile builder (`isComputeDeferred = True`) during
-    multi-entity sketch authoring so the solver runs ONCE on exit instead of per line/dimension.
-    Optionally validates with `finish_sketch()` on clean exit.
-    """
+    """Defer sketch compute during batch authoring and optionally run `finish_sketch()` on clean exit."""
     was_deferred = sketch.isComputeDeferred
     sketch.isComputeDeferred = True
     try:
@@ -657,9 +598,7 @@ def unhealthy_timeline_items(design: adsk.fusion.Design) -> list:
     return bad
 
 
-# ---------------------------------------------------------------------------
 # Parameters, components, hardware & materials
-# ---------------------------------------------------------------------------
 
 def _infer_param_units(expr: str, units: Optional[str]) -> str:
     if units is not None:
@@ -696,11 +635,7 @@ def ensure_user_param(
 
 
 def ensure_user_params(design: adsk.fusion.Design, specs) -> dict:
-    """
-    Create missing fx User Parameters and update all changed existing parameters in ONE atomic
-    `design.modifyParameters()` call (1 timeline recompute instead of K).
-    `specs`: dict `{name: expr}` or `{name: (expr, comment)}` or `{name: (expr, units, comment)}`.
-    """
+    """Create missing User Parameters and batch-update changed ones via `design.modifyParameters()`."""
     ups = design.userParameters
     out = {}
     mod_params, mod_vals = [], []
@@ -751,12 +686,7 @@ def instance_component(
     existing_comp: adsk.fusion.Component,
     transform: Optional[adsk.core.Matrix3D] = None,
 ) -> adsk.fusion.Occurrence:
-    """
-    Instantiate a repeated LOCAL custom part (bushing, planet gear, bracket) instead of CopyPasteBodies + Move.
-    Hard anti-bug guard: refuses external/linked COTS components because Fusion's `addExistingComponent()`
-    composes the first occurrence's transform with `transform`, causing 40-100+ mm pose drift & 90 deg errors.
-    For repeated linked COTS / fasteners, use `sdk.insert_cots()` or `sdk.rehydrate_cots_manifest()` instead!
-    """
+    """Instantiate a repeated local custom component via `addExistingComponent`, refusing external/linked COTS."""
     parent_des = getattr(parent_comp, "parentDesign", None)
     comp_des = getattr(existing_comp, "parentDesign", None)
     if parent_des is not None and comp_des is not None and comp_des != parent_des:
@@ -922,17 +852,7 @@ def assign_material(
     density_g_cm3: Optional[float] = None,
     strict: bool = False,
 ) -> Optional[str]:
-    """
-    Assign the first matching physical material from the document or Fusion's material libraries
-    so mass/CG are truthful. Accepts a single string (`"PA6-CF"`) or a priority sequence.
-      - Fast-returns immediately if `comp.material` already matches any target name (case-insensitive).
-      - Checks `design.materials` (document-local custom materials) first, then loaded libraries
-        (caching read-only library handles by `(libs.count, name.lower())`), then built-in R&D aliases.
-      - If `fallback_base` is supplied (or an alias base is found when `density_g_cm3` is given),
-        clones the base material into `design.materials` via `addByCopy(base, target_name)` with
-        exact custom density so custom R&D materials preserve both name AND mass!
-      - When `strict=True`, raises `CADRuleError` instead of silently returning `None`.
-    """
+    """Assign physical material from document or libraries (supporting aliases, `addByCopy` density cloning, and `strict`)."""
     names = _normalize_material_names(material_names)
     primary_target = names[0] if names else None
 
@@ -1097,16 +1017,7 @@ def rehydrate_cots_manifest(
     pose_tol_mm: float = 0.01,
     pose_tol_deg: float = 0.01,
 ) -> dict:
-    """
-    Replay linked COTS occurrences from a forensic `cots_manifest` via `addByInsert(df, mat, True)`
-    at exact `transform2_cm` (never `addExistingComponent`, eliminating double-transform bugs!):
-      - Caches `DataFile` lookups via `resolve_data_file` or `app.data.findFileById` (+ active-project BFS fallback).
-      - Applies optional `pose_overrides` keyed by manifest index (`int`), `occurrence` name, or `full_path`
-        (value may be a 16-float cm matrix, `adsk.core.Matrix3D`, or `{"translation_mm": (x, y, z)}`).
-      - Replays `hidden_child_paths` on every inserted occurrence (e.g. hiding superseded gearbox covers).
-      - Self-asserts `<= pose_tol_mm` (default 0.01 mm) and `<= pose_tol_deg` (default 0.01 deg) pose parity!
-      - Cleanly partitions unlinked local COTS (`unlinked_local_cots`) and skipped entries without crashing.
-    """
+    """Replay linked COTS occurrences from `cots_manifest` via `addByInsert`, replaying visibility and asserting pose parity."""
     doc = parent_comp.parentDesign.parentDocument
     if not document_is_saved(doc):
         raise SequenceViolationError(
@@ -1295,11 +1206,7 @@ def promote_body_to_component(
     body: adsk.fusion.BRepBody,
     name: Optional[str] = None,
 ) -> adsk.fusion.Occurrence:
-    """
-    Promote a Pattern-A master-model body to a Component (`body.createComponent()`).
-    Hard sequence guard: refuses if any root Joint/AsBuiltJoint already references this body
-    (late promotion breaks occurrence transforms and fastener references).
-    """
+    """Promote a body to a Component (`body.createComponent()`), refusing if any root joint already references it."""
     comp = body.parentComponent
     design = comp.parentDesign
     root = design.rootComponent
@@ -1347,9 +1254,7 @@ def has_internal_joints(occ: adsk.fusion.Occurrence) -> bool:
     return False
 
 
-# ---------------------------------------------------------------------------
 # Health, clearance & geometry assertions
-# ---------------------------------------------------------------------------
 
 def assert_healthy(feature, label: Optional[str] = None):
     """Fail fast on silent Fusion compute warnings/errors (handles AsBuiltJoint/RigidGroup via timelineObject)."""
@@ -1414,13 +1319,7 @@ def finish_sketch(
     require_constrained: bool = True,
     allow_spline_or_text: bool = True,
 ) -> adsk.fusion.Sketch:
-    """
-    Mandatory sketch gate:
-      1. Verifies solver health (no silent 'Failed to solve').
-      2. Bans `isFixed = True` cheats on custom sketch points/curves (projected/origin points exempt).
-      3. Verifies `isFullyConstrained == True` (exempts analytical splines and SketchText when allowed)
-         and pinpoints exact unconstrained curves/points in mm on failure.
-    """
+    """Validate sketch solver health, ban `isFixed` cheats on custom entities, and require full constraint."""
     assert_healthy(sketch, sketch.name)
 
     fixed_pts = []
@@ -1475,11 +1374,7 @@ def add_hole_points(
     points_xy: Sequence[tuple],
     design: Optional[adsk.fusion.Design] = None,
 ) -> list:
-    """
-    Add 100% constrained SketchPoints at `(x_val, y_val)` coordinates (mm floats or fx expression
-    strings) in ONE deferred-solver pass — ready to pass straight to `add_simple_holes()` or
-    `add_counterbored_holes()`.
-    """
+    """Add fully constrained SketchPoints at `(x_val, y_val)` coordinates in one deferred-solver pass."""
     s2d = _get_shape2d()
     des = design or sketch.parentComponent.parentDesign
     created = []
@@ -1664,10 +1559,7 @@ def add_hole_pattern(
     *,
     design: Optional[adsk.fusion.Design] = None,
 ) -> tuple:
-    """
-    Draw a 4-corner rectangular mounting/counterbore pattern built on a construction rectangle
-    (zero Fusion H/V auto-inference over-constraints). Returns `(corner_points, circles)`.
-    """
+    """Draw a 4-corner rectangular hole pattern on a construction rectangle; returns `(corner_points, circles)`."""
     des = design or sk.parentComponent.parentDesign
     l_bot, _l_rgt, l_top, _l_lft = add_center_rect(
         sk, cx_expr, cy_expr, pitch_x_expr, pitch_y_expr, construction=True, design=des
@@ -1702,11 +1594,7 @@ def add_camber_arc(
     ccw_scoop: bool = True,
     design: Optional[adsk.fusion.Design] = None,
 ):
-    """
-    Draw a single 100% constrained (0 DOF) sweeping circular SketchArc between concentric
-    construction circles `d_in_expr` and `d_out_expr` at angles `(theta_in_deg, theta_out_deg)`.
-    Ideal for axial fan camber lofts and centrifugal squirrel-cage impeller vanes.
-    """
+    """Draw a fully constrained sweeping circular SketchArc between concentric diameters `d_in_expr` and `d_out_expr`."""
     des = design or sk.parentComponent.parentDesign
     um = des.unitsManager
     _s = lambda v: v if isinstance(v, str) else f"{float(v):.6g} mm"
@@ -1851,10 +1739,7 @@ def assert_clearance(
     max_mm: Optional[float] = None,
     label: str = "",
 ) -> float:
-    """
-    Prevent '0.00 mm zero-clearance welds' that pass analyzeInterference while fusing on FDM/SLS.
-    Asserts `min_mm <= measure_min_distance(ent1, ent2) <= max_mm`.
-    """
+    """Assert `min_mm <= measure_min_distance(ent1, ent2) <= max_mm` to prevent zero-clearance welds."""
     d = measure_min_distance(design, ent1, ent2)
     tag = label or f"{getattr(ent1, 'name', 'ent1')} <-> {getattr(ent2, 'name', 'ent2')}"
     if d < min_mm - 1e-4:
@@ -1870,9 +1755,7 @@ def assert_clearance(
     return d
 
 
-# ---------------------------------------------------------------------------
 # Semantic face & edge selection
-# ---------------------------------------------------------------------------
 
 def find_planar_face(
     body: adsk.fusion.BRepBody,
@@ -1883,11 +1766,7 @@ def find_planar_face(
     tol_dot: float = 0.995,
     coord_tol_mm: float = 0.25,
 ) -> adsk.fusion.BRepFace:
-    """
-    Semantically select a planar BRepFace on `body` (axis-agnostic for Y-up and Z-up).
-    IMPORTANT: `mode='max'` ALWAYS means furthest in the `normal` direction (e.g., for bottom
-    face with normal=(0,-1,0), `mode='max'` picks the lowest Y face!).
-    """
+    """Select a planar BRepFace on `body` matching `normal` (`mode='max'` picks furthest along `normal`)."""
     n_vec = adsk.core.Vector3D.create(float(normal[0]), float(normal[1]), float(normal[2]))
     n_vec.normalize()
     plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
@@ -1974,10 +1853,7 @@ def find_planar_face(
 
 
 def _edge_concavity_with_normals(edge: adsk.fusion.BRepEdge) -> Tuple[Optional[bool], List[Any]]:
-    """
-    Compute `(is_concave, [n0, n1])` in ONE pass so adjacent face normals are evaluated at most ONCE
-    per face via `getNormalAtPoint(p)` (reused by `_check_fillet_dfm()` and `_edge_is_concave()`).
-    """
+    """Compute `(is_concave, [n0, n1])` in one pass with at most one `getNormalAtPoint` per adjacent face."""
     p = None
     f0 = f1 = None
     n0 = n1 = None
@@ -2041,14 +1917,7 @@ def _edge_concavity_with_normals(edge: adsk.fusion.BRepEdge) -> Tuple[Optional[b
 
 
 def _edge_is_concave(edge: adsk.fusion.BRepEdge) -> Optional[bool]:
-    """
-    Return True if a BRepEdge is strictly concave (internal valley < 180 deg), False if
-    strictly convex (external ridge > 180 deg), or None if tangent/smooth (~180 deg) or non-manifold.
-    Uses Fusion's exact oriented `BRepCoEdge` dihedral formula (`(n0 x tang) . n1`, where
-    `getNormalAtPoint` returns the true outward solid normal and `co0` keeps `f0` to the left) —
-    exact on C-shapes, inner hole loops, and curved surfaces, and ~75x-500x faster than
-    Fusion's `body.concaveEdges`/`body.convexEdges` full-body kernel sweep.
-    """
+    """Return True if edge is strictly concave, False if strictly convex, or None if smooth/non-manifold."""
     return _edge_concavity_with_normals(edge)[0]
 
 
@@ -2260,11 +2129,7 @@ def find_tangent_chain(
     seed_edge_or_body,
     near_pt_mm: Optional[Sequence[float]] = None,
 ) -> adsk.core.ObjectCollection:
-    """
-    Use Fusion's native `BRepEdge.tangentiallyConnectedEdges` ("Tangent Select") to grab
-    an entire smooth curved edge chain around a dogleg, S-curve, or contoured housing.
-    Pass either a `BRepEdge` directly OR `(body, near_pt_mm)`.
-    """
+    """Return `tangentiallyConnectedEdges` chain from a seed `BRepEdge` or `(body, near_pt_mm)`."""
     if hasattr(seed_edge_or_body, "tangentiallyConnectedEdges"):
         seed = seed_edge_or_body
     else:
@@ -2285,13 +2150,7 @@ def find_face_loop_edges(
     convex_only: bool = False,
     concave_only: bool = False,
 ) -> adsk.core.ObjectCollection:
-    """
-    Deterministically collect edges from Fusion's native `face.loops`:
-      - loop='outer': entire outer perimeter of a curved link, cover, or pocket floor
-      - loop='inner': all interior hole/cutout boundary loops on `face`
-      - loop='all': both outer and inner loops
-    Optionally filter by `convex_only` or `concave_only`.
-    """
+    """Collect edges from `face.loops` (`'outer'|'inner'|'all'`), optionally filtered by convexity."""
     if loop not in ("outer", "inner", "all"):
         raise CADRuleError(f"Invalid loop={loop!r}. Use 'outer', 'inner', or 'all'.")
     col = adsk.core.ObjectCollection.create()
@@ -2401,9 +2260,7 @@ def find_brep_by_ray(
     return hits
 
 
-# ---------------------------------------------------------------------------
 # Sketches & fx-bound offsets
-# ---------------------------------------------------------------------------
 
 def sketch_on_face(
     comp: adsk.fusion.Component,
@@ -2429,11 +2286,7 @@ def project_and_offset(
     direction_pt_model_mm,
     make_source_construction: bool = True,
 ):
-    """
-    Project a BRepFace/BRepEdge into `sketch`, offset it, and BIND the created
-    SketchOffsetDimension to `offset_expr` (e.g. 'wall_t', 'clr_slip', '3 mm') so
-    parametric stress tests actually drive the offset!
-    """
+    """Project `source_entity` into `sketch`, offset it, and bind the offset dimension to `offset_expr`."""
     if not isinstance(offset_expr, str) or not offset_expr.strip():
         raise CADRuleError(
             f"project_and_offset requires an expression string (e.g. 'wall_t' or 'clr_slip'), got {offset_expr!r}."
@@ -2536,9 +2389,7 @@ def select_profile_by_area(sketch: adsk.fusion.Sketch, mode: str = "largest") ->
     return profs[0][0]
 
 
-# ---------------------------------------------------------------------------
 # Solid modeling verbs (Extrude, Revolve, Mirror, Split, Lip, Holes)
-# ---------------------------------------------------------------------------
 
 def _resolve_operation(operation, default_op):
     """Accept Fusion FeatureOperations enums OR clean strings ('new', 'join', 'cut', 'intersect')."""
@@ -2566,12 +2417,7 @@ def direction_toward_body(
     into_body: bool = True,
     sketch_occ: Optional[adsk.fusion.Occurrence] = None,
 ):
-    """
-    Compute Positive vs. Negative extent direction geometrically.
-    1. If `sketch` sits directly on a planar BRepFace of `target_body`, use `-host_face_normal`
-       directly in O(1) (immune to hollow/U-channel/C-shape bounding-box-center traps!).
-    2. Otherwise fall back to coplanar face check and then `(body_bbox_center - sketch_origin)`.
-    """
+    """Compute Positive vs. Negative extrude extent direction toward `target_body`."""
     tr = sketch.transform.copy()
     if sketch_occ is not None:
         tr.transformBy(sketch_occ.transform2)
@@ -2764,14 +2610,7 @@ def cut_constant_wall_pocket(
     floor_fillet_expr: Optional[str] = None,
     taper_angle_expr: Optional[str] = None,
 ):
-    """
-    Leaf constant-wall silhouette pocket idiom (e.g. I-beam/C-channel dogleg weight relief):
-      1. Sketch on `host_face` (`addWithoutEdges`)
-      2. Project `host_face` outer silhouette & offset inward by `wall_t_expr` (fx-bound!)
-      3. Cut inward by `depth_expr` (with optional `taper_angle_expr`, e.g. `"-45 deg"`) scoped strictly to `body`
-      4. Optionally apply Tier-2 concave floor root fillet via `find_face_loop_edges` + `apply_fillet`
-    Returns `(sketch, cut_feature, floor_face)`.
-    """
+    """Cut a constant-wall silhouette pocket from `host_face` with optional taper and floor fillet."""
     sk = sketch_on_face(comp, host_face, f"SK_{name}")
     c = host_face.centroid
     # Project face boundary and offset INWARD toward host_face centroid (verify area < host_face.area!)
@@ -2980,9 +2819,7 @@ def split_body(
     return assert_healthy(feat, name)
 
 
-# ---------------------------------------------------------------------------
 # Process-aware DFM-guarded Fillets, Chamfers, & Interlocking Lips
-# ---------------------------------------------------------------------------
 
 def _iter_collection(edges):
     if isinstance(edges, adsk.core.ObjectCollection):
@@ -3094,11 +2931,7 @@ def apply_rule_fillet(
     topology: str = "all",
     name: Optional[str] = None,
 ) -> adsk.fusion.FilletFeature:
-    """
-    Topology-resilient native Fusion Rule Fillet targeting Features or Faces (survives
-    edge-ID changes during parametric stress tests).
-    `topology`: 'all' | 'rounds' (convex) | 'fillets' (concave).
-    """
+    """Apply a native Fusion Rule Fillet targeting Features or Faces (`topology`: `'all'|'rounds'|'fillets'`)."""
     topo_map = {
         "all": adsk.fusion.RuleFilletTopologyTypes.RoundsAndFilletsRuleFilletTopologyType,
         "rounds": adsk.fusion.RuleFilletTopologyTypes.RoundsOnlyRuleFilletTopologyType,
@@ -3327,10 +3160,7 @@ def offset_faces_param(
     sign: int = -1,
     name: Optional[str] = None,
 ) -> adsk.fusion.OffsetFacesFeature:
-    """
-    Strictly scoped, parameterized OffsetFaces (ONLY for <= 1.0 mm mating-lip clearances
-    immediately after Combine Cut / SplitBody). Refuses raw literals or offsets > 1.0 mm.
-    """
+    """Apply fx-parameterized `OffsetFaces` (<= 1.0 mm) for mating-lip clearances."""
     design = comp.parentDesign
     up = design.userParameters.itemByName(clr_param_name)
     if up is None:
@@ -3361,12 +3191,7 @@ def add_interlocking_lip(
     clr_param_name: str,
     name_prefix: str = "Lip",
 ) -> tuple:
-    """
-    Atomic Pattern-A interlocking alignment-lip idiom:
-      1. Snapshot female_body face tokens
-      2. Combine Cut (Keep Tools = True) carving exact female pocket from male lip
-      3. Apply parameterized OffsetFaces (`-clr_param_name`, <= 1.0 mm) to the newly carved pocket walls
-    """
+    """Carve an interlocking alignment lip via Combine Cut + fx-bound `OffsetFaces` clearance."""
     faces_before = female_body.faces
     before_tokens = {faces_before.item(i).entityToken for i in range(faces_before.count)}
     cb = combine_cut_keep_tools(comp, female_body, [male_body], name=f"CB_{name_prefix}_Cut")
@@ -3385,9 +3210,7 @@ def add_interlocking_lip(
     return cb, of
 
 
-# ---------------------------------------------------------------------------
 # Native HoleFeature wrappers (direction & volume-drop verified)
-# ---------------------------------------------------------------------------
 
 def _align_hole_direction(h_in, sketch: adsk.fusion.Sketch, drill_dir_xyz) -> None:
     sk_z = adsk.core.Vector3D.create(0.0, 0.0, 1.0)
@@ -3452,10 +3275,7 @@ def add_counterbored_holes(
     drill_dir_xyz=None,
     screw_head_od_mm: Optional[float] = None,
 ) -> adsk.fusion.HoleFeature:
-    """
-    Create a native counterbored HoleFeature, verifying material removal AND (on FDM parts
-    when `screw_head_od_mm` is supplied) refusing zero-clearance counterbores (< +0.3 mm).
-    """
+    """Create a native counterbored `HoleFeature`, verifying material removal and FDM head clearance."""
     design = comp.parentDesign
     if screw_head_od_mm is not None:
         cb_mm = design.unitsManager.evaluateExpression(cb_dia_expr, "mm")
@@ -3503,10 +3323,7 @@ _ISO_TAP_DRILL_MM = {
 
 
 def _parse_iso_metric_designation(designation: str) -> Tuple[str, str, str]:
-    """
-    Normalize e.g. `'M3×0.5'` / `'M3x0.5'` / `'M3'` -> `(size_str, designation_str, tap_drill_expr)`.
-    Keyed by full `(size, pitch)` designation so fine pitches (e.g. `M6x0.5`) use `nominal - pitch`!
-    """
+    """Normalize ISO metric designation (e.g. `'M3x0.5'`/`'M3'`) to `(size_str, designation_str, tap_drill_expr)`."""
     s = str(designation or "").strip().replace("×", "x").replace("X", "x").replace(" ", "")
     if "x" in s:
         head, pitch = s.split("x", 1)
@@ -3531,11 +3348,7 @@ def add_thread(
     is_modeled: bool = False,
     name: Optional[str] = None,
 ) -> adsk.fusion.ThreadFeature:
-    """
-    Apply a native parametric `ThreadFeature` (ISO Metric) to one or more cylindrical faces.
-    Auto-resolves Fusion's `ThreadDataQuery` (accepts `'M3x0.5'`, `'M3×0.5'`, `'M3'`), and
-    raises `CADRuleError` immediately if Fusion fails to build the thread.
-    """
+    """Apply a native parametric ISO Metric `ThreadFeature` to one or more cylindrical faces."""
     faces_col = _as_collection(cyl_faces)
     if faces_col.count == 0:
         raise CADRuleError(f"add_thread('{name or designation}') received 0 cylindrical faces.")
@@ -3571,11 +3384,7 @@ def add_tapped_holes(
     drill_dir_xyz=None,
     name: Optional[str] = None,
 ) -> Tuple[adsk.fusion.HoleFeature, adsk.fusion.ThreadFeature]:
-    """
-    Drill ISO tap-drill holes at `sketch_points` AND immediately apply native `ThreadFeature`
-    (`add_thread`) to the newly created cylindrical hole faces so tapped holes NEVER lose
-    their thread metadata! Returns `(hole_feature, thread_feature)`.
-    """
+    """Drill ISO tap-drill holes at `sketch_points` and apply native `ThreadFeature`; returns `(hole_feat, thread_feat)`."""
     _, desig, tap_dia_expr = _parse_iso_metric_designation(designation)
     h_name = name or f"HL_{desig.replace('.', 'p')}_Tap"
     hole_feat = add_simple_holes(
@@ -3607,9 +3416,7 @@ def add_tapped_holes(
     return hole_feat, th_feat
 
 
-# ---------------------------------------------------------------------------
 # Assembly, Hardware Ownership, Kinematics, Sweeps, & Stress Testing
-# ---------------------------------------------------------------------------
 
 def safe_group_timeline(
     design_or_tl,
@@ -3619,14 +3426,7 @@ def safe_group_timeline(
     collapse: bool = True,
     merge_existing: bool = False,
 ):
-    """
-    Create a human-legible TimelineGroup over [start_idx, end_idx]; accepts Design or Timeline.
-    Prefer clear Title Case names (e.g. 'Master Datums', 'Purchased Hardware', 'Motor Mount',
-    'Assembly Joints', 'Assembly Fasteners') over cryptic GRP_01B_... prefixes.
-    When `merge_existing=True`, if the immediately preceding timeline node (`start_idx - 1`) is
-    a `TimelineGroup` (or member of one) with the same `name`, ungroups it (preserving all features)
-    and merges `[prev_start, end_idx]` into a single clean group without creating duplicates.
-    """
+    """Create a named `TimelineGroup` over `[start_idx, end_idx]`, optionally merging with a preceding same-named group."""
     design = design_or_tl if hasattr(design_or_tl, "timeline") else getattr(design_or_tl, "parentDesign", None)
     tl = design_or_tl.timeline if hasattr(design_or_tl, "timeline") else design_or_tl
     end_idx = min(end_idx, tl.markerPosition - 1)
@@ -3719,12 +3519,7 @@ def mate_coaxial_rigid(
     expect_centroid_sign: Optional[int] = None,
     anchor_pt_mm=None,
 ) -> adsk.fusion.Joint:
-    """
-    Create a coaxial Rigid Joint between two circular edges.
-    When `expect_centroid_sign` (+1 or -1) is provided for asymmetric parts (screws, inserts),
-    verifies head/shank orientation and flips once if inverted. Pass `expect_centroid_sign=None`
-    for axially symmetric parts (bearings, plain washers, symmetric spacers).
-    """
+    """Create a coaxial Rigid Joint between circular edges, auto-flipping once if `expect_centroid_sign` is inverted."""
     jg1 = adsk.fusion.JointGeometry.createByCurve(moving_circle_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
     jg2 = adsk.fusion.JointGeometry.createByCurve(target_circle_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
     ji = parent_comp.joints.createInput(jg1, jg2)
@@ -3784,10 +3579,7 @@ def add_as_built_joint(
     min_deg: Optional[float] = None,
     max_deg: Optional[float] = None,
 ) -> adsk.fusion.AsBuiltJoint:
-    """
-    Create a zero-Snapshot AsBuiltJoint ('rigid' | 'revolute' | 'cylindrical' | 'slider').
-    For non-rigid joints, pass `pivot_edge` (actual circular bore BRepEdge, never hardcoded XYZ!).
-    """
+    """Create a zero-Snapshot `AsBuiltJoint` (`'rigid'|'revolute'|'cylindrical'|'slider'`) using `pivot_edge`."""
     geom = (
         adsk.fusion.JointGeometry.createByCurve(pivot_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
         if pivot_edge is not None
@@ -3833,13 +3625,7 @@ def rig_planar_loop(
     frame_occ: adsk.fusion.Occurrence,
     pivot_specs: Sequence[tuple],
 ) -> list:
-    """
-    Rig a closed planar 4-bar linkage WITHOUT 3D Grübler over-constraint:
-      - Grounds `frame_occ`
-      - Wires the first N-1 pivots as `Revolute` and the final closing pivot as `Cylindrical`
-        (releasing the single redundant axial DOF so Fusion's solver never locks up!)
-    `pivot_specs`: [(occ1, occ2, bore_edge, name, min_deg, max_deg), ...]
-    """
+    """Rig a closed planar linkage: grounds `frame_occ`, wires N-1 Revolute pivots + 1 closing Cylindrical pivot."""
     if len(pivot_specs) < 3:
         raise CADRuleError("rig_planar_loop requires at least 3 pivots.")
     frame_occ.isGrounded = True
@@ -3860,11 +3646,7 @@ def sweep_joint_and_check(
     check_fn: Callable[[float], None],
     refresh_ui: bool = False,
 ) -> list:
-    """
-    Step a Revolute joint across 5+ poses (e.g. 0%, 25%, 50%, 75%, 100% of stroke),
-    running `check_fn(delta_deg)` (interference + clearance) at each pose, then restore nominal.
-    Returns the list of verified pose deltas (deg).
-    """
+    """Step a Revolute joint across poses, running `check_fn(delta_deg)` at each pose, then restore nominal."""
     rm = adsk.fusion.RevoluteJointMotion.cast(joint.jointMotion)
     if rm is None:
         raise CADRuleError(f"Joint '{joint.name}' is not a RevoluteJointMotion.")
@@ -3925,14 +3707,7 @@ def _body_centroid_mm(body) -> tuple:
 
 
 def _custom_geometry_snapshot(design: adsk.fusion.Design, *, include_com: bool = False) -> Tuple[dict, tuple, list]:
-    """
-    Single custom-only assembly walk returning `(custom_body_counts, sig, body_refs)`:
-      - `custom_body_counts`: per-custom-component body count map (skips linked/local COTS).
-      - `sig`: `(total_custom_vol_mm3, union_bbox_mm, per_body_sigs)` where each per-body entry is
-        `(key, vol_mm3, bbox_mm)` when `include_com=False` (lightweight fast path) or
-        `(key, vol_mm3, bbox_mm, com_mm)` when `include_com=True`.
-      - `body_refs`: sorted list of `(key, body)` for lazy CoM evaluation only when vol+bbox are unchanged!
-    """
+    """Single custom-only assembly walk returning `(custom_body_counts, sig, body_refs)` with optional lazy CoM."""
     root = design.rootComponent
     total_vol = 0.0
     mn = [float("inf")] * 3
@@ -3992,12 +3767,7 @@ def _custom_geometry_snapshot(design: adsk.fusion.Design, *, include_com: bool =
 
 
 def _custom_geometry_signature(design: adsk.fusion.Design) -> tuple:
-    """
-    Recursively compute `(total_custom_vol_mm3, union_bbox_mm, per_body_sigs)` across ALL
-    visible custom solid bodies (including nested sub-assemblies, skipping linked COTS and
-    `local_cots_fallback`). Including per-body `(vol, bbox, com)` ensures moving an internal
-    through-hole, slot, or bolt circle inside an unchanged outer envelope still registers as live!
-    """
+    """Recursively compute `(total_custom_vol_mm3, union_bbox_mm, per_body_sigs)` across visible custom solid bodies."""
     _, sig, _ = _custom_geometry_snapshot(design, include_com=True)
     return sig
 
@@ -4047,17 +3817,7 @@ def stress_test_param(
     refresh_ui: bool = False,
     require_sensitivity: bool = True,
 ) -> None:
-    """
-    5-Invariant parametric stress test:
-      0. Refuses to perturb `pose_*` parameters once 3D joints exist (use sweep_joint_and_check instead).
-      1. Zero new unhealthy timeline items (both bumped & restored).
-      2. Identical solid body count per custom component (catches silent body splits/collapses).
-      3. Geometric sensitivity (when `require_sensitivity=True` for dimensional params): proves the
-         knob has downstream dependents AND actually drives solid geometry (volume, bbox, or lazy CoM
-         changes > 0.001 mm³/mm — kills 'parametric theater' while allowing internal hole/slot shifts).
-      4. Optional `checks()` (interferences + clearances) passes at bumped value.
-      5. Clean restoration to nominal expression.
-    """
+    """5-invariant parametric stress test: timeline health, body count, geometric sensitivity, checks, and restore."""
     root = design.rootComponent
     if name.startswith("pose_") and (root.joints.count > 0 or root.asBuiltJoints.count > 0):
         raise SequenceViolationError(
@@ -4122,11 +3882,7 @@ def stress_test_params_batch(
     refresh_ui: bool = False,
     require_sensitivity: bool = True,
 ) -> None:
-    """
-    Atomic multi-parameter worst-case stack-up stress test using native `Design.modifyParameters`
-    (evaluates all bumped knobs in ONE compute cycle, checks 5 invariants including per-parameter
-    dependency wiring + geometric sensitivity with lazy CoM fallback, and restores atomically).
-    """
+    """Atomic multi-parameter stress test via `Design.modifyParameters`, checking all 5 invariants and restoring."""
     root = design.rootComponent
     has_joints = root.joints.count > 0 or root.asBuiltJoints.count > 0
     params, bumped_vals, orig_vals = [], [], []
@@ -4205,11 +3961,7 @@ def capture_section_view(
     height: int = 640,
     anti_aliased: bool = True,
 ) -> str:
-    """
-    Create a temporary hatched `SectionAnalysis`, save a fast fitted image (.jpg or .png),
-    and ALWAYS clean up via `sa.deleteMe()` + instant camera restore in `finally`.
-    (Requires non-readOnly script context; use during Stage 3/5 verification.)
-    """
+    """Create a temporary hatched `SectionAnalysis`, save fitted viewport image, and clean up in `finally`."""
     app = adsk.core.Application.get()
     vp = app.activeViewport
     orig_cam = vp.camera
@@ -4238,18 +3990,76 @@ def capture_section_view(
     return path
 
 
-def set_clean_viewport_state(design: adsk.fusion.Design) -> dict:
-    """
-    Persistently hide noisy UI glyph folders (Joints, Origin, Construction, Sketches) on the active
-    Clean document and activate the root component so locked parity triptychs and final renders
-    are glyph-free and 100% opaque (no sub-component active ghosting).
-    Strictly skips linked COTS sub-assembly components!
-    Never call on a read-only Dirty baseline document!
-    """
+def _ensure_root_active(design) -> None:
+    """Activate root component only when a non-root component is active."""
     try:
+        active = getattr(design, "activeComponent", None)
+        root = getattr(design, "rootComponent", None)
+        if active is root:
+            return
+        if active is not None and root is not None:
+            a_tok = getattr(active, "entityToken", None)
+            r_tok = getattr(root, "entityToken", None)
+            if a_tok and r_tok and a_tok == r_tok:
+                return
         design.activateRootComponent()
     except Exception:
         pass
+
+
+def _build_view_basis(up_axis):
+    """Build orthonormal `(up, h1, h2, make_dir)` camera basis from `up_axis`."""
+    ux, uy, uz = up_axis
+    up = adsk.core.Vector3D.create(ux, uy, uz)
+    ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
+    h1 = up.crossProduct(ref)
+    h1.normalize()
+    h2 = up.crossProduct(h1)
+    h2.normalize()
+
+    def _dir(a: float, b: float, c: float):
+        v = adsk.core.Vector3D.create(
+            h1.x * a + h2.x * b + up.x * c,
+            h1.y * a + h2.y * b + up.y * c,
+            h1.z * a + h2.z * b + up.z * c,
+        )
+        v.normalize()
+        return v
+
+    return up, h1, h2, _dir
+
+
+def _snap_viewport(
+    vp,
+    d_vec,
+    up,
+    h2,
+    origin_pt,
+    path: str,
+    width: int,
+    height: int,
+    anti_aliased: bool = True,
+) -> str:
+    """Orient `vp.camera` along `d_vec`, fit view, and save viewport image to `path`."""
+    cam = vp.camera
+    cam.isSmoothTransition = False
+    cam.target = origin_pt
+    cam.eye = adsk.core.Point3D.create(d_vec.x * 100.0, d_vec.y * 100.0, d_vec.z * 100.0)
+    cam.upVector = h2 if abs(d_vec.dotProduct(up)) > 0.99 else up
+    cam.isFitView = True
+    vp.camera = cam
+    opts = adsk.core.SaveImageFileOptions.create(path)
+    opts.width = width
+    opts.height = height
+    opts.isAntiAliased = anti_aliased
+    if not vp.saveAsImageFileWithOptions(opts):
+        raise CADRuleError(f"Failed to save viewport image '{path}'.")
+    return path
+
+
+def set_clean_viewport_state(design: adsk.fusion.Design) -> dict:
+    """Persistently hide UI glyph folders on Clean doc and ensure root component is active."""
+    _ensure_root_active(design)
     hidden = _suppress_ui_glyphs(design) or []
     return {
         "hidden_count": len(hidden),
@@ -4270,13 +4080,7 @@ def capture_views(
     disable_sections: bool = False,
     hide_ui_glyphs: bool = True,
 ) -> list:
-    """
-    Save tightly framed viewport captures (defaults: square 640x640 JPEG, ~15 ms/view —
-    ~40x faster and ~4x fewer vision tokens than wide 1600x1000 PNGs), ALWAYS restoring
-    original camera, hidden occurrences, UI glyph folders, and section analyses in `finally`.
-
-    Valid `views` keys: `"iso"`, `"iso_rear_bottom"`, `"front"`, `"side"`, `"top"`.
-    """
+    """Save fitted viewport captures (default 640x640 JPEG), restoring camera, visibility, glyphs, and sections."""
     app = adsk.core.Application.get()
     vp = app.activeViewport
     orig_cam = vp.camera
@@ -4300,23 +4104,7 @@ def capture_views(
         if hide_ui_glyphs and des is not None:
             saved_glyphs = _suppress_ui_glyphs(des)
 
-        ux, uy, uz = up_axis
-        up = adsk.core.Vector3D.create(ux, uy, uz)
-        ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
-        h1 = up.crossProduct(ref)
-        h1.normalize()
-        h2 = up.crossProduct(h1)
-        h2.normalize()
-
-        def _dir(a, b, c):
-            v = adsk.core.Vector3D.create(
-                h1.x * a + h2.x * b + up.x * c,
-                h1.y * a + h2.y * b + up.y * c,
-                h1.z * a + h2.z * b + up.z * c,
-            )
-            v.normalize()
-            return v
-
+        up, _h1, h2, _dir = _build_view_basis(up_axis)
         all_dirs = {
             "iso": _dir(1, 1, 1),
             "iso_rear_bottom": _dir(-1, -1, -1),
@@ -4334,22 +4122,8 @@ def capture_views(
         for label in views:
             if label not in all_dirs:
                 raise ValueError(f"Unknown view '{label}'. Valid: {sorted(all_dirs.keys())}")
-            d = all_dirs[label]
-            cam = vp.camera
-            cam.isSmoothTransition = False
-            cam.target = origin_pt
-            cam.eye = adsk.core.Point3D.create(d.x * 100.0, d.y * 100.0, d.z * 100.0)
-            cam.upVector = h2 if abs(d.dotProduct(up)) > 0.99 else up
-            cam.isFitView = True
-            vp.camera = cam
             path = f"{path_prefix}_{label}.{ext}"
-            opts = adsk.core.SaveImageFileOptions.create(path)
-            opts.width = width
-            opts.height = height
-            opts.isAntiAliased = anti_aliased
-            if not vp.saveAsImageFileWithOptions(opts):
-                raise CADRuleError(f"Failed to save viewport image '{path}'.")
-            paths.append(path)
+            paths.append(_snap_viewport(vp, all_dirs[label], up, h2, origin_pt, path, width, height, anti_aliased))
     finally:
         _restore_ui_glyphs(saved_glyphs)
         for o, was_on in saved_vis:
@@ -4372,27 +4146,19 @@ def capture_contact_sheet(
     jpeg_quality: int = 82,
     keep_tiles: bool = False,
 ) -> str:
-    """
-    Capture 2 (1x2 strip) or 4 (2x2 grid) tightly framed square views and stitch them into
-    ONE single compact JPEG contact sheet (~75 ms total via in-process macOS CoreGraphics,
-    1 Read call instead of 4; default 384 px tiles -> exact 768x768 vision tile grid).
-    Tolerates both `(out_path, ...)` and `(design, out_path, ...)` call forms.
-    """
+    """Capture 2 or 4 fitted square views and stitch into one compact JPEG contact sheet."""
     _extra = list(pos_args)
     if not isinstance(out_path, str):
         _des = out_path
         if not _extra or not isinstance(_extra[0], str):
             raise TypeError("capture_contact_sheet(design, out_path, ...) requires a string out_path.")
         out_path = _extra.pop(0)
-        try:
-            _des.activateRootComponent()
-        except Exception:
-            pass
+        _ensure_root_active(_des)
     else:
         try:
             _des = adsk.fusion.Design.cast(adsk.core.Application.get().activeProduct)
             if _des is not None:
-                _des.activateRootComponent()
+                _ensure_root_active(_des)
         except Exception:
             pass
     if _extra:
@@ -4441,18 +4207,8 @@ def capture_composite_sheet(
     hide_ui_glyphs: bool = True,
     layout: str = "2x2",
 ) -> str:
-    """
-    Capture the Stage 5 / Review composite JPEG in ONE pass (~85 ms, default 384 px tiles):
-      - `layout="2x2"` (Greenfield, 768x768):
-          TL `iso`, TR `iso_rear_bottom`, BL `internal` (or `top`), BR `hatched_section` (or `front`).
-      - `layout="1x2"` (Cleanup non-duplicate strip, 768x384, paired with 3x4 `parity_triptych.jpg`):
-          L `internal` (with `hide_occs` hidden, else `side`), R `hatched_section` (else opposite `side`).
-    Restores all visibility, UI glyph folders, sections, and camera state instantaneously in `finally`.
-    """
-    try:
-        design.activateRootComponent()
-    except Exception:
-        pass
+    """Capture a 2x2 or 1x2 composite JPEG (views + optional internal/section), restoring viewport state."""
+    _ensure_root_active(design)
     base, ext = os.path.splitext(out_path)
     if not ext:
         out_path = base + ".jpg"
@@ -4463,40 +4219,11 @@ def capture_composite_sheet(
     orig_cam = vp.camera
     orig_cam.isSmoothTransition = False
 
-    ux, uy, uz = up_axis
-    up = adsk.core.Vector3D.create(ux, uy, uz)
-    ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
-    h1 = up.crossProduct(ref)
-    h1.normalize()
-    h2 = up.crossProduct(h1)
-    h2.normalize()
-
-    def _dir(a, b, c):
-        v = adsk.core.Vector3D.create(
-            h1.x * a + h2.x * b + up.x * c,
-            h1.y * a + h2.y * b + up.y * c,
-            h1.z * a + h2.z * b + up.z * c,
-        )
-        v.normalize()
-        return v
-
+    up, _h1, h2, _dir = _build_view_basis(up_axis)
     origin_pt = adsk.core.Point3D.create(0, 0, 0)
 
-    def _snap(d_vec, fname):
-        cam = vp.camera
-        cam.isSmoothTransition = False
-        cam.target = origin_pt
-        cam.eye = adsk.core.Point3D.create(d_vec.x * 100.0, d_vec.y * 100.0, d_vec.z * 100.0)
-        cam.upVector = h2 if abs(d_vec.dotProduct(up)) > 0.99 else up
-        cam.isFitView = True
-        vp.camera = cam
-        opts = adsk.core.SaveImageFileOptions.create(fname)
-        opts.width = tile_size
-        opts.height = tile_size
-        opts.isAntiAliased = anti_aliased
-        if not vp.saveAsImageFileWithOptions(opts):
-            raise CADRuleError(f"Failed to save composite tile '{fname}'.")
-        return fname
+    def _snap(d_vec, fname: str) -> str:
+        return _snap_viewport(vp, d_vec, up, h2, origin_pt, fname, tile_size, tile_size, anti_aliased)
 
     is_strip = str(layout).strip().lower() == "1x2"
     saved_vis = []
@@ -4554,11 +4281,7 @@ def capture_composite_sheet(
 
 
 def auto_section_plane(design: adsk.fusion.Design, up_axis: Optional[Sequence[float]] = None):
-    """
-    Pick a sensible principal construction plane for hatched section views when the caller
-    did not supply an explicit `section_plane`: chooses the plane containing `up_axis`
-    (YZ for Y-up or XZ for Z-up, falling back to XY).
-    """
+    """Pick a principal construction plane containing `up_axis` (YZ for Y-up, XZ for Z-up) for section views."""
     root = design.rootComponent
     if up_axis is not None and abs(float(up_axis[2])) > 0.7:
         return root.xZConstructionPlane
@@ -4573,16 +4296,7 @@ def run_kinematic_sweep(
     check_fn: Optional[Callable[[float], None]] = None,
     refresh_ui: bool = False,
 ) -> dict:
-    """
-    Fast, Non-Aborting Moving-Only 5-Pose Kinematic Sweep:
-      1. Auto-discovers the first Revolute joint (with limits if present) when `joint is None`.
-         - If assembly has NO non-rigid joints -> returns `{"status": "SKIPPED", "reason": "no_moving_joints"}`.
-         - If assembly HAS moving joints with neither limits nor `deltas_deg` -> returns `{"status": "FAIL", "reason": "MISSING_KINEMATIC_SWEEP_RANGE"}`.
-      2. Partitions occurrences via `cad_compiler.partition_moving_occurrences()` so static<->static
-         pairs are SKIPPED at every sweep pose (3-5x faster, zero redundant checks!).
-      3. Evaluates ALL poses without aborting on pose #1, collecting per-pose timeline health,
-         collisions, and declared clearance margins, then ALWAYS restores the nominal pose in `finally:`.
-    """
+    """Non-aborting moving-only 5-pose kinematic sweep with auto-discovered driver joint and nominal pose restore."""
     import audit_design as _audit_mod
     import cad_compiler as _cc
 
@@ -4846,11 +4560,7 @@ def verify_and_capture(
     tile_size: int = 384,
     detailed: bool = False,
 ) -> dict:
-    """
-    One-call Stage 5 verification bundle: runs optional batch parameter stress test +
-    moving-only 5-pose kinematic sweep + in-process `audit_design.audit()` + stitches one
-    2x2 composite JPEG (`iso`, `iso_rear_bottom`, `internal/top`, `hatched_section`).
-    """
+    """One-call Stage-5 verification bundle: stress test, kinematic sweep, audit, and 2x2 composite JPEG."""
     import audit_design as _audit_mod
 
     brief = load_brief(design)
@@ -4918,14 +4628,7 @@ def verify_part_gate(
     check_coaxial: bool = True,
     approved_material_changes: Optional[Sequence[str]] = None,
 ) -> dict:
-    """
-    Universal Shift-Left `< 500 ms` Per-Part Quality Gate:
-      - Cleanup mode (`packet_or_path` provided): delegates to upgraded `cad_parity.verify_part_parity()`
-        (exact XOR + blueprint-attributed defects + lazy Hausdorff + material + threads + scoped
-        `< 30 ms` neighbor interference + FDM air-bridged cavity/overhang DFM + local coaxial check).
-      - Greenfield mode (`packet_or_path is None`): runs local sketch/feature health, material vs brief,
-        `< 30 ms` scoped neighbor interference, FDM/CNC DFM scan, and local coaxial hole alignment!
-    """
+    """Per-part shift-left quality gate: delegates to `cad_parity.verify_part_parity()` in cleanup mode or runs greenfield checks."""
     if packet_or_path is not None:
         import cad_parity as _cp
         return _cp.verify_part_parity(
@@ -5062,13 +4765,7 @@ def verify_part_gate(
 
 
 def _precollect_signoff_solids(design: adsk.fusion.Design, *, include_parity: bool = False) -> Optional[dict]:
-    """
-    Single-pass assembly traversal shared by `audit_design.audit()` and
-    `cad_parity.verify_cad_parity()` inside `full_signoff_bundle()`.
-
-    Returns `{body_records, hidden_custom_bodies, sliver_or_surface_bodies, live_parity_tuple}`,
-    or `None` if `design.rootComponent` lacks live occurrence/body collections (e.g., minimal mocks).
-    """
+    """Single-pass assembly solid traversal shared by `audit_design.audit()` and `cad_parity.verify_cad_parity()`."""
     root = getattr(design, "rootComponent", None)
     if root is None or not hasattr(root, "occurrences") or not hasattr(root, "bRepBodies"):
         return None
@@ -5267,6 +4964,23 @@ def _precollect_signoff_solids(design: adsk.fusion.Design, *, include_parity: bo
     }
 
 
+def _unlink_locked_tiles(triptych_path: str) -> None:
+    """Remove temporary `clean_locked_*.png` tiles alongside a stitched triptych."""
+    trip_dir = os.path.dirname(os.path.abspath(triptych_path))
+    for tmp_png in glob.glob(os.path.join(trip_dir, "clean_locked_*.png")):
+        try:
+            os.unlink(tmp_png)
+        except OSError:
+            pass
+
+
+def _write_signoff_json(path: str, payload: dict) -> None:
+    """Write compact sign-off bundle JSON to `path`."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, separators=(",", ":"))
+
+
 def full_signoff_bundle(
     design: adsk.fusion.Design,
     *,
@@ -5288,19 +5002,8 @@ def full_signoff_bundle(
     allow_same_document: bool = False,
     tile_size: int = 384,
 ) -> dict:
-    """
-    1-Call Unified Stage-5 Sign-Off Bundle (replaces 3-5 sequential audit/parity/sweep/capture RPCs!):
-      1. `set_clean_viewport_state(design)` (glyph-free renders — passed down so glyphs are hidden ONCE)
-      2. `stress_test_params_batch(design, stress_deltas, require_sensitivity=True)` (mutates & restores)
-      3. Moving-only 5-pose `run_kinematic_sweep()` (auto-discovers driver joint when `auto_sweep=True`)
-      4. Single-pass `audit_design.audit()` + optional 7-layer `cad_parity.verify_cad_parity()`
-         sharing ONE identical `clean_fingerprint`!
-      5. Captures 2x2 composite sheet (Greenfield, 768x768) or non-duplicate 1x2 strip
-         (`internal` + `hatched_section`, 768x384, when Cleanup `parity_packet_path` is provided)
-         + optional 3x4 locked parity triptych (and unlinks temp `clean_locked_*.png` tiles).
-      6. Writes full drill-down evidence JSON to `json_path` (compact separators) and returns a
-         slim inline summary (trimming PASS-only verbose sub-payloads).
-    """
+    """Unified Stage-5 sign-off bundle: viewport clean, stress test, sweep, audit, parity, composite sheet, and JSON cache."""
+    from concurrent.futures import ThreadPoolExecutor
     import time as _time
     import audit_design as _audit_mod
 
@@ -5309,10 +5012,8 @@ def full_signoff_bundle(
     if up_axis is None:
         up_axis = tuple(brief["up_axis"]) if (brief and brief.get("up_axis")) else (0.0, 1.0, 0.0)
 
-    # 1. Clean viewport glyphs ONCE (subsequent renders pass hide_ui_glyphs=False)
     viewport_state = set_clean_viewport_state(design)
 
-    # 2. Parametric stress test (mutates & restores)
     stress_result = {"status": "SKIPPED"}
     if stress_deltas:
         try:
@@ -5321,7 +5022,6 @@ def full_signoff_bundle(
         except Exception as exc:
             stress_result = {"status": "FAIL", "tested_deltas": dict(stress_deltas), "error": str(exc)}
 
-    # 3. Moving-only 5-pose kinematic sweep (mutates & restores)
     if sweep_spec:
         sweep_result = run_kinematic_sweep(
             design,
@@ -5334,7 +5034,6 @@ def full_signoff_bundle(
     else:
         sweep_result = {"status": "SKIPPED", "poses": []}
 
-    # 4. Single-pass solid precollection -> audit (exhaustive on disk, concise inline) + optional 7-layer parity
     precollected = _precollect_signoff_solids(design, include_parity=bool(parity_packet_path))
     audit_full = _audit_mod.audit(design, detailed=True, precollected=precollected)
     if (
@@ -5367,48 +5066,6 @@ def full_signoff_bundle(
             hide_ui_glyphs=False,
         )
 
-    # 5. Composite sheet: 1x2 non-duplicate strip for Cleanup (triptych Row 2 has iso/front/top/rear),
-    #    full 2x2 grid for Greenfield; glyphs already hidden at Step 1 -> hide_ui_glyphs=False!
-    if section_plane is False:
-        eff_section = None
-    elif section_plane is not None:
-        eff_section = section_plane
-    else:
-        eff_section = auto_section_plane(design, up_axis=up_axis)
-    sheet_layout = "1x2" if parity_packet_path else "2x2"
-    sheet_out = _call_with_supported_kwargs(
-        capture_composite_sheet,
-        design,
-        sheet_path,
-        up_axis=up_axis,
-        tile_size=tile_size,
-        hide_occs=hide_occs,
-        section_plane=eff_section,
-        section_offset_mm=section_offset_mm,
-        section_flip=section_flip,
-        hide_ui_glyphs=False,
-        layout=sheet_layout,
-    )
-
-    # Aggregate final verdict
-    fail_reasons = list(audit_report.get("fail_reasons", []))
-    if stress_result.get("status") == "FAIL":
-        fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
-    if sweep_result.get("status") == "FAIL":
-        fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
-    parity_failed_layers: List[str] = []
-    if parity_report is not None:
-        parity_failed_layers = list(
-            parity_report.get("failed_layers")
-            or [
-                lname for lname, linfo in (parity_report.get("layers") or {}).items()
-                if isinstance(linfo, dict) and linfo.get("status") != "PASS"
-            ]
-        )
-        if parity_report.get("verdict") != "PASS":
-            fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
-
-    verdict = "PASS" if not fail_reasons else "FAIL"
     resolved_triptych = (
         (parity_report or {}).get("triptych_path")
         or ((parity_report or {}).get("triptych") or {}).get("triptych_path")
@@ -5416,42 +5073,80 @@ def full_signoff_bundle(
     if resolved_triptych and not os.path.exists(str(resolved_triptych)):
         resolved_triptych = None
 
-    # Clean up temporary `clean_locked_*.png` tiles once the stitched triptych is written on disk
-    if resolved_triptych:
-        trip_dir = os.path.dirname(os.path.abspath(str(resolved_triptych)))
-        for tmp_png in glob.glob(os.path.join(trip_dir, "clean_locked_*.png")):
+    if section_plane is False:
+        eff_section = None
+    elif section_plane is not None:
+        eff_section = section_plane
+    else:
+        eff_section = auto_section_plane(design, up_axis=up_axis)
+    sheet_layout = "1x2" if parity_packet_path else "2x2"
+
+    with ThreadPoolExecutor(max_workers=2) as io_pool:
+        unlink_fut = io_pool.submit(_unlink_locked_tiles, str(resolved_triptych)) if resolved_triptych else None
+
+        sheet_out = _call_with_supported_kwargs(
+            capture_composite_sheet,
+            design,
+            sheet_path,
+            up_axis=up_axis,
+            tile_size=tile_size,
+            hide_occs=hide_occs,
+            section_plane=eff_section,
+            section_offset_mm=section_offset_mm,
+            section_flip=section_flip,
+            hide_ui_glyphs=False,
+            layout=sheet_layout,
+        )
+
+        fail_reasons = list(audit_report.get("fail_reasons", []))
+        if stress_result.get("status") == "FAIL":
+            fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
+        if sweep_result.get("status") == "FAIL":
+            fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
+        parity_failed_layers: List[str] = []
+        if parity_report is not None:
+            parity_failed_layers = list(
+                parity_report.get("failed_layers")
+                or [
+                    lname for lname, linfo in (parity_report.get("layers") or {}).items()
+                    if isinstance(linfo, dict) and linfo.get("status") != "PASS"
+                ]
+            )
+            if parity_report.get("verdict") != "PASS":
+                fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
+
+        verdict = "PASS" if not fail_reasons else "FAIL"
+        full_json_written: Optional[str] = json_path
+        full_payload = {
+            "verdict": verdict,
+            "elapsed_s": round(_time.perf_counter() - t0, 3),
+            "clean_fingerprint": audit_report.get("clean_fingerprint"),
+            "viewport_state": viewport_state,
+            "stress_test": stress_result,
+            "kinematic_sweep": sweep_result,
+            "audit": audit_full,
+            "parity": parity_report,
+            "artifacts": {
+                "composite_sheet_path": sheet_out,
+                "triptych_path": resolved_triptych,
+                "full_json_path": full_json_written,
+            },
+            "fail_reasons": fail_reasons,
+        }
+
+        write_fut = io_pool.submit(_write_signoff_json, json_path, full_payload)
+        try:
+            write_fut.result()
+        except Exception as exc:
+            full_json_written = None
+            full_payload["artifacts"]["full_json_path"] = None
+            full_payload.setdefault("warnings", []).append(f"Failed writing signoff JSON '{json_path}': {exc}")
+        if unlink_fut is not None:
             try:
-                os.unlink(tmp_png)
-            except OSError:
-                pass
+                unlink_fut.result()
+            except Exception as exc:
+                full_payload.setdefault("warnings", []).append(f"Failed cleaning temp locked tiles: {exc}")
 
-    full_json_written: Optional[str] = json_path
-    full_payload = {
-        "verdict": verdict,
-        "elapsed_s": round(_time.perf_counter() - t0, 3),
-        "clean_fingerprint": audit_report.get("clean_fingerprint"),
-        "viewport_state": viewport_state,
-        "stress_test": stress_result,
-        "kinematic_sweep": sweep_result,
-        "audit": audit_full,
-        "parity": parity_report,
-        "artifacts": {
-            "composite_sheet_path": sheet_out,
-            "triptych_path": resolved_triptych,
-            "full_json_path": full_json_written,
-        },
-        "fail_reasons": fail_reasons,
-    }
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
-        with open(json_path, "w", encoding="utf-8") as fh:
-            json.dump(full_payload, fh, separators=(",", ":"))
-    except Exception as exc:
-        full_json_written = None
-        full_payload["artifacts"]["full_json_path"] = None
-        full_payload["warnings"] = [f"Failed writing signoff JSON '{json_path}': {exc}"]
-
-    # Compact inline summary for the LLM & independent reviewer (slim PASS-state handoff)
     parity_layers_compact = None
     if parity_report is not None:
         raw_vdiff = parity_report.get("visual_diff") or parity_report.get("triptych")
@@ -5529,77 +5224,5 @@ def full_signoff_bundle(
         inline["brief_material_mismatches"] = mat_mis_list
 
     return inline
-
-
-# ---------------------------------------------------------------------------
-# Lazy re-exports of Phase-2 parity & blueprint helpers from `cad_parity`
-# ---------------------------------------------------------------------------
-
-def inspect_part_blueprint(
-    packet_or_path,
-    part_selector,
-    *,
-    max_slices: int = 8,
-    emit_svg_path: Optional[str] = None,
-    force_recompute: bool = False,
-    compact: bool = True,
-) -> dict:
-    """Lazy re-export of `cad_parity.inspect_part_blueprint()`."""
-    import cad_parity as _cp
-    return _cp.inspect_part_blueprint(
-        packet_or_path,
-        part_selector,
-        max_slices=max_slices,
-        emit_svg_path=emit_svg_path,
-        force_recompute=force_recompute,
-        compact=compact,
-    )
-
-
-def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
-    """Lazy re-export of `cad_parity.summarize_part_blueprint()`."""
-    import cad_parity as _cp
-    return _cp.summarize_part_blueprint(bp_or_path, max_json_bytes=max_json_bytes)
-
-
-def verify_part_parity(
-    clean_design,
-    part_names,
-    packet_or_path,
-    *,
-    baseline_keys=None,
-    smt_indices=None,
-    waived_regions: Optional[Sequence[dict]] = None,
-    t_global: Optional[Sequence[float]] = None,
-    hausdorff_tol_mm: float = 0.05,
-    allow_same_document: bool = False,
-    require_fully_constrained_sketches: bool = True,
-    check_material: bool = True,
-    check_threads: bool = True,
-    check_neighbors: bool = True,
-    check_dfm: bool = True,
-    check_coaxial: bool = True,
-    approved_material_changes: Optional[Sequence[str]] = None,
-) -> dict:
-    """Lazy re-export of `cad_parity.verify_part_parity()`."""
-    import cad_parity as _cp
-    return _cp.verify_part_parity(
-        clean_design,
-        part_names,
-        packet_or_path,
-        baseline_keys=baseline_keys,
-        smt_indices=smt_indices,
-        waived_regions=waived_regions,
-        t_global=t_global,
-        hausdorff_tol_mm=hausdorff_tol_mm,
-        allow_same_document=allow_same_document,
-        require_fully_constrained_sketches=require_fully_constrained_sketches,
-        check_material=check_material,
-        check_threads=check_threads,
-        check_neighbors=check_neighbors,
-        check_dfm=check_dfm,
-        check_coaxial=check_coaxial,
-        approved_material_changes=approved_material_changes,
-    )
 
 

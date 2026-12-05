@@ -224,6 +224,22 @@ class TestCadParityGeometryEngines(unittest.TestCase):
         self.assertEqual(cp._normalize_smt_indices([3, 7, 3]), [3, 7])
         self.assertEqual(cp._normalize_str_or_seq("Upper Link"), ["Upper Link"])
 
+    def test_parallel_hausdorff_matches_exact_brute_force(self):
+        import math
+        import random
+
+        rng = random.Random(123)
+        pts_a = [[rng.uniform(0.0, 50.0), rng.uniform(0.0, 50.0), rng.uniform(0.0, 50.0)] for _ in range(250)]
+        pts_b = [[p[0] + rng.uniform(-0.8, 0.8), p[1] + rng.uniform(-0.8, 0.8), p[2] + rng.uniform(-0.8, 0.8)] for p in pts_a]
+        pts_b[17] = [pts_a[17][0] + 4.25, pts_a[17][1], pts_a[17][2]]
+
+        def _bf(s, d):
+            return max(min((p[0]-q[0])**2 + (p[1]-q[1])**2 + (p[2]-q[2])**2 for q in d) for p in s)
+
+        expected = math.sqrt(max(_bf(pts_a, pts_b), _bf(pts_b, pts_a)))
+        got = cp.bidirectional_point_hausdorff_mm(pts_a, pts_b)
+        self.assertAlmostEqual(got, expected, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()

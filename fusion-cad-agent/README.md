@@ -221,7 +221,7 @@ If you ever want to disable the safety hook temporarily without uninstalling it,
 
 ## Running the offline tests
 
-All **122** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, 2D profile math, CoreGraphics heatmap rendering, and doc-to-code signature contracts:
+All **130** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, parallel Hausdorff & CoreGraphics heatmap rendering, 2D profile math, prompt token budgets, and doc-to-code signature contracts:
 
 ```bash
 python3 -m unittest discover -s skills/fusion-cad-design/tests -v

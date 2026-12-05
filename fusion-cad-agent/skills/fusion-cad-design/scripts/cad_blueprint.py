@@ -1,19 +1,4 @@
-"""
-cad_blueprint.py — Build-Ready 2D Part Blueprint Compiler & XOR Defect Attributor.
-
-Pure-Python (zero Fusion runtime required for offline tests!) companion to `cad_parity.py`:
-  1. `chain_edges_to_2d_loops(edges_3d, frame)`: projects unordered 3D slice edges into ordered
-     2D `(u, v)` chained loops (`["L", u0, v0, u1, v1]`, `["A", su, sv, mu, mv, eu, ev, cu, cv, r]`,
-     `["C", cu, cv, r]`) ready to pass straight into `shape2d.Loop2D(...)`.
-  2. `group_coaxial_hole_stacks(cylinders, threads, cots_manifest)`: collapses stepped bore +
-     counterbore cylinders into unified hole specs with joined ISO thread & mating COTS metadata.
-  3. `join_part_interfaces(part_rec, packet)`: attaches per-part slices of neighbor clearances,
-     kinematic joints, threads, coaxial stacks, and Bucket-1 hard bugs directly onto the blueprint.
-  4. `attribute_xor_defects_to_blueprint(defects, bp)`: matches failing XOR defect centroids to
-     exact blueprint holes/planar levels/blends so fixes happen without follow-up B-Rep queries.
-  5. `build_compact_blueprint_digest(bp)`: compact 1-screen digest that NEVER silently strips
-     edge coordinates into useless counts.
-"""
+"""Pure-Python 2D part blueprint compiler, coaxial hole grouper, interface joiner, and XOR defect attributor."""
 
 from __future__ import annotations
 
@@ -55,7 +40,6 @@ def _reverse_seg_2d(seg: list) -> list:
     if seg[0] == "L":
         return ["L", seg[3], seg[4], seg[1], seg[2]]
     if seg[0] == "A":
-        # ["A", su, sv, mu, mv, eu, ev, cu, cv, r] -> swap start/end, keep mid/center/r
         return ["A", seg[5], seg[6], seg[3], seg[4], seg[1], seg[2], seg[7], seg[8], seg[9]]
     return list(seg)
 
@@ -74,11 +58,7 @@ def chain_edges_to_2d_loops(
     *,
     tol_mm: float = 0.08,
 ) -> List[List[list]]:
-    """
-    Project unordered 3D edge records (`{"t": "L"|"A"|"C"|"N", ...}`) into the part's setup frame
-    `(u1, u2)` and chain connected lines/arcs into ordered closed 2D loops ready for `shape2d.Loop2D`.
-    Full circles become single-element loops `[["C", cu, cv, r]]`.
-    """
+    """Project 3D slice edges into frame `(u1, u2)` and chain into ordered 2D loops for `shape2d.Loop2D`."""
     loops: List[List[list]] = []
     open_segs: List[list] = []
 
@@ -190,12 +170,7 @@ def group_coaxial_hole_stacks(
     radial_tol_mm: float = 0.12,
     max_axial_gap_mm: float = 25.0,
 ) -> List[dict]:
-    """
-    Group coaxial cylindrical features (e.g. through-bore + counterbore) into unified hole stacks
-    and join matching baseline `threads` and `cots_manifest` fastener entries.
-    Accepts both compact `extract_part_blueprint()` keys (`o_mm`, `ax`, `d_mm`, `r_mm`, `span`)
-    and verbose keys (`origin_mm`/`center_mm`, `axis`, `dia_mm`/`radius_mm`, `axial_span_mm`).
-    """
+    """Group coaxial cylindrical features into unified hole stacks joined with matching threads and COTS fasteners."""
     stacks: List[dict] = []
     for cyl in cylinders:
         ori = cyl.get("o_mm") or cyl.get("origin_mm") or cyl.get("center_mm")
@@ -246,7 +221,6 @@ def group_coaxial_hole_stacks(
         u = st["_u"]
         st_span = st["_span"]
 
-        # Match baseline thread metadata within 1.5 mm perpendicular AND axial proximity
         matched_thread = None
         for th in (threads or []):
             tloc = th.get("location_mm")
@@ -265,7 +239,6 @@ def group_coaxial_hole_stacks(
                 }
                 break
 
-        # Match COTS fasteners whose bbox center lies within 1.5 mm of the hole axis AND overlaps axially
         mating_cots = []
         for cm in (cots_manifest or []):
             bb = cm.get("bbox_mm")
@@ -304,10 +277,7 @@ def group_coaxial_hole_stacks(
 
 
 def join_part_interfaces(part_rec: dict, packet: dict) -> dict:
-    """
-    Slice assembly-level `spec_packet.json` metadata down to the exact interfaces touching
-    `part_rec` (neighbor clearances, kinematic joints, threads, coaxial stacks, Bucket-1 bugs).
-    """
+    """Slice assembly `spec_packet` metadata to interfaces touching `part_rec`."""
     comp = str(part_rec.get("component") or "").strip().lower()
     key = str(part_rec.get("key") or "").strip().lower()
     bb = part_rec.get("bbox_mm") or [0, 0, 0, 0, 0, 0]
@@ -386,10 +356,7 @@ def _resolve_frame_primary_vec(frame: dict) -> Optional[Tuple[float, float, floa
 
 
 def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dict]) -> List[dict]:
-    """
-    Enrich failing XOR defect lumps with nearest blueprint hole (perpendicular axis distance)
-    and planar-level context so the agent immediately knows WHICH feature is missing/extra.
-    """
+    """Annotate XOR defect lumps with nearest blueprint hole and planar-level hints."""
     if not bp:
         return [dict(d) for d in defects]
     holes = bp.get("hole_stacks") or []
@@ -450,11 +417,7 @@ def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dic
 
 
 def build_compact_blueprint_digest(bp: dict) -> dict:
-    """
-    Build a compact, build-ready 1-screen digest of a Part Blueprint that converts 3D slice edges
-    into compact 2D `(u, v)` chained loops (`["L", ...]` / `["A", ...]` / `["C", ...]`) — ~4x
-    smaller than verbose edge dicts and NEVER silently strips edge coordinates into useless counts!
-    """
+    """Build compact 1-screen Part Blueprint digest with chained 2D `(u, v)` slice loops."""
     frame = bp.get("frame") or {}
     sloped = bp.get("sloped_planes", {})
     if isinstance(sloped, list):

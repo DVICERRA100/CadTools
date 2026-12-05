@@ -714,6 +714,55 @@ class TestAuditDesignTriageAndReporting(unittest.TestCase):
         issues = audit_design._detect_duplicate_timeline_groups(tl)
         self.assertEqual(issues, [])
 
+    def test_concise_report_clean_pass_omits_empty_failure_lists_and_note(self):
+        import json
+
+        clean = {
+            "verdict": "PASS",
+            "document": "CleanAsm",
+            "creation_id": "cid-clean",
+            "saved_to_project": True,
+            "design_type": "Parametric",
+            "units": "mm",
+            "design_brief_declared": True,
+            "component_count": 3,
+            "top_level_occurrences": [{"name": "Housing:1"}, {"name": "Rotor:1"}],
+            "rule1_root_bodies": 0,
+            "timeline_count": 4,
+            "timeline_leaf_count": 18,
+            "timeline_groups": 3,
+            "user_parameters": [{"name": "wall_t", "expr": "2 mm"}],
+            "checked_interference_bodies": 2,
+            "kinematic_joints": [],
+            "failures": [],
+            "fail_reasons": [],
+            "warnings": [],
+            "interferences": [],
+            "fastener_crash_interferences": [],
+            "unhealthy_features": [],
+            "banned_features": [],
+            "snapshots": [],
+            "floating_occurrences": [],
+            "hidden_occurrences": [],
+            "hidden_custom_bodies": [],
+            "sliver_or_surface_bodies": [],
+            "custom_materials_mass": [],
+            "intended_fit_candidates": [],
+            "custom_scope": {
+                "sketches_total": 6,
+                "fully_constrained": 6,
+                "fixed_sketch_entities": [],
+                "unconstrained_sketches": [],
+                "sketch_placement": {},
+                "offset_planes_per_comp": {},
+            },
+        }
+        concise = audit_design.build_concise_report(clean)
+        self.assertNotIn("note", concise)
+        self.assertNotIn("failures", concise)
+        self.assertNotIn("interferences", concise)
+        self.assertLess(len(json.dumps(concise, separators=(",", ":"))), 1200)
+
 
 if __name__ == "__main__":
     unittest.main()

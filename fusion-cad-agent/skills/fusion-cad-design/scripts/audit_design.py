@@ -1,14 +1,4 @@
-"""
-Read-only Principal-Engineer Autodesk Fusion CAD auditor (v2 — harmonized with cad_sdk & fusion-cad-review).
-
-Execute inside Fusion via MCP (`readOnly: true`) or Fusion Scripts & Add-ins.
-Outputs bounded, actionable JSON covering:
-  1. Persisted DesignBrief (`design.attributes`) & per-component material/mass table
-  2. Timeline health across every leaf (including inside collapsed timeline groups) + banned Snapshots/DeleteFace/unparameterized OffsetFaces
-  3. 3-Bucket BBox-prefiltered B-Rep interference check (zero [:3] dense-PCB truncation! Fixed FIT_RE excluding structural nouns + volume gate catching buried screws!)
-  4. Sketch hygiene: `isFixed = True` cheat ban, unconstrained custom sketches, offset-plane stack check (replaces harmful >=75% BRepFace quota)
-  5. Assembly hygiene: Rule #1 stray root bodies on multi-part, floating occurrences, hidden occurrences & hidden custom solid bodies, micro-slivers & open surfaces, unused fx params, kinematic joint summary
-"""
+"""Read-only Principal-Engineer Autodesk Fusion CAD auditor outputting bounded JSON for hygiene, interference, DFM, and triage."""
 
 from __future__ import annotations
 
@@ -30,11 +20,7 @@ except ImportError:
 
 
 def _walk_custom_occs(root, *, visible_only: bool = True):
-    """
-    Top-down custom occurrence walker that stops immediately at linked COTS
-    (`occ.isReferencedComponent`) or `local_cots_fallback` subtrees without ever
-    descending through `root.allOccurrences` into large linked COTS assemblies.
-    """
+    """Yield custom occurrences top-down while pruning linked COTS and `local_cots_fallback` subtrees."""
     if _gm_walk_custom_occs is not None:
         for occ in _gm_walk_custom_occs(root):
             if visible_only and (
@@ -91,6 +77,7 @@ STRUCTURAL_NOUN_RE = re.compile(
 REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
 MOVING_KEYWORD_RE = re.compile(r"(link|arm|gear|rotor|carrier|pivot|crank|rocker|lever|hinge)", re.IGNORECASE)
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+_VERSION_TAG_RE = re.compile(r"\bv\d+\b")
 
 
 def _iter_timeline(tl):
@@ -147,7 +134,7 @@ def _is_local_import_group(grp, authored_groups: set, brief_part_names: set) -> 
                 break
         except Exception:
             pass
-    if has_base_feature or re.search(r"\bv\d+\b", gname):
+    if has_base_feature or _VERSION_TAG_RE.search(gname):
         return True
     return False
 
@@ -279,16 +266,7 @@ def find_unseated_hardware(
     measure_min_dist_cm=None,
     pad_cm: float = 0.05,
 ) -> list:
-    """
-    Fast (<20 ms) contact-graph seated hardware check:
-      1. Ignores `REF_`/`KEEP_OUT_`/`ENV_`/`SRF_` reference bodies.
-      2. Seeds a BFS with all structural (non-hardware-leaf) solid bodies.
-      3. Traverses candidate contact edges (`+0.5 mm` padded-AABB prefilter + lazy exact
-         `measure_min_dist_cm(r_u, r_v) <= 0.5 mm` verification on candidate AABB edges to
-         defeat diagonal-link AABB false negatives!).
-      4. Flags any hardware/fastener occurrence disconnected from the structural component graph
-         (so `Bolt -> Washer -> Bushing -> Link` PASSES, while mid-air rigidly-jointed bolts FAIL!).
-    """
+    """BFS contact-graph check flagging hardware leaves disconnected (> `pad_cm`) from structural solids."""
     active = []
     for r in records:
         leaf_name = str(r.get("path", "")).rsplit("/", 1)[-1]
@@ -351,17 +329,7 @@ def _collect_all_solids(
     live_bbox_names: Optional[set] = None,
     compute_volume: bool = True,
 ):
-    """
-    Collect ALL visible solid bodies recursively WITHOUT arbitrary [:3] dense-component truncation,
-    plus detect hidden custom solid bodies, micro-slivers (<10 mm³), and stray open surfaces.
-    Computes `b.volume` eagerly only for custom bodies (needed for sliver detection) when
-    `compute_volume=True`; linked COTS volumes are evaluated lazily only if an interference actually occurs.
-
-    When `scope_bbox_cm` is provided, top-level and child occurrences whose `boundingBox` does not
-    overlap `scope_bbox_cm` (+ `pad_cm`) are pruned BEFORE descending (occurrences matching
-    `live_bbox_names` always bypass `occ.boundingBox` pruning so freshly mutated components never
-    miss a move due to lazy Fusion `occ.boundingBox` caching).
-    """
+    """Collect visible solid bodies (optionally AABB-pruned) and record hidden custom bodies, slivers, and open surfaces."""
     records = []  # list of dict(body, top, comp, occ_name, path, bbox, vol_mm3, is_hw_leaf, is_custom)
     scope_bb = tuple(float(v) for v in scope_bbox_cm) if scope_bbox_cm is not None else None
     live_set = set(live_bbox_names) if live_bbox_names is not None else None
@@ -563,14 +531,7 @@ def _bbox_span_mm(bb) -> Optional[list]:
 
 
 def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
-    """
-    Pure-Python 3-Bucket interference classifier (unit-testable).
-    Returns (bucket_name, entry_dict):
-      - 'internal_subassembly_overlaps'
-      - 'interferences' (hard structural solid collision)
-      - 'fastener_crash_interferences' (buried screw / un-drilled wall >25% or >25 mm³ on small hw)
-      - 'intended_fit_candidates' (small thread/heat-set/press overlap to confirm)
-    """
+    """Classify an overlapping body pair into internal overlap, solid interference, fastener crash, or intended fit."""
     entry = {
         "body1": m1["path"],
         "body2": m2["path"],
@@ -602,11 +563,7 @@ def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
 
 
 def _find_cross_top_pairs(records: list, pad_cm: float = 0.005, custom_only: bool = False) -> list:
-    """
-    Pure-Python occurrence-AABB gate + X-axis sweep-and-prune returning all cross-`top`
-    candidate index pairs `(i, j)` (`i < j`) whose 3D bounding boxes overlap.
-    When `custom_only=True`, only keeps pairs where at least one side is a custom body.
-    """
+    """Sweep-and-prune AABB filter returning cross-top overlapping body index pairs `(i, j)`."""
     if len(records) < 2:
         return []
     # 1. Aggregate AABB per top-level occurrence to reject disjoint assemblies in O(T^2)
@@ -670,12 +627,7 @@ def _bbox_vol(b) -> float:
 
 
 def _hollow_cavity_prune(records: list, pairs: list, hub_threshold: int = 8, pad_cm: float = 0.005) -> list:
-    """
-    Exact Jordan-Brouwer hollow-cavity filter for high-degree hub bodies (e.g., an enclosure shell
-    whose AABB wraps a 100-part COTS PCB). If a strictly smaller body B misses every face AABB of
-    hub A AND a point on B's boundary is strictly outside A (`PointOutsidePointContainment`),
-    then A and B are provably disjoint solids and need not enter `analyzeInterference`.
-    """
+    """Prune provably disjoint bodies inside high-degree hollow hub AABBs via face-AABB and `pointContainment` tests."""
     if not pairs or adsk is None:
         return pairs
     deg = Counter()
@@ -730,11 +682,7 @@ def _hollow_cavity_prune(records: list, pairs: list, hub_threshold: int = 8, pad
 
 
 def _pack_zero_intra_top_batches(records: list, pairs: list) -> list:
-    """
-    Pure-Python greedy multipartite packer: covers EVERY candidate pair `(i, j)` in a minimal
-    number of batches such that NO batch ever contains two bodies sharing the same `top`
-    occurrence (eliminating O(K^2) intra-COTS Boolean work inside Fusion's `analyzeInterference`).
-    """
+    """Greedily pack candidate pairs into interference batches with at most one body per `top` occurrence."""
     if not pairs:
         return []
     rem = set((min(i, j), max(i, j)) for i, j in pairs)
@@ -825,11 +773,7 @@ def _resolve_entity_by_name(root, name: str):
 
 
 def _build_occ_index(root) -> Dict[str, Any]:
-    """
-    Build a 1-pass `{name_lower: entity}` lookup index matching `_resolve_entity_by_name`
-    priority (exact fullPathName, top-level occurrences, nested occurrences, root bodies)
-    so `_evaluate_brief_clearances()` resolves every clearance spec in O(1).
-    """
+    """Build a 1-pass name-to-entity index for O(1) lookup in `_evaluate_brief_clearances()`."""
     idx: Dict[str, Any] = {}
 
     def _reg(key: Optional[str], ent: Any):
@@ -964,19 +908,7 @@ def classify_fdm_face_overhang(
     is_cylindrical_bore: bool = False,
     bore_dia_mm: float = 0.0,
 ) -> Optional[dict]:
-    """
-    Pure-Python deterministic FDM overhang & air-bridged cavity classifier.
-    Evaluates a single face in the part's Print-Z frame (`up` unit vector):
-      1. Build-plate faces (`z_face_mm <= z_min_mm + 0.30`) -> None (supported by bed).
-      2. Elevated down-facing horizontal planar faces (`dot(n, up) < -0.95`):
-         - Exempts thin sacrificial counterbore bridges (`is_sacrificial_cb=True` or `min_span <= 0.35 mm`).
-         - Otherwise flags `fdm_air_bridged_cavity` (`severity='FAIL'` when `area >= 15 mm²` and
-           `min_span >= 3.0 mm` unless `waived_1to1=True`, which downgrades to `'ADVISORY'`).
-      3. Steep non-horizontal overhangs (`-0.95 <= dot(n, up) < -cos(max_overhang_deg)`):
-         - Exempts small horizontal cylindrical bores (`<= 4.5 mm`) and faces `< 5.0 mm²`.
-         - Otherwise flags `fdm_steep_overhang` (`severity='ADVISORY'` or `'FAIL'` if `area >= 25 mm²`
-           and angle > `max_overhang_deg + 10°` and not `waived_1to1`).
-    """
+    """Classify a single face for FDM elevated air-bridged cavities or steep overhangs in the print-Z frame."""
     nx, ny, nz = float(normal[0]), float(normal[1]), float(normal[2])
     ux, uy, uz = float(up[0]), float(up[1]), float(up[2])
     nlen = math.sqrt(nx * nx + ny * ny + nz * nz)
@@ -1048,16 +980,7 @@ def build_coaxial_alignment_matrix(
     max_axial_gap_mm: float = 30.0,
     focus_parts: Optional[Sequence[str]] = None,
 ) -> dict:
-    """
-    Pure-Python cross-part coaxial hole & fastener alignment checker.
-    Each record in `cylinders` / `cots_cylinders` must have:
-      `{part, body, origin_mm: (x,y,z), axis: (ax,ay,az), dia_mm: float, axial_span_mm: (s0, s1), is_cots?: bool}`
-    Checks every cross-part parallel pair (`|dot(a1, a2)| >= 0.998`) whose axial spans are within
-    `max_axial_gap_mm` and perpendicular axis distance `d_perp <= max_search_mm`:
-      - `d_perp <= aligned_tol_mm` -> `aligned_pairs`
-      - `aligned_tol_mm < d_perp <= max_search_mm` -> `misaligned_pairs` (FAIL!) with exact radial error & delta XYZ.
-    When `focus_parts` is provided, only evaluates pairs where at least one cylinder belongs to `focus_parts`.
-    """
+    """Check cross-part parallel cylindrical bores and COTS fasteners for coaxial alignment (`<= aligned_tol_mm`)."""
     all_cyls = [dict(c, is_cots=bool(c.get("is_cots", False))) for c in cylinders]
     for cc in (cots_cylinders or []):
         all_cyls.append(dict(cc, is_cots=True))
@@ -1164,14 +1087,7 @@ def classify_fastener_bore_fit(
     overlap_frac: float = 0.0,
     coaxial_err_mm: float = 0.0,
 ) -> dict:
-    """
-    Pure-Python fastener-to-bore fit classifier:
-      - Parses metric screw designation (`M2`, `M2.5`, `M3`, `M4`, `M5`, `M6`) from `fastener_name`.
-      - If `bore_dia_mm` falls in ISO tap-drill range AND `not has_thread_feature` -> `MISSING_THREAD_FEATURE` (FAIL).
-      - If coaxial (`<= 0.08 mm`) & low overlap (`<= 0.18`) with thread or insert fit -> `VERIFIED_HARDWARE_FIT`.
-      - If `bore_dia_mm` falls in clearance range -> `VERIFIED_CLEARANCE_HOLE`.
-      - Otherwise -> `SUSPICIOUS_FIT`.
-    """
+    """Classify an ISO metric fastener-to-bore fit as verified thread/clearance/hardware fit, missing thread, or suspicious."""
     m = _METRIC_SIZE_RE.search(str(fastener_name or ""))
     size_key = f"M{m.group(1)}" if m else None
     spec = ISO_METRIC_BORE_SPECS.get(size_key) if size_key else None
@@ -1241,14 +1157,7 @@ def classify_fastener_bore_fit(
 
 
 def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005) -> list:
-    """
-    Two-phase AABB-pruned body collector for scoped `check_interferences(focus_tops=...)`:
-      1. Collect focus bodies FIRST and compute their union AABB (`focus_bbox`).
-      2. Prune disjoint non-focus top-level & child occurrences via `occ.boundingBox` BEFORE
-         descending, and skip eager `b.volume` for non-focus bodies until actually needed.
-    Falls back to `_collect_all_solids()` only if no top-level occ / Root matched `focus_set`
-    (e.g. when `focus_set` names a deeply nested child component).
-    """
+    """Collect focus solids first, then AABB-prune disjoint non-focus occurrences without eager volume reads."""
     focus_records: list = []
     other_records: list = []
 
@@ -1367,12 +1276,7 @@ def check_interferences(
     interference_scope: str = "full",
     body_records: Optional[list] = None,
 ) -> dict:
-    """
-    Shared zero-intra-top B-Rep interference engine used by full `audit()`, fast `< 30 ms`
-    per-part `verify_part_gate()`, and moving-only `run_kinematic_sweep()`.
-    When `focus_tops` is supplied (iterable of top-level occurrence names / component names),
-    ONLY checks pairs where at least one body belongs to `focus_tops`!
-    """
+    """Run zero-intra-top B-Rep interference checks (full assembly or scoped to `focus_tops`)."""
     root = design.rootComponent
     focus_set = set(focus_tops) if focus_tops is not None else None
     if body_records is None:
@@ -1482,12 +1386,7 @@ def _static_dfm_scan(
     focus_part_names: Optional[Sequence[str]] = None,
     body_records: Optional[list] = None,
 ) -> list:
-    """
-    Fast deterministic post-build B-Rep DFM audit driven by `brief['parts']`:
-      - FDM: flags convex fillets/toroids on down-facing faces, elevated air-bridged horizontal
-        cavities/ceilings (`fdm_air_bridged_cavity`), and steep >45° overhangs (`fdm_steep_overhang`)
-      - CNC: flags concave vertical cylindrical corners tighter than `tool_radius_mm + 0.25 mm`
-    """
+    """Run deterministic FDM overhang/cavity/bottom-fillet and CNC tight-internal-corner B-Rep DFM checks from `brief['parts']`."""
     if not brief or not brief.get("parts") or adsk is None:
         return []
     parts = brief.get("parts", {})
@@ -1748,14 +1647,9 @@ def _static_dfm_scan(
 
 
 def build_concise_report(report: dict) -> dict:
-    """
-    Produce a bounded, token-efficient summary (~3-6 KB instead of 60+ KB) that caps
-    verbose finding lists (`failures`, `warnings`, `interferences`, `fastener_crash_interferences`,
-    `clearance_checks`, `dfm_findings`, and diagnostic samples) with `*_total_count` metadata
-    and a `truncated` indicator while prioritizing hard failures ahead of advisories/passes.
-    Call `audit_design.audit(design, detailed=True)` when full drill-down lists are needed.
-    """
+    """Return a bounded, failure-prioritized concise summary of an audit report (omitting empty failure lists on PASS)."""
     cs = report.get("custom_scope", {})
+    is_pass = report["verdict"] == "PASS"
 
     failures_all = list(report.get("failures", []))
     warnings_all = list(report.get("warnings", []))
@@ -1764,7 +1658,6 @@ def build_concise_report(report: dict) -> dict:
     clearances_all = list(report.get("clearance_checks", []))
     dfm_all = list(report.get("dfm_findings", []))
 
-    # Prioritize failing/unresolved clearances and FAIL-severity DFM findings before caps
     clearances_prioritized = sorted(
         clearances_all,
         key=lambda c: (0 if isinstance(c, dict) and c.get("status") != "PASS" else 1),
@@ -1817,7 +1710,7 @@ def build_concise_report(report: dict) -> dict:
         or len(suspicious_all) > 12
     )
 
-    return {
+    out = {
         "response_format": "concise",
         "truncated": truncated,
         "verdict": report["verdict"],
@@ -1844,43 +1737,49 @@ def build_concise_report(report: dict) -> dict:
             "interference_batches": report.get("interference_batches", 0),
             "kinematic_joints": len(joints_all),
         },
-        "failures": failures_all[:cap_failures],
-        "failures_total_count": len(failures_all),
-        "fail_reasons": report.get("fail_reasons", []),
-        "warnings": warnings_all[:cap_warnings],
-        "warnings_total_count": len(warnings_all),
-        "interferences": interferences_all[:cap_interferences],
-        "interferences_total_count": len(interferences_all),
-        "fastener_crash_interferences": crashes_all[:cap_crashes],
-        "fastener_crash_interferences_total_count": len(crashes_all),
-        "clearance_checks": clearances_prioritized[:cap_clearances],
-        "clearance_checks_total_count": len(clearances_all),
-        "dfm_findings": dfm_prioritized[:cap_dfm],
-        "dfm_findings_total_count": len(dfm_all),
-        "unhealthy_features": unhealthy_all[:15],
-        "ungrouped_timeline_items": ungrouped_all[:15],
-        "banned_features": report["banned_features"],
-        "snapshots": report["snapshots"],
-        "fixed_sketch_entities": fixed_sk_all[:15],
-        "unconstrained_sketches_sample": unconstrained_all[:10],
-        "floating_occurrences_sample": floating_all[:10],
-        "unseated_hardware_occurrences": unseated_all[:15],
         "clean_fingerprint": report.get("clean_fingerprint"),
-        "hidden_occurrences": hidden_occs_all[:10],
-        "hidden_custom_bodies": hidden_bodies_all[:10],
-        "sliver_or_surface_bodies": slivers_all[:10],
         "custom_materials_mass": mats_all[:20],
         "kinematic_joints": joints_all[:15],
         "intended_fit_candidates_count": len(intended_all),
-        "intended_fit_candidates_sample": intended_all[:8],
         "verified_hardware_fits_count": report.get("verified_hardware_fits_count", 0),
-        "suspicious_fit_candidates": suspicious_all[:12],
-        "brief_material_mismatches": report.get("brief_material_mismatches", []),
         "coaxial_alignment": report.get("coaxial_alignment"),
         "sketch_placement": cs.get("sketch_placement", {}),
         "offset_planes_per_comp": cs.get("offset_planes_per_comp", {}),
-        "note": "Concise default view. Call audit_design.run(_context, detailed=True) for exhaustive lists.",
     }
+
+    for key, val, cap in (
+        ("failures", failures_all, cap_failures),
+        ("warnings", warnings_all, cap_warnings),
+        ("interferences", interferences_all, cap_interferences),
+        ("fastener_crash_interferences", crashes_all, cap_crashes),
+        ("clearance_checks", clearances_prioritized, cap_clearances),
+        ("dfm_findings", dfm_prioritized, cap_dfm),
+    ):
+        if val or not is_pass:
+            out[key] = val[:cap]
+            out[f"{key}_total_count"] = len(val)
+
+    for key, val, cap in (
+        ("fail_reasons", report.get("fail_reasons", []), None),
+        ("unhealthy_features", unhealthy_all, 15),
+        ("ungrouped_timeline_items", ungrouped_all, 15),
+        ("banned_features", report["banned_features"], None),
+        ("snapshots", report["snapshots"], None),
+        ("fixed_sketch_entities", fixed_sk_all, 15),
+        ("unconstrained_sketches_sample", unconstrained_all, 10),
+        ("floating_occurrences_sample", floating_all, 10),
+        ("unseated_hardware_occurrences", unseated_all, 15),
+        ("hidden_occurrences", hidden_occs_all, 10),
+        ("hidden_custom_bodies", hidden_bodies_all, 10),
+        ("sliver_or_surface_bodies", slivers_all, 10),
+        ("intended_fit_candidates_sample", intended_all, 8),
+        ("suspicious_fit_candidates", suspicious_all, 12),
+        ("brief_material_mismatches", report.get("brief_material_mismatches", []), None),
+    ):
+        if val or not is_pass:
+            out[key] = val if cap is None else val[:cap]
+
+    return out
 
 
 def _collect_live_cylinders_for_coaxial(
@@ -1891,15 +1790,7 @@ def _collect_live_cylinders_for_coaxial(
     body_records: Optional[list] = None,
     bbox_pad_cm: float = 0.5,
 ) -> Tuple[List[dict], List[dict]]:
-    """
-    Extract lightweight world-space cylindrical faces on visible custom & COTS bodies
-    for coaxial alignment checks.
-
-    - Reuses `body_records` directly when supplied (zero extra occurrence-tree walk).
-    - Prunes non-overlapping occurrences/bodies against `focus_bboxes_cm` (+ `bbox_pad_cm`,
-      default 0.5 cm = 5 mm) when supplied, or derives focus AABBs from `focus_parts`.
-    - Computes `f.boundingBox` ONCE per cylindrical face (reused for both sweep check & axial span).
-    """
+    """Extract world-space cylindrical bores/fasteners (optionally AABB-pruned or reusing `body_records`)."""
     if adsk is None:
         return [], []
     cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
@@ -2125,11 +2016,7 @@ def audit(
     interference_scope: str = "full",
     precollected: Optional[dict] = None,
 ) -> dict:
-    """
-    Run the Principal-Engineer CAD audit in-process and return the report dict.
-    `interference_scope`: 'full' (all cross-top pairs, Stage 5 default) or 'custom_vs_all' (fast mid-build).
-    `precollected`: optional dict `{body_records: [...]}` reused by `sdk.full_signoff_bundle()`.
-    """
+    """Run the in-process Principal-Engineer CAD audit and return a concise (default) or detailed report dict."""
     doc = design.parentDocument
     is_param = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
     root = design.rootComponent
@@ -2543,144 +2430,140 @@ def audit(
     if not is_param:
         _fail("design_type_parametric", "Direct", "Parametric",
               "Design is Direct Modeling, not Parametric.",
-              "Enable Design History (ParametricDesignType) before building geometry.")
+              "Enable Design History (ParametricDesignType).")
     if report["unhealthy_features"]:
         n = len(report["unhealthy_features"])
         _fail("timeline_health", n, 0,
               f"{n} unhealthy custom timeline item(s).",
-              "Roll back or repair each Warning/Error timeline node before proceeding; use sdk.assert_healthy().")
+              "Repair Warning/Error timeline nodes and verify with sdk.assert_healthy().")
     if report["timeline_leaf_count"] >= 6 and report["ungrouped_timeline_items"]:
         n = len(report["ungrouped_timeline_items"])
         sample = [u["name"] for u in report["ungrouped_timeline_items"][:6]]
         _fail("ungrouped_timeline", n, 0,
-              f"{n} ungrouped custom timeline item(s) left dangling outside timeline groups: {sample}.",
-              "Group contiguous custom features into collapsed, human-legible timeline groups (e.g. 'Master Datums', 'Purchased Hardware', '<Part Name>', 'Assembly Joints') with sdk.safe_group_timeline(..., collapse=True). (Fusion forbids 1-item groups, so fold any single trailing node into its adjacent group.)")
+              f"{n} ungrouped custom timeline item(s): {sample}.",
+              "Group contiguous features with sdk.safe_group_timeline(..., collapse=True); fold 1-item tail nodes into adjacent group.")
     if report["duplicate_timeline_groups"]:
         n = len(report["duplicate_timeline_groups"])
         _fail("duplicate_timeline_groups", n, 0,
-              f"{n} duplicate or overlapping TimelineGroup definition(s): {report['duplicate_timeline_groups'][:4]}.",
-              "Remove duplicate/overlapping timeline groups so every custom feature belongs to exactly one clean, human-legible timeline group.")
+              f"{n} duplicate/overlapping TimelineGroup(s): {report['duplicate_timeline_groups'][:4]}.",
+              "Remove duplicate/overlapping timeline groups so each feature belongs to one group.")
     if report["non_parametric_base_features"]:
         n = len(report["non_parametric_base_features"])
         sample = [b["name"] for b in report["non_parametric_base_features"][:6]]
         _fail("non_parametric_base_features", n, 0,
-              f"{n} non-parametric custom BaseFeature node(s) found: {sample}.",
-              "Rebuild custom solid geometry parametrically via sketches and sdk.* verbs (only exempt approved organic seeds or local COTS fallbacks).")
+              f"{n} non-parametric BaseFeature(s): {sample}.",
+              "Rebuild custom solids parametrically via sketches and sdk.* verbs.")
     if report["banned_features"]:
         n = len(report["banned_features"])
         _fail("banned_direct_edits", n, 0,
               f"{n} banned direct-edit feature(s) (DeleteFace or unparameterized/>1mm OffsetFaces).",
-              "Fix upstream sketches/features instead of DeleteFace; use sdk.add_interlocking_lip() or sdk.offset_faces_param() (<= 1.0 mm fx-bound).")
+              "Fix upstream sketches/features; use sdk.add_interlocking_lip() or sdk.offset_faces_param() (<=1mm fx-bound).")
     if report["snapshots"]:
         n = len(report["snapshots"])
         _fail("position_snapshots", n, 0,
-              f"{n} Position Snapshot(s) found — model in-place at Identity and use Joints/AsBuiltJoints.",
-              "Delete Snapshots; keep custom components at Identity in Stages 1-3 and wire sdk.add_as_built_joint() in the Assembly Joints group.")
+              f"{n} Position Snapshot(s) found.",
+              "Delete Snapshots; model at Identity and wire sdk.add_as_built_joint() in Assembly Joints.")
     if report["interferences"]:
         n = len(report["interferences"])
         _fail("solid_interferences", n, 0,
               f"{n} cross-component solid interference(s).",
-              "Resolve every solid collision at the driving sketch/stack-up parameter and verify with sdk.assert_clearance().")
+              "Resolve collisions at driving sketch/stack-up parameter and verify via sdk.assert_clearance().")
     if report["fastener_crash_interferences"]:
         n = len(report["fastener_crash_interferences"])
         _fail("fastener_crashes", n, 0,
-              f"{n} gross fastener/hardware crash(es) (>25% volume or un-drilled solid collision).",
-              "Drill proper clearance/counterbore/tapped holes via sdk.add_simple_holes() / sdk.add_counterbored_holes() or fix stack-up length.")
+              f"{n} fastener/hardware crash(es) (>25% vol or un-drilled wall).",
+              "Drill clearance/counterbore/tapped holes via sdk.add_*_holes() or fix stack-up length.")
     if report["clearance_violations"]:
         n = len(report["clearance_violations"])
         _fail("brief_clearances", n, 0,
-              f"{n} declared DesignBrief clearance violation(s): {report['clearance_violations'][:4]}.",
-              "Adjust the driving fx clearance/stack-up parameter until every declared clearance passes measureMinimumDistance.")
+              f"{n} DesignBrief clearance violation(s): {report['clearance_violations'][:4]}.",
+              "Adjust driving fx clearance parameter until measureMinimumDistance passes.")
     if cs["fixed_sketch_entities"]:
         n = len(cs["fixed_sketch_entities"])
         _fail("fixed_sketch_cheats", n, 0,
-              f"Banned isFixed=True cheat found in {n} sketch(es).",
-              "Remove isFixed=True and constrain sketch entities to Level-0/1 datums, then verify with sdk.finish_sketch().")
+              f"Banned isFixed=True in {n} sketch(es).",
+              "Remove isFixed=True, constrain to Level-0/1 datums, verify via sdk.finish_sketch().")
     if cs["unconstrained_sketches"]:
         n = len(cs["unconstrained_sketches"])
         _fail("unconstrained_sketches", n, 0,
               f"{n} unconstrained custom sketch(es): {cs['unconstrained_sketches'][:6]}.",
-              "Add H/V, coincident, and fx-driven dimensions until sk.isFullyConstrained == True (validate via sdk.finish_sketch()).")
+              "Fully constrain sketches with H/V, coincident, and fx dims (sdk.finish_sketch()).")
     if report["floating_occurrences"]:
         n = len(report["floating_occurrences"])
         _fail("floating_occurrences", n, 0,
-              f"{n} floating occurrence(s) not anchored to ground.",
-              "Ground the base chassis (occ.isGrounded = True) and connect every occurrence via Joints/AsBuiltJoints/RigidGroups.")
+              f"{n} floating occurrence(s).",
+              "Ground base chassis and anchor all occurrences via Joints/AsBuiltJoints/RigidGroups.")
     if report["unseated_hardware_occurrences"]:
         n = len(report["unseated_hardware_occurrences"])
         sample = [u["occurrence"] for u in report["unseated_hardware_occurrences"][:6]]
         _fail("unseated_hardware_occurrences", n, 0,
-              f"{n} unseated hardware/fastener occurrence(s) disconnected (>0.5 mm) from structural component graph: {sample}.",
-              "Re-place linked hardware via sdk.rehydrate_cots_manifest() (never raw addExistingComponent) or seat fasteners onto their mating faces.")
+              f"{n} unseated hardware occ(s) (>0.5 mm from structure): {sample}.",
+              "Re-place linked hardware via sdk.rehydrate_cots_manifest() or seat fasteners onto mating faces.")
     if report["hidden_occurrences"] or report["hidden_custom_bodies"]:
         nh = len(report["hidden_occurrences"]) + len(report["hidden_custom_bodies"])
         _fail("hidden_geometry", nh, 0,
-              f"{len(report['hidden_occurrences'])} hidden occurrence(s) and {len(report['hidden_custom_bodies'])} hidden custom solid body(ies) skipped by interference check.",
-              "Unhide active parts or remove obsolete bodies (prefix intentional keep-out/reference geometry with REF_/KEEP_OUT_).")
+              f"{len(report['hidden_occurrences'])} hidden occ(s) and {len(report['hidden_custom_bodies'])} hidden custom body(ies).",
+              "Unhide active parts or remove obsolete bodies (prefix keep-outs with REF_/KEEP_OUT_).")
     if report["rule1_root_bodies"] > 0 and root.occurrences.count >= 1:
         _fail("rule1_root_bodies", report["rule1_root_bodies"], 0,
-              f"Rule #1: {report['rule1_root_bodies']} stray unpromoted body(ies) left in Root of a multi-part assembly.",
-              "Promote finished Root bodies via sdk.promote_body_to_component() in Master Shell BEFORE adding fasteners or joints.")
+              f"Rule #1: {report['rule1_root_bodies']} stray Root body(ies) in multi-part assembly.",
+              "Promote Root bodies via sdk.promote_body_to_component() before adding fasteners/joints.")
     if report["sliver_or_surface_bodies"]:
         n = len(report["sliver_or_surface_bodies"])
         _fail("sliver_or_surface_bodies", n, 0,
-              f"{n} micro-sliver (<10 mm³) or stray open surface body(ies).",
-              "Fix cut/split alignment so no sliver bodies remain, or prefix intentional construction surfaces with SRF_.")
+              f"{n} micro-sliver (<10 mm³) or open surface body(ies).",
+              "Fix cut/split alignment or prefix construction surfaces with SRF_.")
     if report["brief_material_mismatches"]:
         n = len(report["brief_material_mismatches"])
         sample = [f"{m['component']}: {m['actual_material']} != {m['expected_material']}" for m in report["brief_material_mismatches"][:4]]
         _fail("brief_material_mismatch", n, 0,
-              f"{n} custom component(s) do not match declared DesignBrief material: {sample}.",
-              "Assign calibrated physical materials via sdk.assign_material(comp, mat, fallback_base=..., density_g_cm3=..., strict=True).")
+              f"{n} material mismatch(es) vs DesignBrief: {sample}.",
+              "Assign materials via sdk.assign_material(..., strict=True).")
     hard_dfm = [f for f in report["dfm_findings"] if f.get("severity") == "FAIL"]
     if hard_dfm:
         n = len(hard_dfm)
         sample = [f"{f.get('part')}:{f.get('kind')}" for f in hard_dfm[:4]]
         _fail("fdm_air_bridged_or_overhang", n, 0,
-              f"{n} hard FDM printability failure(s) (air-bridged cavity or steep overhang): {sample}.",
-              "Eliminate elevated horizontal pocket ceilings / >45° overhangs (use 45° ramps, print-Z split, or 0.2 mm sacrificial CB bridges) or explicitly record print-proven parts in brief['strict_1to1_overrides'].")
+              f"{n} FDM printability failure(s): {sample}.",
+              "Remove elevated horizontal ceilings / >45° overhangs (45° ramps, print-Z split, or 0.2 mm sacrificial CB) or waive in brief['strict_1to1_overrides'].")
     coax = report.get("coaxial_alignment") or {}
     if coax.get("misaligned_count", 0) > 0:
         n = coax["misaligned_count"]
         sample = coax.get("misaligned_pairs", [])[:3]
         _fail("coaxial_hole_misalignment", n, 0,
-              f"{n} misaligned cross-part coaxial bore/fastener pair(s) (0.05..2.5 mm offset): {sample}.",
-              "Project mating bolt centers from one driver sketch/face so cross-part bores align to <= 0.05 mm.")
+              f"{n} misaligned coaxial bore/fastener pair(s) (0.05..2.5 mm): {sample}.",
+              "Project mating bolt centers from one driver sketch/face so bores align <=0.05 mm.")
     report["failures"] = failures
 
     # 5. Harmonized WARN list
     w = report["warnings"]
     if not report["design_brief_declared"]:
-        w.append("No DesignBrief persisted in design.attributes (call sdk.declare_brief in Stage 0).")
+        w.append("No DesignBrief persisted (call sdk.declare_brief in Stage 0).")
     if report["dfm_findings"]:
-        w.append(f"{len(report['dfm_findings'])} static B-Rep DFM finding(s) — review `dfm_findings` against process rules.")
+        w.append(f"{len(report['dfm_findings'])} static B-Rep DFM finding(s).")
     if cs["default_named"]:
-        w.append(f"{len(cs['default_named'])} default-named custom timeline item(s) (MINOR hygiene).")
-    # Offset-plane stack anti-pattern check (replaces harmful >=75% BRepFace hard FAIL)
+        w.append(f"{len(cs['default_named'])} default-named timeline item(s).")
     for cname, cnt in cs["offset_planes_per_comp"].items():
         if cnt > 3:
-            w.append(f"Offset-plane stack in '{cname}': {cnt} offset ConstructionPlanes (>3); prefer BRepFace or Master Skeleton.")
+            w.append(f"Offset-plane stack in '{cname}': {cnt} offset planes (>3); prefer BRepFace or Master Skeleton.")
     if cs["sketches_total"] >= 4 and (cs["sketch_placement"]["ConstructionPlane"] / cs["sketches_total"]) > 0.35:
-        w.append(
-            f"High ConstructionPlane sketch ratio ({cs['sketch_placement']['ConstructionPlane']}/{cs['sketches_total']} > 35%); "
-            "verify planes are justified Midplanes/At-Angle/Datums."
-        )
+        w.append(f"High ConstructionPlane sketch ratio ({cs['sketch_placement']['ConstructionPlane']}/{cs['sketches_total']} > 35%).")
     if report["parameterized_offset_faces"]:
-        w.append(f"{len(report['parameterized_offset_faces'])} parameterized OffsetFaces mating-lip clearance(s) (verify each follows Combine Cut / SplitBody).")
+        w.append(f"{len(report['parameterized_offset_faces'])} parameterized OffsetFaces clearance(s).")
     if report["intended_fit_candidates"]:
-        w.append(f"{len(report['intended_fit_candidates'])} hardware fit overlap(s) — confirm each is a real thread/heat-set/press fit.")
+        w.append(f"{len(report['intended_fit_candidates'])} hardware fit overlap(s) — confirm thread/insert/press fit.")
     if report["move_or_copy_features"]:
-        w.append(f"{len(report['move_or_copy_features'])} custom MoveFeature/CopyPasteBody item(s) — prefer Component instancing & Joints.")
+        w.append(f"{len(report['move_or_copy_features'])} custom MoveFeature/CopyPasteBody item(s).")
     if report["unused_user_parameters"]:
-        w.append(f"{len(report['unused_user_parameters'])} unused fx user parameter(s): {report['unused_user_parameters'][:8]}.")
+        w.append(f"{len(report['unused_user_parameters'])} unused fx param(s): {report['unused_user_parameters'][:8]}.")
     if report["unassigned_default_material"]:
-        w.append(f"Default 'Steel' material still assigned to custom part(s): {report['unassigned_default_material']} (assign calibrated material for true mass/CG).")
+        w.append(f"Default 'Steel' on custom part(s): {report['unassigned_default_material']}.")
     if has_moving_names and not report["kinematic_joints"]:
-        w.append("Assembly contains moving-part names (link/arm/gear/rotor) but has 0 non-rigid kinematic joints (cannot sweep stroke).")
+        w.append("Moving-part names present with 0 non-rigid kinematic joints.")
     if report["imported_history_groups"]:
-        w.append(f"{len(report['imported_history_groups'])} local-insert history group(s) — prefer linked inserts in a saved document.")
+        w.append(f"{len(report['imported_history_groups'])} local-insert history group(s); prefer linked inserts.")
     if report["imported_unhealthy_features"]:
-        w.append(f"{len(report['imported_unhealthy_features'])} unhealthy item(s) inside imported COTS source history.")
+        w.append(f"{len(report['imported_unhealthy_features'])} unhealthy item(s) in imported COTS history.")
 
     if fr:
         report["verdict"] = "FAIL"
@@ -2693,14 +2576,7 @@ def audit(
 
 
 def classify_cleanup_triage(report: dict) -> dict:
-    """
-    Deterministic Cleanup Triage Classifier (pure-Python, offline unit-testable).
-    Decides between:
-      - `CLEAN`: already passes all structural/parametric gates (no rewrite needed).
-      - `SURGICAL_REWRITE`: localized hygiene/feature issues safe to fix on a copy.
-      - `CLEAN_SHEET_REMASTER`: architectural debt makes in-place surgery riskier/slower
-        than building a clean parametric sibling file and proving 7-layer CAD parity.
-    """
+    """Classify a design report into `CLEAN`, `SURGICAL_REWRITE`, or `CLEAN_SHEET_REMASTER`."""
     hard_triggers = []
     surgical_targets = []
 
@@ -2830,11 +2706,11 @@ def run(_context: str = "", detailed: bool = False):
     app = adsk.core.Application.get()
     doc = app.activeDocument
     if not doc:
-        print(json.dumps({"error": "No active document"}))
+        print(json.dumps({"error": "No active document"}, separators=(",", ":")))
         return
     design = adsk.fusion.Design.cast(doc.products.itemByProductType("DesignProductType"))
     if not design:
-        print(json.dumps({"error": "Active document is not a Fusion Design"}))
+        print(json.dumps({"error": "Active document is not a Fusion Design"}, separators=(",", ":")))
         return
     out = audit(design, detailed=detailed)
     print(json.dumps(out, separators=(",", ":")))

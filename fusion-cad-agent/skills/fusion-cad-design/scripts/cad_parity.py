@@ -1,26 +1,8 @@
-"""
-cad_parity.py — Shared 7-Layer CAD Parity, Forensic Extraction & 30 ms Visual Diff Engine.
-
-Shared by `fusion-cad-cleanup`, `fusion-cad-design`, and `fusion-cad-review` (one single engine!).
-Runs 100% read-only inside Autodesk Fusion (`readOnly: true`) using native ASM `.smt` snapshots,
-`TemporaryBRepManager` bidirectional Boolean XOR, Dual-Metric Hydraulic-Thickness Sliver Filtering
-(`t_eff = 2·V/A`), Vertex/Edge-Midpoint Bidirectional Hausdorff (`<= 0.05 mm`), and zero-pip
-macOS CoreGraphics Difference Heat Maps (`kCGBlendModeDifference`).
-
-Empirically verified Fusion ASM invariants obeyed throughout:
-  1. `tbm.copy(proxy_body)` ALREADY bakes root world-space transforms — NEVER double-transform!
-  2. `tbm.booleanOperation(target, tool, DifferenceBooleanType)` mutates `target` IN PLACE —
-     ALWAYS `tbm.copy()` fresh operands for BOTH `Old \\ New` and `New \\ Old`.
-  3. `body.getPhysicalProperties(VeryHighCalculationAccuracy)` ONLY works on live parametric
-     document bodies (transient / `.smt`-loaded bodies return zeros / DBL_MAX). Capture CoM +
-     density-free `getRadiusOfGyration()` live BEFORE `.smt` export; on transient XOR lumps use
-     `lump.volume`, `lump.area`, `lump.boundingBox`, and face-area-weighted `face.centroid`.
-  4. `tbm.exportToFile` / `tbm.createFromFile` uses native `.smt` (bit-exact `0.0 mm³` round-trip,
-     order-preserving, validated per-index against manifest volumes).
-"""
+"""Shared 7-layer CAD parity, forensic extraction, part blueprint, and CoreGraphics visual diff engine."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -49,9 +31,23 @@ try:
     import adsk.core
     import adsk.fusion
 except Exception:
-    adsk = None  # Pure-Python helpers & CoreGraphics diff engine remain testable offline!
+    adsk = None
 
 REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
+_SLUG_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+_HAUSDORFF_SHELLS = tuple(
+    (
+        0.0 if r == 0 else (r - 1e-6) ** 2,
+        tuple(
+            (dx, dy, dz)
+            for dx in range(-r, r + 1)
+            for dy in range(-r, r + 1)
+            for dz in range(-r, r + 1)
+            if r == 0 or max(abs(dx), abs(dy), abs(dz)) == r
+        ),
+    )
+    for r in (0, 1, 2)
+)
 SURFACE_TYPE_NAMES = {
     0: "Plane",
     1: "Cylinder",
@@ -68,13 +64,7 @@ _SMT_CACHE: "OrderedDict[Tuple[str, int, int], Tuple]" = OrderedDict()
 
 
 def _load_smt_bodies_cached(tbm, smt_path: str) -> tuple:
-    """
-    Bounded in-process LRU cache (<= 4 files) for `tbm.createFromFile(smt_path)`.
-    Keyed by `(abspath, st_mtime_ns, st_size)`. Probes `tb.isValid` on hit and reloads
-    transparently if any cached transient body became invalid.
-    CRITICAL: Returned transient bodies are shared — callers MUST `tbm.copy(tb)` before
-    calling `tbm.transform()` or `tbm.booleanOperation()`!
-    """
+    """Bounded LRU cache (<= 4 files) for `tbm.createFromFile`; callers must `tbm.copy(tb)` before mutating."""
     abs_path = os.path.abspath(smt_path)
     st = os.stat(abs_path)
     key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
@@ -103,18 +93,8 @@ def _load_smt_bodies_cached(tbm, smt_path: str) -> tuple:
     return bodies
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python Parity Math, Dual-Metric Sliver Filter & Diagnostics (Unit-Testable)
-# ---------------------------------------------------------------------------
-
 def compute_t_eff_mm(vol_mm3: float, area_mm2: float) -> float:
-    """
-    Effective hydraulic thickness t_eff = 2 * V / A (mm) for a 3D residual XOR lump.
-    - Tangency/seam sliver of thickness h across area S -> A ~ 2*S, V ~ S*h => t_eff ~ h.
-    - 0.5 mm chamfer prism (leg 0.5 mm, length L) -> t_eff = 0.146 mm (caught!).
-    - R0.5 mm fillet corner residual -> t_eff ~ 0.060 mm (caught!).
-    - 0.5 µm (0.0005 mm) ASM kernel spline sliver -> t_eff ~ 0.0005 mm (ignored!).
-    """
+    """Compute effective hydraulic thickness `2 * V / A` (mm) for an XOR residual lump."""
     if vol_mm3 <= 0.0 or area_mm2 <= 1e-12:
         return 0.0
     return (2.0 * float(vol_mm3)) / float(area_mm2)
@@ -127,13 +107,7 @@ def classify_xor_lump(
     kind: str,
     face_types: Optional[Dict[str, int]] = None,
 ) -> dict:
-    """
-    Dual-Metric Hydraulic-Thickness Sliver & Defect Classifier (scale-independent!).
-      - `IGNORE`: numeric dust (`vol < 1e-4 mm³` or (`t_eff < 0.005 mm` and `max_span < 0.05 mm`)).
-      - `FAIL`: real geometric defect (`(t_eff >= 0.015 and vol >= 0.05)` OR `t_eff >= 0.05`).
-      - `SLIVER_WARN`: ultra-thin tangency/seam sliver or tiny-volume transition band (`t_eff < 0.015` or `vol < 0.05` with `t_eff < 0.05`).
-    Also infers human-readable `category` from face-type counts + aspect ratio.
-    """
+    """Classify an XOR residual lump (`IGNORE`/`SLIVER_WARN`/`FAIL`) and infer defect category."""
     dx = max(0.0, float(bbox_mm[3]) - float(bbox_mm[0]))
     dy = max(0.0, float(bbox_mm[4]) - float(bbox_mm[1]))
     dz = max(0.0, float(bbox_mm[5]) - float(bbox_mm[2]))
@@ -181,10 +155,7 @@ def classify_xor_lump(
 
 
 def pair_shifted_defects(defects: List[dict], vol_tol_ratio: float = 0.08) -> List[dict]:
-    """
-    Detect equal-volume (MISSING, EXTRA) defect pairs that indicate a translated/shifted feature
-    (e.g., hole or boss shifted by 0.5 mm) and annotate them with exact `shifted_delta_mm`.
-    """
+    """Pair equal-volume MISSING/EXTRA defects indicating a shifted feature and record `shifted_delta_mm`."""
     missing = [d for d in defects if d.get("kind") == "MISSING" and d.get("severity") == "FAIL"]
     extra = [d for d in defects if d.get("kind") == "EXTRA" and d.get("severity") == "FAIL"]
     used_extra = set()
@@ -342,68 +313,102 @@ def _apply_matrix_pt_mm(pt_mm: Sequence[float], mat4x4_cm: Optional[Sequence[flo
     return [nx, ny, nz]
 
 
-def _pt_dist_sq(a: Sequence[float], b: Sequence[float]) -> float:
-    dx = a[0] - b[0]
-    dy = a[1] - b[1]
-    dz = a[2] - b[2]
-    return dx * dx + dy * dy + dz * dz
-
-
 def bidirectional_point_hausdorff_mm(pts_a: Sequence[Sequence[float]], pts_b: Sequence[Sequence[float]]) -> float:
-    """
-    Exact bidirectional Hausdorff distance (mm) between two 3D point sets (vertices + edge midpoints).
-    Pure-Python spatial-grid accelerated so even 5,000-point meshes finish in milliseconds!
-    """
+    """Exact bidirectional Hausdorff distance (mm) between two 3D point sets."""
     if not pts_a and not pts_b:
         return 0.0
     if not pts_a or not pts_b:
         return float("inf")
 
+    floor = math.floor
+    shells = _HAUSDORFF_SHELLS
+    r2_unit_sq = shells[-1][0]
+
     def _one_way(src, dst) -> float:
-        # Build spatial hash grid over dst with 1.0 mm cells
+        dst_t = [(q[0], q[1], q[2]) for q in dst]
+        n_dst = len(dst_t)
         cell = 1.0
+        if n_dst >= 32:
+            xs = [q[0] for q in dst_t]
+            ys = [q[1] for q in dst_t]
+            zs = [q[2] for q in dst_t]
+            vol = max(max(xs) - min(xs), 1.0) * max(max(ys) - min(ys), 1.0) * max(max(zs) - min(zs), 1.0)
+            est = (vol / n_dst) ** (1.0 / 3.0)
+            if est > 1.5:
+                cell = est
         grid = defaultdict(list)
-        for p in dst:
-            key = (int(math.floor(p[0] / cell)), int(math.floor(p[1] / cell)), int(math.floor(p[2] / cell)))
-            grid[key].append(p)
+        if cell == 1.0:
+            for q in dst_t:
+                grid[(floor(q[0]), floor(q[1]), floor(q[2]))].append(q)
+        else:
+            inv_cell = 1.0 / cell
+            for q in dst_t:
+                grid[(floor(q[0] * inv_cell), floor(q[1] * inv_cell), floor(q[2] * inv_cell))].append(q)
+            if len(grid) * 16 < n_dst:
+                cell = 1.0
+                grid = defaultdict(list)
+                for q in dst_t:
+                    grid[(floor(q[0]), floor(q[1]), floor(q[2]))].append(q)
+
+        inv_cell = 1.0 / cell
+        cell_sq = cell * cell
+        r2_sq = r2_unit_sq * cell_sq
+        grid_get = grid.get
         worst_sq = 0.0
+        unit_grid = cell == 1.0
+
         for p in src:
-            kx = int(math.floor(p[0] / cell))
-            ky = int(math.floor(p[1] / cell))
-            kz = int(math.floor(p[2] / cell))
+            p0, p1, p2 = p[0], p[1], p[2]
+            if unit_grid:
+                kx, ky, kz = floor(p0), floor(p1), floor(p2)
+            else:
+                kx, ky, kz = floor(p0 * inv_cell), floor(p1 * inv_cell), floor(p2 * inv_cell)
             best_sq = float("inf")
             found = False
-            for r in (0, 1, 2):
-                for dx in range(-r, r + 1):
-                    for dy in range(-r, r + 1):
-                        for dz in range(-r, r + 1):
-                            if r > 0 and max(abs(dx), abs(dy), abs(dz)) < r:
-                                continue
-                            bucket = grid.get((kx + dx, ky + dy, kz + dz))
-                            if bucket:
-                                found = True
-                                for q in bucket:
-                                    d2 = _pt_dist_sq(p, q)
-                                    if d2 < best_sq:
-                                        best_sq = d2
-                if found and best_sq <= (r * cell) ** 2 + 1e-12:
+            pruned = False
+            for r_unit_sq, offsets in shells:
+                for dx, dy, dz in offsets:
+                    bucket = grid_get((kx + dx, ky + dy, kz + dz))
+                    if bucket:
+                        found = True
+                        for q0, q1, q2 in bucket:
+                            u = p0 - q0
+                            v = p1 - q1
+                            w = p2 - q2
+                            d2 = u * u + v * v + w * w
+                            if d2 < best_sq:
+                                best_sq = d2
+                                if best_sq <= worst_sq:
+                                    pruned = True
+                                    break
+                        if pruned:
+                            break
+                if pruned or (found and best_sq <= r_unit_sq * cell_sq):
                     break
-            if not found or best_sq > (2.0 * cell) ** 2 + 1e-12:
-                # Exact fallback scan whenever nearest point isn't provably inside the 2-cell radius!
-                for q in dst:
-                    d2 = _pt_dist_sq(p, q)
+            if pruned:
+                continue
+            if not found or best_sq > r2_sq:
+                for q0, q1, q2 in dst_t:
+                    u = p0 - q0
+                    v = p1 - q1
+                    w = p2 - q2
+                    d2 = u * u + v * v + w * w
                     if d2 < best_sq:
                         best_sq = d2
-            if best_sq > worst_sq:
+                        if best_sq <= worst_sq:
+                            pruned = True
+                            break
+            if not pruned and best_sq > worst_sq:
                 worst_sq = best_sq
         return math.sqrt(worst_sq)
 
+    if len(pts_a) + len(pts_b) >= 400:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fa = ex.submit(_one_way, pts_a, pts_b)
+            fb = ex.submit(_one_way, pts_b, pts_a)
+            return max(fa.result(), fb.result())
     return max(_one_way(pts_a, pts_b), _one_way(pts_b, pts_a))
 
-
-# ---------------------------------------------------------------------------
-# Fusion B-Rep & Assembly Extraction Helpers (Read-Only Safe!)
-# ---------------------------------------------------------------------------
 
 def _body_bbox_mm(body, *, fast: bool = False) -> List[float]:
     if fast:
@@ -656,15 +661,7 @@ def _collect_live_custom_and_cots(
     include_tier1: bool = True,
     collect_cots: bool = True,
 ):
-    """
-    Walk the live Fusion assembly and partition into:
-      - `custom_visible`: list of (live_proxy_body, record_dict)
-      - `custom_hidden_ref`: list of (live_proxy_body, record_dict) for REF_/KEEP_OUT_/ENV_/SRF_
-      - `custom_hidden_orphan`: list of metadata dicts for non-REF hidden bodies
-      - `cots_manifest`: list of dicts (linked external COTS + local_cots_fallback) with URN + 4x4 transform2
-    Caches local `(mass_g, local_com_mm, rog_mm)` per `(comp.entityToken, native_body, material)`
-    across instanced custom occurrences and rigid-transforms CoM by `occ.transform2`.
-    """
+    """Partition live assembly into `(custom_visible, custom_hidden_ref, custom_hidden_orphan, cots_manifest)`."""
     import audit_design as _ad
 
     root = design.rootComponent
@@ -857,12 +854,7 @@ def _collect_live_custom_and_cots(
 
 
 def _extract_thread_metadata(design, *, only_comp_ids=None) -> List[dict]:
-    """
-    Extract active cosmetic/modeled ThreadFeatures and tapped HoleFeatures in WORLD SPACE
-    by walking visible custom occurrences (handling moved parts, instanced occurrences, and
-    skipping suppressed features, hidden components, linked COTS, and `local_cots_fallback`).
-    When `only_comp_ids` is provided, scans ONLY matching component IDs (O(1) for per-part checks).
-    """
+    """Extract world-space active ThreadFeatures and tapped HoleFeatures across visible custom occurrences."""
     root = design.rootComponent
     threads = []
     allowed_ids = set(only_comp_ids) if only_comp_ids is not None else None
@@ -1087,15 +1079,7 @@ def _extract_coaxial_stacks(custom_visible: list, tol_mm: float = 0.05) -> List[
 
 
 def _compare_kinematic_joint_pair(ok_j: dict, nk_j: dict, t_global=None) -> List[dict]:
-    """
-    Pure-Python kinematic joint parity checker:
-      - Axis-invariant joints (Revolute/Slider/Cylindrical): checks perpendicular distance from
-        new origin to baseline axis line (<= 0.05 mm), so picking the opposite end of the same
-        coaxial bore does NOT false-fail!
-      - Signed-axis limit pairing: if axis sign is flipped (`dot < -0.999`), compares baseline
-        `(min, max)` against `(-new_max, -new_min)` so backwards limits FAIL while properly
-        sign-flipped limits PASS!
-    """
+    """Compare baseline vs rebuilt kinematic joint motion, origin/axis alignment, and sign-aware limits."""
     issues = []
     has_t = t_global is not None and len(t_global) == 16 and not _is_identity_matrix(t_global)
     o_orig = _apply_matrix_pt_mm(ok_j["origin_mm"], t_global) if (has_t and ok_j.get("origin_mm")) else ok_j.get("origin_mm")
@@ -1192,15 +1176,8 @@ def _detect_special_features(design) -> dict:
     return out
 
 
-# ---------------------------------------------------------------------------
-# 30 ms Locked-Orthographic Visual Capture & Native CoreGraphics Diff Triptych
-# ---------------------------------------------------------------------------
-
 def _ortho_view_basis(view_name: str, up_axis: Sequence[float]) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """
-    Return `(dir_unit, up_unit)` for deterministic orthographic camera views matching `cad_sdk.capture_views`.
-    `dir_unit` points from target -> eye.
-    """
+    """Return `(dir_unit, up_unit)` for deterministic orthographic views (`dir_unit`: target -> eye)."""
     ux, uy, uz = float(up_axis[0]), float(up_axis[1]), float(up_axis[2])
     y_up = abs(uy) > abs(uz)
     if y_up:
@@ -1242,10 +1219,7 @@ def compute_shared_bbox_cm(records_or_bboxes_mm: Sequence) -> List[float]:
 
 
 def _inspect_ui_glyph_state(design) -> dict:
-    """
-    Read-only inspection of viewport UI glyph folders (joints, origin, construction, sketches).
-    Helps ensure locked orthographic parity renders are 100% glyph-free with zero false magenta noise.
-    """
+    """Read-only inspection of viewport UI glyph folder visibility (joints, origin, construction, sketches)."""
     root = design.rootComponent
     joints_vis = bool(getattr(root, "isJointsFolderLightBulbOn", False)) and (
         root.joints.count > 0 or root.asBuiltJoints.count > 0
@@ -1316,10 +1290,7 @@ def _inspect_ui_glyph_state(design) -> dict:
 
 
 def _try_temporarily_hide_ui_glyphs(design):
-    """
-    Best-effort temporary hide of UI glyph folders for clean locked captures (strictly skipping linked COTS).
-    Returns a restore list; if running inside `readOnly: true`, gracefully no-ops and returns None.
-    """
+    """Best-effort temporary hide of non-COTS UI glyph folders; returns restore list or None."""
     return _suppress_ui_glyphs(design, best_effort_readonly=True)
 
 
@@ -1333,17 +1304,7 @@ def capture_locked_ortho_views(
     hide_ui_glyphs: bool = True,
     glyph_report: Optional[dict] = None,
 ) -> List[str]:
-    """
-    Capture pixel-locked lossless PNG orthographic views (`isFitView = False`) using an explicit
-    shared bounding box so Dirty and Clean renders align to sub-pixel precision for difference heatmaps!
-    Works 100% inside `readOnly: true` scripts and restores the user's original viewport camera.
-    When `hide_ui_glyphs=True`:
-      - In mutating contexts, temporarily hides joints/origin/construction/sketch UI glyphs during
-        capture and restores them in `finally:`.
-      - In `readOnly: true` contexts, never mutates the document; inspects glyph state and populates
-        `glyph_report` (when provided) so callers immediately know if `sdk.set_clean_viewport_state(design)`
-        should be called before capture.
-    """
+    """Capture pixel-locked orthographic PNG views against a shared bounding box and restore the camera."""
     app = adsk.core.Application.get()
     vp = app.activeViewport
     orig_cam = vp.camera
@@ -1444,16 +1405,7 @@ def compose_parity_triptych(
     gain: float = 8.0,
     tile_size: Optional[int] = None,
 ) -> dict:
-    """
-    Native macOS CoreGraphics 3-row x N-col Parity Triptych (~20 ms, zero pip dependencies!;
-    default 320 px tiles yield a vision-aligned 1300x976 4-view triptych):
-      - Row 1 (top): Dirty baseline locked orthographic views
-      - Row 2 (mid): Clean rebuild locked orthographic views
-      - Row 3 (bot): Amplified Difference Heat Map (`kCGBlendModeDifference` + 3x3 cluster
-        noise filter so 1-px AA edge jitter is suppressed while real missing holes/chamfers/walls
-        glow bright magenta/yellow) + projected RED crosshair circles on failing 3D XOR centroids!
-    Returns `{triptych_path, elapsed_ms, views: [{view, raw_diff_px, cluster_diff_px, max_channel_diff}]}`.
-    """
+    """Compose macOS CoreGraphics 3xN Dirty/Clean/Diff-Heatmap parity triptych with optional XOR crosshairs."""
     import cad_sdk as _sdk
 
     t0 = time.perf_counter()
@@ -1508,7 +1460,6 @@ def compose_parity_triptych(
     out_img = None
     ctx = None
     diff_ctx = None
-    heat_ctx = None
     out_url = None
     dest = None
     props = None
@@ -1516,33 +1467,30 @@ def compose_parity_triptych(
     try:
         if not cs:
             return {"triptych_path": None, "error": "CGColorSpaceCreateDeviceRGB returned NULL", "views": []}
-        # Master triptych canvas
         ctx = cg.CGBitmapContextCreate(None, total_w, total_h, 8, total_w * 4, cs, kCGImageAlphaPremultipliedLast)
         if not ctx:
             return {"triptych_path": None, "error": "CGBitmapContextCreate(master) returned NULL", "views": []}
         cg.CGContextSetRGBFillColor(ctx, 0.10, 0.11, 0.13, 1.0)
         cg.CGContextFillRect(ctx, CGRect(CGPoint(0, 0), CGSize(total_w, total_h)))
 
-        # Scratch diff tile buffer (reused across views!)
         diff_stride = tile_w * 4
+        diff_bytes = tile_h * diff_stride
         diff_ctx = cg.CGBitmapContextCreate(None, tile_w, tile_h, 8, diff_stride, cs, kCGImageAlphaPremultipliedLast)
-        heat_buf = (ctypes.c_ubyte * (tile_h * diff_stride))()
-        heat_ctx = cg.CGBitmapContextCreate(heat_buf, tile_w, tile_h, 8, diff_stride, cs, kCGImageAlphaPremultipliedLast)
-        if not diff_ctx or not heat_ctx:
+        if not diff_ctx:
             return {"triptych_path": None, "error": "CGBitmapContextCreate(scratch) returned NULL", "views": []}
 
+        # Phase A (main thread, CoreGraphics): draw Dirty & Clean tiles and compute raw difference buffers
         tile_rect = CGRect(CGPoint(0, 0), CGSize(tile_w, tile_h))
+        y_dirty = total_h - pad - tile_h
+        y_clean = total_h - 2 * pad - 2 * tile_h
+        y_diff = pad
+        raw_list = []
+        heat_bufs = [(ctypes.c_ubyte * diff_bytes)() for _ in range(n)]
         for col in range(n):
             x0 = pad + col * (tile_w + pad)
-            # CoreGraphics origin is bottom-left: Row 1 (Dirty) at top, Row 2 (Clean) middle, Row 3 (Diff) bottom
-            y_dirty = total_h - pad - tile_h
-            y_clean = total_h - 2 * pad - 2 * tile_h
-            y_diff = pad
-
             cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_dirty), CGSize(tile_w, tile_h)), d_imgs[col])
             cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_clean), CGSize(tile_w, tile_h)), c_imgs[col])
 
-            # Compute hardware-accelerated |Dirty - Clean| via kCGBlendModeDifference
             cg.CGContextSetBlendMode(diff_ctx, kCGBlendModeNormal)
             cg.CGContextSetRGBFillColor(diff_ctx, 0.0, 0.0, 0.0, 1.0)
             cg.CGContextFillRect(diff_ctx, tile_rect)
@@ -1553,23 +1501,40 @@ def compose_parity_triptych(
             raw_ptr = cg.CGBitmapContextGetData(diff_ctx)
             if not raw_ptr:
                 return {"triptych_path": None, "error": "CGBitmapContextGetData returned NULL", "views": []}
-            raw_bytes = ctypes.string_at(raw_ptr, tile_h * diff_stride)
+            raw_list.append(ctypes.string_at(raw_ptr, diff_bytes))
 
-            # C-speed zero-scanline + 16px-chunk-skipping pass writing directly into heat_buf (zero copy!)
-            n_px = tile_w * tile_h
-            _, raw_diff_px, cluster_diff_px, max_ch = _scan_rgba_diff_heatmap(
-                raw_bytes, tile_w, tile_h, diff_threshold=diff_threshold, gain=gain, out_buf=heat_buf
+        # Phase B (parallel when n > 1): scan raw difference buffers into per-tile heatmaps
+        def _scan_tile(col_idx: int):
+            _, r_px, c_px, m_ch = _scan_rgba_diff_heatmap(
+                raw_list[col_idx], tile_w, tile_h, diff_threshold=diff_threshold, gain=gain, out_buf=heat_bufs[col_idx]
             )
+            return (r_px, c_px, m_ch)
 
-            h_img = cg.CGBitmapContextCreateImage(heat_ctx)
-            if not h_img:
-                return {"triptych_path": None, "error": "CGBitmapContextCreateImage(heat) returned NULL", "views": []}
+        if n > 1:
+            with ThreadPoolExecutor(max_workers=min(4, n)) as ex:
+                scan_results = list(ex.map(_scan_tile, range(n)))
+        else:
+            scan_results = [_scan_tile(0)]
+
+        # Phase C (main thread, CoreGraphics): draw heatmaps, project red XOR crosshairs, and encode output
+        n_px = tile_w * tile_h
+        for col in range(n):
+            x0 = pad + col * (tile_w + pad)
+            raw_diff_px, cluster_diff_px, max_ch = scan_results[col]
+            h_ctx = cg.CGBitmapContextCreate(heat_bufs[col], tile_w, tile_h, 8, diff_stride, cs, kCGImageAlphaPremultipliedLast)
+            if not h_ctx:
+                return {"triptych_path": None, "error": "CGBitmapContextCreate(scratch) returned NULL", "views": []}
+            h_img = None
             try:
+                h_img = cg.CGBitmapContextCreateImage(h_ctx)
+                if not h_img:
+                    return {"triptych_path": None, "error": "CGBitmapContextCreateImage(heat) returned NULL", "views": []}
                 cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_diff), CGSize(tile_w, tile_h)), h_img)
             finally:
-                cg.CGImageRelease(h_img)
+                if h_img:
+                    cg.CGImageRelease(h_img)
+                cg.CGContextRelease(h_ctx)
 
-            # Project failing 3D XOR defect centroids as bright red crosshairs on Row 3
             vname = views[col] if col < len(views) else f"view_{col}"
             if xor_defects_mm and shared_bbox_cm:
                 cg.CGContextSetRGBStrokeColor(ctx, 1.0, 0.15, 0.15, 1.0)
@@ -1636,8 +1601,6 @@ def compose_parity_triptych(
             cf.CFRelease(out_url)
         if out_img:
             cg.CGImageRelease(out_img)
-        if heat_ctx:
-            cg.CGContextRelease(heat_ctx)
         if diff_ctx:
             cg.CGContextRelease(diff_ctx)
         if ctx:
@@ -1656,29 +1619,13 @@ def compose_parity_triptych(
     }
 
 
-# ---------------------------------------------------------------------------
-# Phase 0: Single-Call Forensic Spec Packet & Native `.smt` Baseline Snapshot
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# Dual-Channel Part Blueprints:
-#   - Channel A (Phase 0, <50 ms, zero Booleans): lightweight timeline/component feature-recipe metadata
-#   - Channel B (Phase 2 on-demand, <150 ms, <8 KB): stateless `inspect_part_blueprint(smt_path, smt_index)`
-#     with primary + secondary setup axes, adaptive mid-slab slicing, >=0.5 deg draft/sloped-plane detection,
-#     non-primary-axis cylinders/ribs, and optional pure-Python 2D SVG slice preview.
-# ---------------------------------------------------------------------------
-
 def _slugify_part_name(name: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", str(name or "part")).strip("_").lower()
+    slug = _SLUG_NON_ALNUM_RE.sub("_", str(name or "part")).strip("_").lower()
     return slug[:64] or "part"
 
 
 def _extract_channel_a_recipe(design) -> Dict[str, dict]:
-    """
-    Lightweight Phase-0 Channel-A feature-recipe metadata walk (<50 ms, ZERO Booleans!).
-    Summarizes each custom component's native parametric recipe (feature counts, chamfer distances,
-    fillet radii, extrude tapers, shell thicknesses, pattern counts) without touching B-Rep Booleans.
-    """
+    """Walk custom components' parametric feature recipes without B-Rep Booleans."""
     recipes: Dict[str, dict] = {}
     root = design.rootComponent
 
@@ -1748,13 +1695,7 @@ def _select_adaptive_slice_coords(
     merge_tol_mm: float = 0.15,
     max_slices: int = 8,
 ) -> List[Tuple[float, float]]:
-    """
-    Pure-Python adaptive cross-section station selector:
-      1. Merges nearby principal planar face elevations within `merge_tol_mm`.
-      2. Computes `(midpoint_mm, gap_mm)` for every inter-plane slab with thickness >= `min_gap_mm` (default 0.4 mm).
-      3. If more than `max_slices` slabs exist, keeps the `max_slices` thickest slabs sorted by elevation.
-    Returns list of `(coord_mm, gap_mm)` tuples.
-    """
+    """Merge nearby planar elevations and select up to `max_slices` thickest inter-plane `(coord_mm, gap_mm)` stations."""
     if not plane_coords_mm:
         return []
     vals = sorted(float(v) for v in plane_coords_mm)
@@ -1816,14 +1757,7 @@ def detect_principal_frame(
     cluster_tol_deg: float = 5.0,
     snap_tol_deg: float = 0.1,
 ) -> dict:
-    """
-    Orientation-agnostic primary + secondary setup frame detector (pure-Python!):
-      - Cosine-clusters sign-folded unit directions (planar normals weighted by `area_mm2` +
-        cylinder/cone axes weighted by `0.5 * area_mm2`) within `cluster_tol_deg`.
-      - Primary axis `u3` = heaviest cluster centroid (snapped to X/Y/Z if within `snap_tol_deg`).
-      - Secondary axis `u1` = heaviest orthogonalized remaining cluster (snapped if within `snap_tol_deg`).
-      - `u2 = u3 x u1`, yielding a right-handed orthonormal frame `(u1, u2, u3)`.
-    """
+    """Cluster weighted face normals/axes into a right-handed orthonormal setup frame `(u1, u2, u3)`."""
     cos_cluster = math.cos(math.radians(cluster_tol_deg))
     clusters = []  # list of [sum_vec, total_weight, unit_dir]
 
@@ -1908,15 +1842,7 @@ def detect_principal_frame(
 
 
 def classify_sloped_plane_angle(normal_xyz: Sequence[float], primary_axis_vec: Sequence[float]) -> Optional[dict]:
-    """
-    Pure-Python sloped/drafted plane classifier against arbitrary unit `primary_axis_vec` (or axis index 0/1/2):
-      - `np_abs >= 0.9995`: flat principal plane -> returns None (handled as planar elevation)
-      - `np_abs <= 0.005`:  strictly vertical wall -> returns None
-      - `0.005 < np_abs < 0.9995`: bucketed into:
-          * `"draft_wall"`         (`0.29 deg <= draft_deg <= 10.0 deg`)
-          * `"chamfer_or_ramp_45"` (`40.0 deg <= draft_deg <= 50.0 deg`)
-          * `"angled_plane"`       (all other oblique angles)
-    """
+    """Classify a sloped plane normal against `primary_axis_vec` into draft_wall, chamfer_or_ramp_45, or angled_plane."""
     if isinstance(primary_axis_vec, int):
         pvec = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))[primary_axis_vec]
     else:
@@ -1961,11 +1887,7 @@ def _sample_edge_points_mm(edge, n_pts: int = 5, decimals: int = 3) -> List[List
 
 
 def _dump_face_loops_mm(face, decimals: int = 3) -> List[dict]:
-    """
-    Dump exact closed edge loops (`L` / `A` / `C` / `N`) of a BRepFace in millimeters.
-      - Every `"A"` arc edge includes its evaluated midpoint `"m"` to eliminate >180 deg arc ambiguity!
-      - Every `"N"` (NURBS / spline / ellipse) edge includes 3–5 sampled points `"pts"`.
-    """
+    """Dump closed `L`/`A`/`C`/`N` edge loops of a BRepFace in millimeters."""
     loops_out = []
     for li in range(face.loops.count):
         lp = face.loops.item(li)
@@ -2031,12 +1953,7 @@ def slice_body_along_frame(
     slab_thick_mm: float = 0.05,
     decimals: int = 3,
 ) -> List[dict]:
-    """
-    Intersect a fresh copy of transient `body` with an arbitrary-orientation thin slab
-    `[coord_mm, coord_mm + slab_thick_mm]` along orthonormal frame `(u1, u2, u3)` (`u3` = slice normal),
-    returning the closed loops of all resulting section faces at `coord_mm`.
-    Runs 100% in memory (`readOnly: true` safe!).
-    """
+    """Intersect a transient body copy with a thin slab along frame `u3` and return section face loops."""
     u1 = frame["u1"]
     u2 = frame["u2"]
     u3 = frame["u3"]
@@ -2122,11 +2039,7 @@ def render_slices_svg(
     out_path: Optional[str] = None,
     title: str = "Part Cross-Section Slices",
 ) -> str:
-    """
-    Pure-Python 2D SVG multi-slice preview renderer (zero pip deps, never touches Fusion viewport!).
-    Projects 3D slice edges onto `(u1, u2)` of `frame` (or perpendicular axes for int `axis_idx`)
-    and writes a crisp color-coded SVG preview to `out_path` if provided.
-    """
+    """Render 3D slice edges projected onto `(u1, u2)` as a standalone 2D SVG preview."""
     if isinstance(frame_or_axis_idx, int):
         ax_i = int(frame_or_axis_idx)
         u_idx, v_idx = [ax for ax in range(3) if ax != ax_i]
@@ -2218,19 +2131,7 @@ def extract_part_blueprint(
     max_slices: int = 8,
     emit_svg_path: Optional[str] = None,
 ) -> dict:
-    """
-    Orientation-agnostic Dual-Channel Part Blueprint extractor (`readOnly: true` safe!):
-      - Cosine-clusters planar normals (weight=area) + cylinder/cone axes (weight=0.5*area) into
-        orthonormal setup frame `(u1, u2, u3)` (snapped to X/Y/Z within 0.1 deg).
-      - Buckets planar faces cleanly:
-          * flat principal (`|n·u3| >= 0.9995`) -> `planar_levels`
-          * vertical walls (`|n·u3| <= 0.005`)
-          * sloped/drafted (`0.005 < |n·u3| < 0.9995`) -> `draft_wall` (0.29–10 deg),
-            `chamfer_or_ramp_45` (40–50 deg, grouped), and `angled_plane`.
-      - Slices mid-slabs along `(u1, u2, u3)` (`min_gap_mm=0.4`, `slab_thick_mm=min(0.05, 0.2*gap)`)
-        with per-slice `try/except`, arc midpoints `"m"`, and 5-pt NURBS samples.
-      - Emits `revolve_profile` when axisymmetric area ratio >= 65% (cyl/cone/torus) + `process_hints`.
-    """
+    """Extract an orientation-agnostic Part Blueprint (setup frame, levels, holes, slopes, mid-slab slices, revolve)."""
     t0 = time.perf_counter()
     rec = rec or {}
     bb_mm = rec.get("bbox_mm") or _body_bbox_mm(tb)
@@ -2492,13 +2393,7 @@ def _sample_endpoints(seq: list, k: int) -> list:
 
 
 def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
-    """
-    Pure-Python compact build-ready 1-screen digest of a Part Blueprint for rapid Phase-2
-    reconstruction. Converts 3D slice edges into compact 2D `(u, v)` chained loops
-    (`["L", ...]` / `["A", ...]` / `["C", ...]`) so edge geometry is NEVER silently stripped,
-    and strictly enforces `max_json_bytes` by progressively trimming lower-priority fields
-    while preserving critical structural summary, `truncated=True`, and `blueprint_path`.
-    """
+    """Build a compact 2D `(u, v)` blueprint digest capped strictly at `max_json_bytes`."""
     source_path = None
     if isinstance(bp_or_path, str):
         source_path = bp_or_path
@@ -2706,17 +2601,14 @@ def _write_blueprint_and_digest(
     max_json_bytes: int = 7800,
     write_full: bool = True,
 ) -> Tuple[str, dict]:
-    """
-    Persist full blueprint JSON `<stem>.json` (when `write_full=True`) AND compact minified 2D `(u,v)`
-    digest `<stem>.digest.json` (`separators=(",", ":")`), exposing `digest_path` on both.
-    """
+    """Persist minified full blueprint JSON and compact 2D `(u, v)` digest JSON."""
     digest_path = _blueprint_digest_path(bp_path)
     bp["blueprint_path"] = bp_path
     bp["digest_path"] = digest_path
     os.makedirs(os.path.dirname(os.path.abspath(bp_path)), exist_ok=True)
     if write_full:
         with open(bp_path, "w", encoding="utf-8") as fh:
-            json.dump(bp, fh, indent=2)
+            json.dump(bp, fh, separators=(",", ":"))
     digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
     digest["blueprint_path"] = bp_path
     digest["digest_path"] = digest_path
@@ -2735,17 +2627,7 @@ def inspect_part_blueprint(
     compact: bool = True,
     max_json_bytes: int = 7800,
 ) -> dict:
-    """
-    Lazy Cached On-Demand Part Blueprint Inspector (`readOnly: true`, `< 150 ms`, `< 8 KB` compact digest!):
-      - Accepts `(packet_or_path, part_selector)` where `part_selector` is a part name/key string OR `smt_index` int
-        (also accepts direct `(smt_path, smt_index)` when `packet_or_path` ends with `.smt`).
-      - Uses the bounded in-process `.smt` LRU cache (`_load_smt_bodies_cached`) so repeat extractions
-        across parts never re-parse `baseline.smt`.
-      - Caches BOTH the full exact blueprint JSON (`<idx>_<slug>.json`) AND the compact minified 2D `(u,v)`
-        digest (`<idx>_<slug>.digest.json`) to `<packet_dir>/part_blueprints/`, exposing `digest_path`.
-      - Returns the compact `< 8 KB` digest by default (`compact=True`) with `blueprint_path` and `digest_path`
-        pointing to the cached JSON files (or returns the full blueprint if `compact=False`).
-    """
+    """Lazy cached on-demand part blueprint inspector returning compact digest (or full blueprint when `compact=False`)."""
     cache_path = None
     packet = {}
     if isinstance(packet_or_path, str) and packet_or_path.lower().endswith(".smt"):
@@ -2830,14 +2712,7 @@ def inspect_part_blueprints(
     compact: bool = True,
     max_json_bytes: int = 7800,
 ) -> dict:
-    """
-    Batch Part Blueprint Extractor (`readOnly: true`):
-      - Loads `baseline.smt` AT MOST ONCE via `_load_smt_bodies_cached()` across all requested parts.
-      - Extracts/loads blueprints for `selectors` (or all visible custom parts if `selectors is None`).
-      - Writes BOTH `<idx>_<slug>.json` and compact minified `<idx>_<slug>.digest.json` to
-        `<packet_dir>/part_blueprints/`.
-      - Returns `{count, smt_path, cache_dir, parts: {<part_name_or_slug>: <summary_or_bp>}}`.
-    """
+    """Batch-extract/load cached part blueprints with single `.smt` load and async pure-Python post-processing."""
     packet = _load_packet(packet_or_path)
     smt_path = packet.get("smt_path")
     base_dir = (
@@ -2867,55 +2742,36 @@ def inspect_part_blueprints(
 
     tbm = None
     loaded_bodies = None
-    parts_out: Dict[str, dict] = {}
+    threads_meta = packet.get("threads")
+    cots_meta = packet.get("cots_manifest")
 
-    for smt_idx, rec in targets:
-        slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
-        cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
-        digest_path = _blueprint_digest_path(cache_path)
-
-        bp = None
+    def _finish_bp_entry(
+        bp: dict,
+        rec: dict,
+        cache_path: str,
+        digest_path: str,
+        needs_enrich: bool,
+        needs_digest_write: bool,
+    ) -> dict:
         digest = None
-        if not force_recompute and os.path.exists(cache_path):
-            try:
-                with open(cache_path, "r", encoding="utf-8") as fh:
-                    cached = json.load(fh)
-                if cached.get("schema_version") == "1.2":
-                    bp = cached
-                    bp["cache_hit"] = True
-                    bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
-                    bp["digest_path"] = digest_path
-                    if not os.path.exists(digest_path):
-                        digest_path, digest = _write_blueprint_and_digest(
-                            bp, cache_path, max_json_bytes=max_json_bytes, write_full=False
-                        )
-            except Exception:
-                bp = None
-
-        if bp is None:
-            if loaded_bodies is None:
-                if not smt_path or not os.path.exists(smt_path):
-                    raise RuntimeError(f"MISSING_SMT_FILE: {smt_path!r}")
-                tbm = adsk.fusion.TemporaryBRepManager.get()
-                loaded_bodies = _load_smt_bodies_cached(tbm, smt_path)
-            if smt_idx < 0 or smt_idx >= len(loaded_bodies):
-                raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(loaded_bodies)})")
-            tb = loaded_bodies[smt_idx]
-            bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices)
+        if needs_enrich:
             bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
             all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
             bp["hole_stacks"] = _group_coaxial_hole_stacks(
                 all_cyls,
                 frame=bp.get("frame"),
-                threads=packet.get("threads"),
-                cots_manifest=packet.get("cots_manifest"),
+                threads=threads_meta,
+                cots_manifest=cots_meta,
             )
             bp["interfaces"] = _join_part_interfaces(rec, packet)
             bp["cache_hit"] = False
             digest_path, digest = _write_blueprint_and_digest(
                 bp, cache_path, max_json_bytes=max_json_bytes, write_full=True
             )
-
+        elif needs_digest_write:
+            digest_path, digest = _write_blueprint_and_digest(
+                bp, cache_path, max_json_bytes=max_json_bytes, write_full=False
+            )
         if compact:
             if digest is None:
                 bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
@@ -2924,14 +2780,60 @@ def inspect_part_blueprints(
             entry["cache_hit"] = bp.get("cache_hit", False)
             entry["blueprint_path"] = bp.get("blueprint_path", cache_path)
             entry["digest_path"] = digest_path
-        else:
-            bp["digest_path"] = digest_path
-            entry = bp
+            return entry
+        bp["digest_path"] = digest_path
+        return bp
 
-        part_key = str(rec.get("component") or slug)
-        if part_key in parts_out:
-            part_key = f"{part_key}_{smt_idx:02d}"
-        parts_out[part_key] = entry
+    os.makedirs(cache_dir, exist_ok=True)
+    use_pool = len(targets) > 1
+    pending: List[Tuple[int, dict, str, object]] = []
+    pool = ThreadPoolExecutor(max_workers=min(4, len(targets))) if use_pool else None
+    try:
+        for smt_idx, rec in targets:
+            slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
+            cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
+            digest_path = _blueprint_digest_path(cache_path)
+
+            bp = None
+            if not force_recompute and os.path.exists(cache_path):
+                try:
+                    with open(cache_path, "r", encoding="utf-8") as fh:
+                        cached = json.load(fh)
+                    if cached.get("schema_version") == "1.2":
+                        bp = cached
+                        bp["cache_hit"] = True
+                        bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
+                        bp["digest_path"] = digest_path
+                except Exception:
+                    bp = None
+
+            if bp is None:
+                if loaded_bodies is None:
+                    if not smt_path or not os.path.exists(smt_path):
+                        raise RuntimeError(f"MISSING_SMT_FILE: {smt_path!r}")
+                    tbm = adsk.fusion.TemporaryBRepManager.get()
+                    loaded_bodies = _load_smt_bodies_cached(tbm, smt_path)
+                if smt_idx < 0 or smt_idx >= len(loaded_bodies):
+                    raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(loaded_bodies)})")
+                tb = loaded_bodies[smt_idx]
+                bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices)
+                args = (bp, rec, cache_path, digest_path, True, False)
+            else:
+                args = (bp, rec, cache_path, digest_path, False, not os.path.exists(digest_path))
+
+            res_or_fut = pool.submit(_finish_bp_entry, *args) if pool is not None else _finish_bp_entry(*args)
+            pending.append((smt_idx, rec, slug, res_or_fut))
+
+        parts_out: Dict[str, dict] = {}
+        for smt_idx, rec, slug, res_or_fut in pending:
+            entry = res_or_fut.result() if pool is not None else res_or_fut
+            part_key = str(rec.get("component") or slug)
+            if part_key in parts_out:
+                part_key = f"{part_key}_{smt_idx:02d}"
+            parts_out[part_key] = entry
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     return {
         "count": len(parts_out),
@@ -2949,22 +2851,7 @@ def extract_forensic_packet(
     up_axis: Optional[Sequence[float]] = None,
     tile_size: int = 320,
 ) -> dict:
-    """
-    Phase 0 Single-Call Forensic Extraction (`readOnly: true` safe, `< 3 s`!):
-      1. Runs `audit_design.audit(design, detailed=True)` + deterministic `cleanup_triage`.
-      2. Collects every custom visible solid, hidden REF_/KEEP_OUT_ solid, orphan hidden body,
-         linked/local COTS occurrence (URN + 4x4 transform2 + `hidden_child_paths`), Thread/Tapped-Hole
-         metadata, neighbor clearance graph (<= 5 mm), coaxial bolt stacks, kinematic joints, special
-         features, AND lightweight live timeline `feature_recipes` walk (<50 ms, ZERO Booleans!).
-      3. Snapshots ALL custom visible + hidden-REF solid proxies into ONE lossless native ASM
-         `baseline.smt` (via `TemporaryBRepManager.copy(proxy)` + `exportToFile`).
-      4. Defaults `include_part_blueprints=False` (and only eagerly slices when `include_part_blueprints=True`
-         AND `triage_verdict == "CLEAN_SHEET_REMASTER"` — never on `CLEAN` or `SURGICAL_REWRITE`) so
-         Phase 0 stays `< 3 s`; use lazy cached `inspect_part_blueprint()` / `inspect_part_blueprints()`
-         on demand in Phase 2.
-      5. Optionally captures 4 pixel-locked orthographic PNG baseline tiles (`dirty_*.png`, default 320 px
-         for vision-aligned 1300x976 triptychs) with shared `bbox_cm` and read-only UI-glyph state telemetry.
-    """
+    """Phase 0 read-only forensic extraction: audit, triage, baseline `.smt` snapshot, optional blueprints & ortho tiles."""
     import audit_design as _ad
 
     t0 = time.perf_counter()
@@ -2973,7 +2860,6 @@ def extract_forensic_packet(
     audit_full = _ad.audit(design, detailed=True)
     triage = audit_full.get("cleanup_triage") or _ad.classify_cleanup_triage(audit_full)
 
-    # Determine up_axis from persisted DesignBrief first, then Fusion viewport camera fallback
     if up_axis is None:
         import cad_sdk as _sdk
         brief = _sdk.load_brief(design) or {}
@@ -2996,7 +2882,6 @@ def extract_forensic_packet(
     special_features = _detect_special_features(design)
     feature_recipes = _extract_channel_a_recipe(design)
 
-    # Export all custom visible + hidden REF_ proxies into ONE native ASM baseline.smt
     tbm = adsk.fusion.TemporaryBRepManager.get()
     export_bodies = []
     smt_manifest = []
@@ -3035,10 +2920,9 @@ def extract_forensic_packet(
             "coaxial_stacks": coaxial_stacks,
             "bucket1_hard_bugs": bucket1_hard_bugs,
         }
-        for tb, rec in zip(export_bodies, smt_manifest):
-            if not rec.get("is_visible", True):
-                continue
-            bp = extract_part_blueprint(tbm, tb, rec)
+        bp_targets = [(tb, rec) for tb, rec in zip(export_bodies, smt_manifest) if rec.get("is_visible", True)]
+
+        def _finalize_bp(bp: dict, rec: dict, fpath: str) -> dict:
             bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
             all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
             bp["hole_stacks"] = _group_coaxial_hole_stacks(
@@ -3048,10 +2932,8 @@ def extract_forensic_packet(
                 cots_manifest=cots_manifest,
             )
             bp["interfaces"] = _join_part_interfaces(rec, temp_packet_for_join)
-            fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
-            fpath = os.path.join(bp_dir, fname)
             digest_path, _ = _write_blueprint_and_digest(bp, fpath, write_full=True)
-            part_blueprints.append({
+            return {
                 "key": rec.get("key"),
                 "component": rec.get("component"),
                 "smt_index": rec.get("smt_index"),
@@ -3061,9 +2943,22 @@ def extract_forensic_packet(
                 "thread_count": len(bp["interfaces"]["threads"]),
                 "blueprint_path": fpath,
                 "digest_path": digest_path,
-            })
+            }
 
-    # Compute shared bounding box across all visible custom + visible COTS for locked ortho views
+        if len(bp_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(bp_targets))) as pool:
+                futs = []
+                for tb, rec in bp_targets:
+                    bp = extract_part_blueprint(tbm, tb, rec)
+                    fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
+                    futs.append(pool.submit(_finalize_bp, bp, rec, os.path.join(bp_dir, fname)))
+                part_blueprints = [f.result() for f in futs]
+        else:
+            for tb, rec in bp_targets:
+                bp = extract_part_blueprint(tbm, tb, rec)
+                fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
+                part_blueprints.append(_finalize_bp(bp, rec, os.path.join(bp_dir, fname)))
+
     all_vis_bboxes = [r["bbox_mm"] for _, r in custom_visible] + [
         c["bbox_mm"] for c in cots_manifest if c.get("is_visible") and c.get("bbox_mm")
     ]
@@ -3079,7 +2974,7 @@ def extract_forensic_packet(
             up_axis=up_axis,
             views=views,
             tile_size=tile_size,
-            hide_ui_glyphs=False,  # Strictly read-only on Dirty — never mutate visibility!
+            hide_ui_glyphs=False,
             glyph_report=dirty_glyphs,
         )
 
@@ -3116,7 +3011,7 @@ def extract_forensic_packet(
 
     spec_path = os.path.join(out_dir, "spec_packet.json")
     with open(spec_path, "w", encoding="utf-8") as fh:
-        json.dump(packet, fh, indent=2)
+        json.dump(packet, fh, separators=(",", ":"))
 
     return {
         "spec_packet_path": spec_path,
@@ -3149,10 +3044,6 @@ def extract_forensic_packet(
     }
 
 
-# ---------------------------------------------------------------------------
-# Phase 3: 7-Layer CAD Parity Verifier (Tier 0 -> 1 -> 2 XOR + Hausdorff -> 3)
-# ---------------------------------------------------------------------------
-
 def _load_packet(packet_or_path) -> dict:
     if isinstance(packet_or_path, dict):
         return packet_or_path
@@ -3164,12 +3055,7 @@ def _load_packet(packet_or_path) -> dict:
 
 
 def _match_old_to_new_bodies(old_recs: List[dict], new_recs: List[dict]) -> Tuple[List[dict], List[dict], List[dict]]:
-    """
-    Spatially match Old baseline bodies to New rebuilt bodies.
-    Handles renames, Rule #1 promotion, 1:N splits, N:1 merges, and K:K instanced occurrences!
-    Returns `(groups, unmatched_old, unmatched_new)` where each group is
-    `{"old_indices": [...], "new_indices": [...]}`.
-    """
+    """Spatially match Old baseline bodies to New rebuilt bodies, returning `(groups, unmatched_old, unmatched_new)`."""
     n_old, n_new = len(old_recs), len(new_recs)
     # Build bipartite overlap graph (IoU >= 0.05 OR containment >= 0.25 for small 1:N split tabs/brackets!)
     adj_old = defaultdict(set)
@@ -3325,11 +3211,7 @@ def _inspect_xor_residual(residual_body, kind: str, waived_regions: Optional[Seq
 
 
 def compute_clean_fingerprint(design, custom_records: Optional[Sequence[dict]] = None) -> dict:
-    """
-    Compute the canonical tamper/freshness fingerprint for a Clean document:
-      `{document_name, creation_id, timeline_count, custom_body_count, custom_total_vol_mm3}`.
-    Always counts visible custom bodies only (matching `audit_design.audit()` byte-for-byte!).
-    """
+    """Compute canonical tamper/freshness fingerprint for visible custom bodies in a Clean document."""
     tl_count = 0
     try:
         tl_count = int(design.timeline.count)
@@ -3361,12 +3243,7 @@ def _compare_body_group_xor(
     hausdorff_tol_mm: float = 0.05,
     always_hausdorff: bool = False,
 ) -> dict:
-    """
-    ONE shared ASM Boolean XOR + Dual-Metric `t_eff` Sliver Filter + Lazy Edge-Sampled Hausdorff
-    comparator used by BOTH `verify_cad_parity()` and `verify_part_parity()`.
-    Skips dense edge sampling when `xor_exact` finishes with `0.0 mm³` residual OR when unwaived
-    exact-XOR defects already decisively fail the part (unless `always_hausdorff=True`).
-    """
+    """Shared ASM Boolean XOR, `t_eff` sliver filter, and lazy Hausdorff comparator for a matched body group."""
     parity_method = "xor_exact"
     missing_defects, extra_defects = [], []
     sliver_total_mm3 = 0.0
@@ -3456,22 +3333,7 @@ def verify_cad_parity(
     hide_ui_glyphs: bool = True,
     precollected: Optional[dict] = None,
 ) -> dict:
-    """
-    7-Layer Final CAD Parity Gate (`readOnly: true` safe!):
-      - Refuses self-comparison (`clean.creationId == baseline.creationId`) unless `allow_same_document=True`
-        (strictly for unit/smoke self-round-trip testing!).
-      - Layer 1: Exact B-Rep Tier 0 + Tier 1 + Tier 2 Bidirectional ASM Boolean XOR (`Old \\ New` & `New \\ Old`)
-                 + Dual-Metric Hydraulic-Thickness Sliver Filter (`t_eff = 2·V/A`)
-                 + Vertex/Edge-Midpoint Bidirectional Hausdorff (`<= 0.05 mm`)
-                 + Tier 3 Localized Defect Diagnostics (with `waived_regions` support + explicit fallback ladder).
-      - Layer 2: COTS Linkage & 4x4 `transform2` Pose Parity (`<= 0.01 mm`, `<= 0.01 deg`).
-      - Layer 3: Conservation of Bodies (`visible + retained REF_ + approved dropped orphans`, zero silent drops).
-      - Layer 4: Physical Materials, Mass/CoM + Dedicated Thread Metadata Parity.
-      - Layer 5: Cross-Part Neighbor Clearance Graph Parity (`FLUSH_CONTACT`, `CONTROLLED_GAP`).
-      - Layer 6: Coaxial Bolt/Insert/Bearing Stack-Up Parity.
-      - Layer 7: Kinematic Joint Topology Parity (motion type, pivot, signed axis, limits).
-      - Optional: Pixel-locked 3x4 CoreGraphics Parity Triptych (`build_triptych_path`).
-    """
+    """Run 7-layer read-only CAD parity gate (XOR, COTS, bodies, material/threads, clearances, coaxial, joints, triptych)."""
     t0 = time.perf_counter()
     packet = _load_packet(packet_or_path)
     meta = packet.get("meta", {})
@@ -3997,10 +3859,6 @@ def verify_cad_parity(
     }
 
 
-# ---------------------------------------------------------------------------
-# Phase 2 Stateless Atomic Per-Part Parity Gate (`verify_part_parity`)
-# ---------------------------------------------------------------------------
-
 def _match_part_selector(rec: dict, selector: str) -> bool:
     target = str(selector or "").strip().lower()
     if not target:
@@ -4041,10 +3899,7 @@ def _normalize_smt_indices(smt_indices) -> List[int]:
 
 
 def _sketch_is_constrained_or_exempt(sk) -> Tuple[bool, bool]:
-    """
-    Matches `audit_design.py`'s exact spline/text-aware sketch constraint rule:
-    Returns `(is_ok, is_spline_or_text_exempt)`.
-    """
+    """Return `(is_ok, is_spline_or_text_exempt)` matching `audit_design.py` sketch constraint rules."""
     try:
         if bool(sk.isFullyConstrained):
             return True, False
@@ -4061,11 +3916,7 @@ def _sketch_is_constrained_or_exempt(sk) -> Tuple[bool, bool]:
 
 
 def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
-    """
-    Fast targeted custom-body collector for `verify_part_parity()` / `verify_part_gate()`:
-    Computes physical properties ONLY on bodies matching `p_selectors` (skipping unused Tier-1
-    signatures and descending only into non-COTS custom occurrences via `_walk_custom_occs`).
-    """
+    """Fast targeted custom-body collector computing physical properties only on bodies matching `p_selectors`."""
     root = clean_design.rootComponent
     matches = []
     seen_keys = set()
@@ -4122,19 +3973,7 @@ def verify_part_parity(
     check_coaxial: bool = True,
     approved_material_changes: Optional[Sequence[str]] = None,
 ) -> dict:
-    """
-    Shift-Left Atomic Per-Part Quality & Parity Gate (`< 500 ms` target!):
-    Reuses the shared `_compare_body_group_xor()` engine (with lazy Hausdorff skip on exact
-    `0.0 mm³` XOR) AND targeted 1-part extraction, PLUS inline checks that catch late-rework
-    defects immediately while the part's context is hot:
-      1. Exact ASM B-Rep XOR + blueprint-attributed defect hints
-      2. Sketch constraint (spline/text-aware) & feature health hygiene
-      3. Material parity against baseline / DesignBrief
-      4. Thread / tapped-hole parity against baseline `packet["threads"]`
-      5. `< 30 ms` scoped neighbor interference check vs already-built Clean parts & COTS
-      6. Per-part FDM air-bridged cavity / overhang & CNC DFM scan
-      7. Local coaxial hole alignment check vs already-placed mating parts & fasteners
-    """
+    """Shift-left atomic per-part parity gate (XOR, sketches/features, material, threads, neighbors, DFM, coaxial)."""
     import audit_design as _ad
 
     t0 = time.perf_counter()

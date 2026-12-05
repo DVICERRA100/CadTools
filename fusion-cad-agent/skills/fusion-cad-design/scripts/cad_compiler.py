@@ -1,11 +1,4 @@
-"""
-cad_compiler.py — Declarative Part Compiler, Nested Feature Checkpoints,
-1-Call COTS Anchoring, and Packet-Driven Kinematic Joint Rigging.
-
-Turns 10-25 imperative micro-stepping MCP calls per part into 1-2 transactional,
-partially-committing, inline-verified calls while keeping 100% native parametric Fusion
-feature history and collapsed Title Case timeline groups.
-"""
+"""Declarative part compiler, nested timeline checkpoints, 1-call COTS anchoring, and packet-driven joint rigging."""
 
 from __future__ import annotations
 
@@ -39,12 +32,7 @@ class CheckpointResult:
 
 
 def _rollback_timeline_range(design, target_count: int) -> int:
-    """
-    Roll back ONLY timeline items added after `target_count` (preserving all earlier features!).
-    Prefers Fusion's atomic `markerPosition` + `deleteAllAfterMarker()` when available,
-    falling back to tail deletion for lightweight test doubles.
-    Returns the number of deleted timeline items.
-    """
+    """Roll back timeline items added after `target_count` and return the count deleted."""
     tl = design.timeline
     start_count = int(tl.count)
     if start_count <= target_count:
@@ -95,15 +83,7 @@ def checkpoint(
     rollback_on_error: bool = True,
     reraise: bool = False,
 ):
-    """
-    Nested feature-level transaction checkpoint inside `sdk.stage()` or `sdk.cleanup_stage()`.
-    If an operation raises inside the block:
-      - Rolls back ONLY the timeline nodes added since entering this checkpoint (preserving
-        all previously completed features!).
-      - Records `cp.ok = False`, `cp.error = str(exc)`, and `cp.rolled_back_count`.
-      - Suppresses the exception when `reraise=False` so a batch compiler can stop cleanly,
-        group completed features, and return actionable diagnostics for just the failed op.
-    """
+    """Nested feature checkpoint that rolls back only its own timeline additions on error."""
     start_idx = int(design.timeline.count)
     cp = CheckpointResult(label=label, start_idx=start_idx, end_idx=start_idx)
     try:
@@ -127,19 +107,11 @@ def match_cots_to_hosts(
     coaxial_stacks: Optional[Sequence[dict]] = None,
     pad_mm: float = 1.0,
 ) -> Dict[str, Optional[str]]:
-    """
-    Pure-Python deterministic matcher mapping each COTS occurrence name to its best structural
-    host occurrence name using priority order:
-      1. Explicit `host_map[occ_name]` override
-      2. Coaxial stack partner in `coaxial_stacks`
-      3. Nearest overlapping structural host AABB (smallest center-to-center distance among hosts
-         whose AABB overlaps the fastener AABB padded by `pad_mm`, else nearest AABB distance)
-    """
+    """Map each COTS occurrence to its best structural host via `host_map`, coaxial stacks, or AABB proximity."""
     hmap = dict(host_map or {})
     host_names = {h["name"] for h in host_records}
     host_by_comp = {str(h.get("component") or h["name"]).lower(): h["name"] for h in host_records}
 
-    # Pre-index coaxial partners (supports both string names and dict member records from cad_parity)
     coax_partners: Dict[str, List[str]] = {}
     for st in (coaxial_stacks or []):
         raw_members = st.get("parts") or st.get("members") or []
@@ -149,7 +121,6 @@ def match_cots_to_hosts(
                 tok = str(m.get("body") or m.get("component") or m.get("name") or "").strip()
                 if tok:
                     members.append(tok)
-                    # Also include leaf segment if path-like ("Top/Comp/Body")
                     if "/" in tok:
                         members.append(tok.split("/")[0])
                         members.append(tok.rsplit("/", 1)[0].rsplit("/", 1)[-1])
@@ -160,14 +131,17 @@ def match_cots_to_hosts(
         for m in members:
             coax_partners.setdefault(m.lower(), []).extend(members)
 
-    def _bbox_gap(a: Sequence[float], b: Sequence[float]) -> float:
+    def _bbox_gap2(a: Sequence[float], b: Sequence[float]) -> float:
         dx = max(0.0, max(a[0] - b[3], b[0] - a[3]))
         dy = max(0.0, max(a[1] - b[4], b[1] - a[4]))
         dz = max(0.0, max(a[2] - b[5], b[2] - a[5]))
-        return math.sqrt(dx * dx + dy * dy + dz * dz)
+        return dx * dx + dy * dy + dz * dz
 
     def _center(b: Sequence[float]) -> Tuple[float, float, float]:
         return (0.5 * (b[0] + b[3]), 0.5 * (b[1] + b[4]), 0.5 * (b[2] + b[5]))
+
+    pad_mm2 = float(pad_mm) ** 2
+    hosts_with_bb = [(hr["name"], hr["bbox_mm"], _center(hr["bbox_mm"])) for hr in host_records if hr.get("bbox_mm")]
 
     out: Dict[str, Optional[str]] = {}
     for cr in cots_records:
@@ -175,7 +149,6 @@ def match_cots_to_hosts(
         if cname in hmap:
             out[cname] = hmap[cname]
             continue
-        # Try coaxial stack partner
         matched = None
         for cand in coax_partners.get(cname.lower(), []):
             if cand in host_names:
@@ -188,23 +161,18 @@ def match_cots_to_hosts(
         if matched:
             out[cname] = matched
             continue
-        # Fall back to AABB proximity against structural hosts
         cbb = cr.get("bbox_mm")
-        if cbb and host_records:
-            cc = _center(cbb)
+        if cbb and hosts_with_bb:
+            cx, cy, cz = _center(cbb)
             best_host = None
-            best_score = (1e9, 1e9)
-            for hr in host_records:
-                hbb = hr.get("bbox_mm")
-                if not hbb:
-                    continue
-                gap = _bbox_gap(cbb, hbb)
-                hc = _center(hbb)
-                cdist = math.sqrt(sum((cc[k] - hc[k]) ** 2 for k in range(3)))
-                score = (0.0 if gap <= pad_mm else gap, cdist)
+            best_score = (1e18, 1e18)
+            for hname, hbb, (hx, hy, hz) in hosts_with_bb:
+                gap2 = _bbox_gap2(cbb, hbb)
+                cdist2 = (cx - hx) ** 2 + (cy - hy) ** 2 + (cz - hz) ** 2
+                score = (0.0 if gap2 <= pad_mm2 else gap2, cdist2)
                 if score < best_score:
                     best_score = score
-                    best_host = hr["name"]
+                    best_host = hname
             out[cname] = best_host
         else:
             out[cname] = None
@@ -217,13 +185,7 @@ def partition_moving_occurrences(
     rigid_edges: Sequence[Tuple[str, str]],
     non_rigid_edges: Sequence[Tuple[str, str]],
 ) -> Tuple[Set[str], Set[str]]:
-    """
-    Pure-Python BFS graph partition splitting occurrences into `(static_tops, moving_tops)`:
-      - Start from `grounded_names`.
-      - Traverse ONLY `rigid_edges` (Rigid Joints & RigidGroups) to collect every static occurrence.
-      - Everything else (especially occurrences touched by `non_rigid_edges`) is in `moving_tops`!
-    Used by `sdk.run_kinematic_sweep()` to skip redundant static<->static interference pairs at every pose.
-    """
+    """BFS-partition occurrences into `(static_tops, moving_tops)` using grounded nodes and rigid vs non-rigid edges."""
     all_set = set(occ_names)
     adj: Dict[str, Set[str]] = {n: set() for n in all_set}
     for a, b in rigid_edges:
@@ -270,39 +232,14 @@ def compile_part(
     verify: bool = True,
     waived_regions: Optional[Sequence[dict]] = None,
 ) -> dict:
-    """
-    Declarative Batch Part Compiler — turns 10-25 imperative micro-step MCP calls into 1 call!
-
-    `spec` schema:
-      {
-        "name": "Upper Link",
-        "material": "PA6-CF" | {"name": "PA6-CF", "fallback_base": "Nylon 6/6", "density_g_cm3": 1.22},
-        "group_name": "Upper Link",               # optional; defaults to spec["name"]
-        "existing_occ": None,                     # optional Occurrence if adding ops to existing part
-        "ops": [
-          {"name": "BasePlate", "fn": lambda comp, ctx: ...},
-          # OR declarative dicts:
-          #   {"op": "extrude", "name": "...", "plane": ..., "shape": Shape2D, "distance": "5 mm", "operation": "new"|"join"|"cut", "taper_angle_expr": None}
-          #   {"op": "holes", "name": "...", "face_normal": (0,0,1), "face_mode": "max", "points": [(x,y), ...], "dia": "3.2 mm", "depth": None}
-          #   {"op": "counterbored_holes", "name": "...", "face_normal": (0,0,1), "points": [...], "dia": "3.2 mm", "cb_dia": "6.0 mm", "cb_depth": "3.2 mm", "depth": None}
-          #   {"op": "tapped_holes", "name": "...", "face_normal": (0,0,1), "points": [...], "designation": "M3x0.5", "thread_class": "6H", "depth": "8 mm"}
-          #   {"op": "fillet", "name": "...", "edges_fn": lambda body: [...], "radius": "2 mm"}
-          #   {"op": "chamfer", "name": "...", "edges_fn": lambda body: [...], "dist": "0.5 mm"}
-        ],
-        "assert_bbox": (min_mm, max_mm, tol_mm),  # optional
-      }
-
-    Every op runs inside a nested `checkpoint()` so if op #k fails, ops #1..#(k-1) remain
-    committed, op #k is cleanly rolled back, completed features are grouped, and exact
-    diagnostics are returned. On full success, assigns material, collapses timeline group,
-    and runs inline `sdk.verify_part_gate()` when `verify=True`!
-    """
+    """Compile a declarative part `spec` with per-op checkpoints, material assignment, timeline grouping, and optional gate verification."""
     import cad_sdk as sdk
 
     t0 = time.perf_counter()
     design = root.parentDesign
     name = str(spec["name"])
     group_name = str(spec.get("group_name") or name)
+    ops = spec.get("ops", [])
     tl_start = int(design.timeline.count)
 
     occ = spec.get("existing_occ")
@@ -331,7 +268,7 @@ def compile_part(
             avail.append(f"{getattr(b, 'name', '?')}(solid={getattr(b, 'isSolid', '?')},vis={getattr(b, 'isVisible', '?')})")
         return f"Available bodies in '{comp.name}' ({len(avail)}): {avail[:10]}"
 
-    for idx, op_spec in enumerate(spec.get("ops", [])):
+    for idx, op_spec in enumerate(ops):
         op_name = str(op_spec.get("name") or f"op_{idx + 1}")
         with checkpoint(design, op_name, rollback_on_error=True, reraise=False) as cp:
             fn = op_spec.get("fn")
@@ -551,7 +488,7 @@ def compile_part(
         "grouped": grouped,
         "group_error": group_error,
         "ops_completed": sum(1 for r in op_results if r["ok"]),
-        "ops_total": len(spec.get("ops", [])),
+        "ops_total": len(ops),
         "failed_op": failed_op,
         "bbox_error": bbox_err,
         "gate": gate_res,
@@ -567,13 +504,7 @@ def anchor_rehydrated_cots(
     mode: str = "as_built_rigid",
     group_name: str = "Assembly Fasteners",
 ) -> dict:
-    """
-    1-Call COTS Fastener & Hardware Anchoring:
-    Matches each rehydrated COTS occurrence (already placed to `<= 0.01 mm` by
-    `rehydrate_cots_manifest()`) to its contacting structural host via `host_map`,
-    `packet["coaxial_stacks"]`, or AABB proximity, wires zero-displacement Rigid
-    `AsBuiltJoint`s (zero edge-hunting, zero flips!), and collapses `group_name`.
-    """
+    """Anchor rehydrated COTS occurrences to contacting structural hosts via Rigid AsBuiltJoints and collapse `group_name`."""
     import cad_sdk as sdk
 
     if mode != "as_built_rigid":
@@ -660,13 +591,7 @@ def rig_joints_from_packet(
     group_name: str = "Assembly Joints",
     max_bore_dist_mm: float = 1.0,
 ) -> dict:
-    """
-    1-Call Packet-Driven Kinematic Joint Rigger:
-    Reads `packet["kinematic_joints"]` (canonical `cad_parity` schema: `motion`/`motion_type`,
-    `occ_one`/`occ1`, `occ_two`/`occ2`, `limits_deg["min"]`/`["max"]` or `min_deg`/`max_deg`),
-    resolves circular bore `BRepEdge`s within `max_bore_dist_mm` of each baseline joint's
-    `origin_mm` and `axis`, applies exact motion limits, and collapses `group_name`.
-    """
+    """Create packet-driven kinematic AsBuiltJoints with bore-edge resolution and motion limits, collapsing `group_name`."""
     import cad_sdk as sdk
 
     if isinstance(packet_or_path, str):
@@ -723,6 +648,7 @@ def rig_joints_from_packet(
                 origins_by_occ.setdefault(id(o_res), []).append(pt_mm)
 
     circle_edge_cache: Dict[int, List[Tuple[Any, Tuple[float, float, float], Tuple[float, float, float]]]] = {}
+    circle_type = adsk.core.Curve3DTypes.Circle3DCurveType if adsk is not None else None
     max_d_mm = float(max_bore_dist_mm)
     max_d_pad2 = (max_d_mm + 0.05) ** 2
 
@@ -730,7 +656,6 @@ def rig_joints_from_packet(
         okey = id(occ)
         if okey in circle_edge_cache:
             return circle_edge_cache[okey]
-        circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
         target_origins = origins_by_occ.get(okey)
         cached: List[Tuple[Any, Tuple[float, float, float], Tuple[float, float, float]]] = []
         for bi in range(occ.bRepBodies.count):
@@ -868,11 +793,7 @@ def compile_parts(
     stop_on_fail: bool = False,
     **kwargs,
 ) -> dict:
-    """
-    Batched Multi-Part Compiler: compiles a sequence of `part_specs` in ONE transactional call,
-    isolating each part inside `sdk.checkpoint()` so earlier passing parts are never lost if a
-    later part fails or raises an unhandled exception.
-    """
+    """Compile a sequence of `part_specs` in one call with per-part checkpoint rollback isolation."""
     import cad_sdk as sdk
 
     t0 = time.perf_counter()
@@ -931,12 +852,7 @@ def assemble_from_packet(
     sweep_deltas_deg: Optional[Sequence[float]] = None,
     **kwargs,
 ) -> dict:
-    """
-    1-Call Transactional Assembly Finalizer:
-    Chains `rehydrate_cots_manifest` -> `anchor_rehydrated_cots` -> `rig_joints_from_packet` ->
-    `run_kinematic_sweep` inside nested `sdk.checkpoint()` blocks so any failing stage rolls
-    back ONLY its own timeline additions while preserving all earlier completed stages.
-    """
+    """Chain COTS rehydration, fastener anchoring, joint rigging, and kinematic sweep with stage checkpoints."""
     import cad_sdk as sdk
 
     t0 = time.perf_counter()
@@ -978,13 +894,11 @@ def assemble_from_packet(
     if anchor and not rehydrate_failed:
         cots_occs = rehydrated_occs
         if not cots_occs and hasattr(root, "occurrences"):
-            cots_occs = [
-                root.occurrences.item(i)
-                for i in range(root.occurrences.count)
-                if getattr(root.occurrences.item(i), "isVisible", True)
-                and getattr(root.occurrences.item(i), "isLightBulbOn", True)
-                and is_cots_occ(root.occurrences.item(i))
-            ]
+            cots_occs = []
+            for i in range(root.occurrences.count):
+                o = root.occurrences.item(i)
+                if getattr(o, "isVisible", True) and getattr(o, "isLightBulbOn", True) and is_cots_occ(o):
+                    cots_occs.append(o)
         if cots_occs:
             with sdk.checkpoint(design, "assemble:anchor", rollback_on_error=True, reraise=False) as cp_a:
                 raw_a = anchor_rehydrated_cots(

@@ -292,6 +292,44 @@ class TestDesignBriefContract(unittest.TestCase):
                 with self.assertRaises(cad_sdk.CADRuleError):
                     cad_sdk.validate_brief(brief)
 
+    def test_sdk_emit_and_pep562_parity_exports(self):
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            s = cad_sdk.emit({"ok": True, "n": [1, 2]})
+        self.assertEqual(s, '{"ok":true,"n":[1,2]}')
+        self.assertEqual(buf.getvalue().strip(), s)
+        for name in ("inspect_part_blueprint", "summarize_part_blueprint", "verify_part_parity"):
+            self.assertIs(getattr(cad_sdk, name), getattr(cad_parity, name))
+
+    def test_prompt_docs_stay_within_token_budget_and_line_indices_valid(self):
+        skills_root = os.path.abspath(os.path.join(_helpers.SKILL_DIR, ".."))
+        caps = {
+            os.path.join(skills_root, "fusion-cad-design", "SKILL.md"): 9500,
+            os.path.join(skills_root, "fusion-cad-edit", "SKILL.md"): 5500,
+            os.path.join(skills_root, "fusion-cad-cleanup", "SKILL.md"): 8000,
+            os.path.join(skills_root, "fusion-cad-review", "SKILL.md"): 7200,
+            _helpers.REFERENCE_MD: 16500,
+            _helpers.REFERENCE_CLEANUP_MD: 4000,
+            _helpers.REFERENCE_EDIT_MD: 2600,
+            os.path.join(_helpers.SKILL_DIR, "standards.md"): 7200,
+        }
+        for path, cap in caps.items():
+            with open(path, encoding="utf-8") as fh:
+                sz = len(fh.read())
+            self.assertLessEqual(sz, cap, f"{os.path.basename(path)} exceeded prompt budget ({sz} > {cap} chars)")
+
+        with open(os.path.join(_helpers.SKILL_DIR, "standards.md"), encoding="utf-8") as fh:
+            std_lines = fh.read().splitlines()
+        std_text = "\n".join(std_lines)
+        for m in re.finditer(r"L(\d+)[–-](\d+)", std_text):
+            s_ln, e_ln = int(m.group(1)), int(m.group(2))
+            self.assertGreaterEqual(s_ln, 1)
+            self.assertLessEqual(e_ln, len(std_lines))
+            self.assertTrue(std_lines[s_ln - 1].startswith("## "), f"standards.md L{s_ln} is not a heading: {std_lines[s_ln - 1]!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

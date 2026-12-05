@@ -1,18 +1,4 @@
-"""
-cad_edit.py — Surgical Parametric Timeline Editing, Causal Stack-Up Inspection,
-and Atomic Parameter/Feature Mutation with Inline Scoped Verification.
-
-Implements the 3-Tier Edit Ladder:
-  - Tier 1 (Zero Rollback): Update `UserParameter` or feature `ModelParameter`
-    in 1 batched `design.modifyParameters()` call (`delta_timeline_count == 0`).
-  - Tier 2 (Scoped Marker Rollback): Edit an existing feature/sketch definition
-    inside `with edit_at_timeline_node(design, tl_obj):` (`delta_timeline_count == 0`).
-  - Tier 3 (Local In-Group Insertion): Insert a net-new feature inside the target
-    component's existing timeline group (never appended ungrouped at tail).
-
-All pure-Python classifiers and planners are decoupled from `adsk` so they run
-deterministically in offline CI unit tests.
-"""
+"""Surgical parametric timeline editing, causal stack-up inspection, and atomic parameter/feature mutation."""
 
 from __future__ import annotations
 
@@ -152,12 +138,7 @@ def classify_neighbor_stack_relation(
     contact_tol_mm: float = 0.15,
     near_pad_mm: float = 2.0,
 ) -> Optional[dict]:
-    """
-    Classify how a neighbor body sits relative to `target_bbox_mm` along `±axis_xyz` and
-    whether it will auto-follow a thickness change or crash/float unless co-propagated.
-
-    Returns `None` if the neighbor is laterally disjoint or farther than `near_pad_mm`.
-    """
+    """Classify a neighbor's axial contact and propagation mode along `±axis_xyz`, or None if disjoint/far."""
     if not _lateral_overlaps(target_bbox_mm, neighbor_bbox_mm, axis_xyz, pad_mm=0.5):
         return None
 
@@ -227,11 +208,7 @@ def detect_fixed_depth_hole_risks(
     old_thickness_mm: float,
     new_thickness_mm: float,
 ) -> List[dict]:
-    """
-    Detect holes on a thickened/thinned body whose fixed `Distance` extent will silently break:
-      - Thickening: fixed-distance hole that previously punched through becomes a blind pocket!
-      - Thinning: blind hole loses bottom wall margin (`< 1.2 mm`) or breaks through!
-    """
+    """Flag fixed-distance holes that turn blind on thickening or break through / leave <1.2 mm floor on thinning."""
     risks: List[dict] = []
     old_t = float(old_thickness_mm)
     new_t = float(new_thickness_mm)
@@ -245,7 +222,6 @@ def detect_fixed_depth_hole_risks(
         d = float(depth)
         name = str(h.get("feature_name") or h.get("name") or "Hole")
         if new_t > old_t + 1e-4:
-            # Previously punched through (depth >= old_t - 0.1), now stops short!
             if d >= old_t - 0.1 and new_t > d + 0.05:
                 risks.append({
                     "feature": name,
@@ -254,13 +230,9 @@ def detect_fixed_depth_hole_risks(
                     "hole_depth_mm": round(d, 3),
                     "old_thickness_mm": round(old_t, 3),
                     "new_thickness_mm": round(new_t, 3),
-                    "msg": (
-                        f"Fixed-distance hole '{name}' (depth={d:.2f} mm) punched through at {old_t:.2f} mm "
-                        f"but will become blind at {new_t:.2f} mm. Update its depth or switch to ThroughAll."
-                    ),
+                    "msg": f"Fixed hole '{name}' (depth={d:.2f} mm) becomes blind at {new_t:.2f} mm (was {old_t:.2f} mm); update depth or use ThroughAll.",
                 })
         elif new_t < old_t - 1e-4:
-            # Previously blind with floor >= 0.5 mm, now breaks through or leaves thin floor < 1.2 mm
             if d < old_t - 0.5 and (new_t - d) < 1.2:
                 risks.append({
                     "feature": name,
@@ -268,10 +240,7 @@ def detect_fixed_depth_hole_risks(
                     "severity": "FAIL" if (new_t - d) <= 0.1 else "WARN",
                     "hole_depth_mm": round(d, 3),
                     "remaining_floor_mm": round(new_t - d, 3),
-                    "msg": (
-                        f"Blind hole '{name}' (depth={d:.2f} mm) will have only {new_t - d:.2f} mm floor "
-                        f"at new thickness {new_t:.2f} mm."
-                    ),
+                    "msg": f"Blind hole '{name}' (depth={d:.2f} mm) leaves {new_t - d:.2f} mm floor at {new_t:.2f} mm.",
                 })
     return risks
 
@@ -285,10 +254,7 @@ def plan_parameter_edit(
     target_components: Sequence[str] = (),
     decouple_shared: bool = False,
 ) -> dict:
-    """
-    Choose the cleanest parametric mutation strategy while NEVER silently severing an `fx`
-    `UserParameter` link or silently mutating unrelated components sharing a `UserParameter`.
-    """
+    """Select the safest parametric edit strategy without breaking `fx` links or mutating shared components."""
     cur_val = float(param_info.get("value_mm") or 0.0)
     if new_expr is not None:
         expr_out = str(new_expr).strip()
@@ -316,7 +282,6 @@ def plan_parameter_edit(
         if str(d).lower() not in target_set
     ]
 
-    # Single direct UserParameter expression (e.g. `hs_t` or `-hs_t`)
     raw_expr = str(param_info.get("expression") or "").strip()
     if len(up_list) == 1 and raw_expr.lstrip("+- ").strip("()") == up_list[0]:
         up_name = up_list[0]
@@ -325,10 +290,7 @@ def plan_parameter_edit(
                 "strategy": "BLOCKED_SHARED_USER_PARAM",
                 "user_param": up_name,
                 "other_dependents": other_deps,
-                "reason": (
-                    f"UserParameter '{up_name}' also drives unrelated component(s) {other_deps}. "
-                    "Pass decouple_shared=True to bind target to a dedicated parameter or confirm global change."
-                ),
+                "reason": f"UserParameter '{up_name}' also drives {other_deps}; pass decouple_shared=True or confirm global edit.",
             }
         if other_deps and decouple_shared:
             return {
@@ -344,7 +306,6 @@ def plan_parameter_edit(
             "new_expr": expr_out,
         }
 
-    # Compound formula referencing user parameter(s) (e.g. `wall_t + 1.2 mm`): warn instead of silently nuking
     if up_list and new_expr is None:
         return {
             "strategy": "COMPOUND_FORMULA_CONFIRM",
@@ -352,10 +313,7 @@ def plan_parameter_edit(
             "current_expression": raw_expr,
             "upstream_user_params": up_list,
             "proposed_literal": expr_out,
-            "reason": (
-                f"ModelParameter '{model_param}' uses formula '{raw_expr}' referencing {up_list}. "
-                "Provide explicit symbolic `new_expr` (or edit the upstream UserParameter) to preserve parametric intent."
-            ),
+            "reason": f"ModelParameter '{model_param}' uses formula '{raw_expr}' ({up_list}); pass new_expr or edit upstream UserParameter.",
         }
 
     return {
@@ -578,18 +536,7 @@ def inspect_edit_target(
     contact_pad_mm: float = 2.0,
     max_items: int = 20,
 ) -> dict:
-    """
-    1-Call Causal & Stack-Up Inspector for Surgical Timeline Editing (`readOnly: true` safe!).
-
-    Returns a compact `< 2.5 KB` JSON graph showing:
-      - Ownership & editability (`is_linked_external`, `occurrence_count`, `has_base_features`, `blockers`)
-      - Feature-to-Parameter lineage (`timeline_index`, `group_name`, `model_param`, `expression`,
-        `upstream_user_params`, `other_dependents`, `extrude_axis_world`, `face_span_mm`)
-      - Fixed-distance hole inventory (catches "through" holes that will silently turn blind!)
-      - Face-hosted downstream sketches across the assembly
-      - Directional neighbor contact & stack-up graph along `±axis` (flags `AsBuiltJoint` / grounded
-        mating parts that will crash or float unless co-propagated, plus `PL_DAT_*` datum params!)
-    """
+    """Inspect a target's editability, feature/parameter lineage, fixed holes, face-hosted sketches, and axial stack-up (`readOnly: true`)."""
     doc = design.parentDocument
     root = design.rootComponent
     is_parametric = (
@@ -604,7 +551,7 @@ def inspect_edit_target(
     blockers: List[str] = []
     warnings: List[str] = []
     if not is_parametric:
-        blockers.append("DIRECT_MODELING_ONLY: Design is in Direct Modeling mode (no parametric timeline). Use `fusion-cad-cleanup` to re-master.")
+        blockers.append("DIRECT_MODELING_ONLY: Direct Modeling mode (no timeline); re-master with fusion-cad-cleanup.")
     if not matched_comps:
         blockers.append(f"TARGET_NOT_FOUND: No component/occurrence matched {target!r}.")
 
@@ -622,18 +569,12 @@ def inspect_edit_target(
         target_occs_all.extend(occs)
         is_linked = any(bool(_is_cots_occ(o)) for o in occs)
         if is_linked:
-            blockers.append(
-                f"CANNOT_EDIT_LINKED: '{comp.name}' is an externally linked COTS/subassembly component (or nested inside one). "
-                "Edit it in its source document (or get user approval before breaking link)."
-            )
+            blockers.append(f"CANNOT_EDIT_LINKED: '{comp.name}' is externally linked; edit in source doc or get approval to break link.")
 
         feats = comp.features
         bf_count = feats.baseFeatures.count if hasattr(feats, "baseFeatures") else 0
         if bf_count > 0:
-            blockers.append(
-                f"BASE_FEATURE_NO_HISTORY: '{comp.name}' contains {bf_count} non-parametric BaseFeature(s). "
-                "Re-master with `fusion-cad-cleanup` or edit parametrically after replacing."
-            )
+            blockers.append(f"BASE_FEATURE_NO_HISTORY: '{comp.name}' has {bf_count} BaseFeature(s); re-master with fusion-cad-cleanup.")
 
         mirror_sources = []
         for coll_name in ("mirrorFeatures", "rectangularPatternFeatures", "circularPatternFeatures"):
@@ -991,14 +932,9 @@ def inspect_edit_target(
         })
 
     if any_ambiguity:
-        warnings.append(
-            "SANDWICHED_STACK_UP: Target is tightly mated on BOTH +axis and -axis with non-auto-propagating "
-            "neighbors. Clarify anchor side or co-propagate mating stack before thickening!"
-        )
+        warnings.append("SANDWICHED_STACK_UP: Mated on both +axis/-axis with non-auto-following neighbors; clarify anchor or co-propagate.")
     if fixed_holes_out:
-        warnings.append(
-            f"FIXED_DEPTH_HOLES: {len(fixed_holes_out)} non-ThroughAll hole(s) on target — verify depth after thickness change."
-        )
+        warnings.append(f"FIXED_DEPTH_HOLES: {len(fixed_holes_out)} non-ThroughAll hole(s); verify depth after thickness change.")
 
     cap = max(1, int(max_items))
     root_datums = datum_params_by_comp.get(root.name, [])
@@ -1042,14 +978,7 @@ def inspect_edit_target(
 
 @contextmanager
 def edit_at_timeline_node(design, tl_obj_or_index):
-    """
-    Safe Tier-2 / Tier-3 timeline rollback context manager.
-
-    Handles Fusion's collapsed-`TimelineGroup` sharp edges cleanly:
-      - Expands the owning `TimelineGroup` temporarily if collapsed so marker rollback succeeds.
-      - Rolls `timeline.markerPosition` immediately after the target node so edits run in context.
-      - ALWAYS rolls cleanly back to end (or original marker) AND re-collapses the group in `finally:`.
-    """
+    """Temporarily roll back to a timeline node (expanding collapsed groups) and restore marker + collapse state in `finally`."""
     tl = design.timeline
     orig_marker = int(tl.markerPosition)
     orig_count = int(tl.count)
@@ -1135,16 +1064,7 @@ def edit_timeline_nodes(
     *,
     refresh_ui: bool = False,
 ) -> dict:
-    """
-    Batched multi-node Tier-2 timeline rollback helper.
-
-    Instead of rolling back & recomputing the entire timeline N times (O(N * T)),
-    accepts `edits` as a sequence of `(timeline_index, edit_fn)` tuples (or 3-tuples
-    `(timeline_index, edit_fn, label)` or dicts `{"index": int, "fn": callable, "label": str}`),
-    sorts them in ascending `timeline_index` order, rolls back ONCE to the earliest target
-    node, steps forward through each edit node in ascending order (capturing per-node
-    results/errors), and runs ONE final `timeline.moveToEnd()` in a `try/finally` block!
-    """
+    """Sort multi-node edits ascending, roll back once, step forward through each node, and run one final `moveToEnd()`."""
     normalized: List[Tuple[int, int, Callable, str]] = []
     for orig_pos, entry in enumerate(edits or ()):
         if isinstance(entry, dict):
@@ -1272,11 +1192,7 @@ def _lookup_parameter(design, name: str):
 
 
 def _snapshot_occ_bboxes(root, focus_names: Optional[Set[str]]) -> Dict[str, List[float]]:
-    """
-    Compute live world-space B-Rep bounding boxes for occurrences matching `focus_names`.
-    Uses `occ.bRepBodies` union (fresh immediately after `design.modifyParameters()`!) instead
-    of `occ.boundingBox`, which Fusion caches lazily until the next UI frame!
-    """
+    """Compute live world-space B-Rep AABBs (mm) for occurrences matching `focus_names`."""
     out: Dict[str, List[float]] = {}
     for i in range(root.occurrences.count):
         o = root.occurrences.item(i)
@@ -1314,10 +1230,7 @@ def _snapshot_occ_bboxes(root, focus_names: Optional[Set[str]]) -> Dict[str, Lis
 
 
 def _union_live_bbox_cm(root, names: Set[str]) -> Optional[Tuple[float, float, float, float, float, float]]:
-    """
-    Compute live union world AABB (in cm) for occurrences matching `names`, preferring
-    live `body.boundingBox` over Fusion's lazily cached `occ.boundingBox`.
-    """
+    """Compute live union world AABB (cm) for occurrences matching `names` via live body bboxes."""
     if not names:
         return None
     bbs: List[List[float]] = []
@@ -1414,24 +1327,7 @@ def apply_timeline_edit(
     section_plane=None,
     up_axis=None,
 ) -> dict:
-    """
-    1-Call Atomic Surgical Timeline Edit + Inline Scoped Verification.
-
-    - Tier 1 (`param_updates`): batches ALL `UserParameter` / `ModelParameter` updates into
-      ONE `design.modifyParameters()` call (zero timeline rollback, `delta_timeline_count == 0`).
-    - Tier 2/3 (`edit_fn`): executes feature/sketch definition edits (typically wrapped in
-      `edit_at_timeline_node()` or `edit_timeline_nodes()`).
-    - Inline verification:
-      1. Timeline bloat guard (`delta_timeline_count == expected_delta_timeline`)
-      2. Full-timeline health check (`unhealthy_timeline_items(design)`)
-      3. Before/After `bbox_deltas_mm` (derived from scoped live body records when available)
-      4. Scoped B-Rep interference (`audit_design.check_interferences(..., focus_tops=...)`)
-      5. Newly unseated hardware detection (short-circuited when 0 hardware/COTS in scope)
-      6. Affected `DesignBrief` clearance re-evaluation
-      7. Optional same-turn contact/composite sheet capture on PASS (`capture_sheet_path`)
-    - If `atomic=True` and Tier-1 `param_updates` creates new unhealthy timeline items,
-      automatically restores original parameter expressions and reports the exact broken feature!
-    """
+    """Apply batched parameter updates and/or `edit_fn` with atomic rollback, bloat/health/interference/clearance verification, and optional sheet capture."""
     import audit_design as _ad
     import cad_sdk as _sdk
 
@@ -1586,15 +1482,12 @@ def apply_timeline_edit(
     tl_after = int(design.timeline.count)
     delta_tl = tl_after - tl_before
     if expected_delta_timeline is not None and delta_tl != int(expected_delta_timeline):
-        reasons.append(
-            f"TIMELINE_BLOAT_VIOLATION: expected delta_timeline_count={expected_delta_timeline}, got {delta_tl} "
-            f"(before={tl_before}, after={tl_after}). Edit upstream source features instead of appending patches."
-        )
+        reasons.append(f"TIMELINE_BLOAT_VIOLATION: expected delta_timeline_count={expected_delta_timeline}, got {delta_tl} ({tl_before}->{tl_after}).")
 
     unhealthy_after_all = _sdk.unhealthy_timeline_items(design)
     new_unhealthy = [u for u in unhealthy_after_all if u.get("name") not in unhealthy_before]
     if new_unhealthy:
-        reasons.append(f"{len(new_unhealthy)} newly unhealthy timeline feature(s): {new_unhealthy[:5]}")
+        reasons.append(f"{len(new_unhealthy)} new unhealthy feature(s): {new_unhealthy[:5]}")
 
     # Atomic rollback immediately if Tier 1 parameter update broke downstream timeline health
     if atomic and new_unhealthy and resolved_params and edit_fn is None:
@@ -1693,9 +1586,9 @@ def apply_timeline_edit(
                 else:
                     pre_existing_interferences.append(e)
             if interferences:
-                reasons.append(f"{len(interferences)} new/worsened interference(s)/fastener crash(es) on edited stack")
+                reasons.append(f"{len(interferences)} new/worsened interference(s) in scope")
             if pre_existing_interferences:
-                warnings.append(f"{len(pre_existing_interferences)} unchanged pre-existing interference(s) in scope")
+                warnings.append(f"{len(pre_existing_interferences)} pre-existing interference(s) in scope")
         except Exception as exc:
             warnings.append(f"scoped interference check failed: {exc}")
 
@@ -1704,7 +1597,7 @@ def apply_timeline_edit(
             unseated_after = _ad.find_unseated_hardware(recs_after, measure_min_dist_cm=_measure_cm, pad_cm=0.05)
             newly_unseated = [u for u in unseated_after if u.get("occurrence") not in unseated_before]
             if newly_unseated:
-                reasons.append(f"{len(newly_unseated)} newly unseated/floating hardware occurrence(s)")
+                reasons.append(f"{len(newly_unseated)} newly unseated hardware occ(s)")
         except Exception as exc:
             warnings.append(f"unseated hardware check failed: {exc}")
 

@@ -1,10 +1,4 @@
-"""
-_cg_render.py — In-process macOS CoreGraphics/ImageIO grid stitcher, pure-Python BMP stitcher,
-and C-speed zero-scanline-skipping difference heatmap scanner.
-
-Extracted from `cad_sdk.py` and `cad_parity.py` to keep modeling and parity modules compact
-while maintaining 100% backward-compatible re-exports on both modules.
-"""
+"""In-process macOS CoreGraphics/ImageIO grid stitcher, pure-Python BMP stitcher, and RGBA diff heatmap scanner."""
 
 from __future__ import annotations
 
@@ -126,10 +120,7 @@ def _stitch_images_cg(
     jpeg_quality: int = 82,
     divider_rgb: tuple = (70, 70, 70),
 ) -> bool:
-    """
-    In-process macOS CoreGraphics + ImageIO grid stitcher (~6 ms for 2x2 480x480 JPEG,
-    zero subprocesses, zero BMP temp files, zero pip dependencies). Returns True on success.
-    """
+    """Stitch equal-sized images in-process via macOS CoreGraphics + ImageIO; returns True on success."""
     if not image_paths:
         return False
     loaded = _load_macos_cg()
@@ -316,10 +307,7 @@ def _stitch_bmp_grid(
     cols: int = 2,
     divider_bgr: tuple = (70, 70, 70),
 ) -> tuple:
-    """
-    Pure-Python (zero external dependency) grid stitcher for uncompressed BMP tiles of equal size.
-    Writes a bottom-up BMP with subtle 2px dividers between quadrants and returns `(width, height)`.
-    """
+    """Pure-Python grid stitcher for equal-sized uncompressed BMP tiles; returns `(width, height)`."""
     if not bmp_paths:
         raise ValueError("bmp_paths must be non-empty")
 
@@ -391,19 +379,10 @@ def scan_rgba_diff_heatmap(
     gain: float = 8.0,
     out_buf=None,
 ) -> Tuple[object, int, int, int]:
-    """
-    C-speed zero-scanline & 16-pixel-chunk-skipping difference heatmap scanner for RGBA
-    `kCGBlendModeDifference` buffers. Uses zero-copy `memoryview` slices so clean parity views
-    skip 95-100% of scanlines and identical 64-byte chunks in C `memcmp` while producing
-    byte-identical output and cluster counts.
-    When `out_buf` is provided (e.g. a ctypes `c_ubyte` array or preallocated `bytearray`),
-    writes directly into `memoryview(out_buf)` with zero intermediate copy and returns `out_buf`.
-    Returns `(out_rgba_buffer, raw_diff_px, cluster_diff_px, max_channel_diff)`.
-    """
+    """Zero-scanline/16px-chunk RGBA difference heatmap scanner; returns `(out_rgba_buffer, raw_diff_px, cluster_diff_px, max_channel_diff)`."""
     stride = tile_w * 4
     n_px = tile_w * tile_h
     total_bytes = n_px * 4
-    # CoreGraphics kCGBlendModeDifference on opaque RGBA leaves identical pixels as (0, 0, 0, 255)
     zero_row_opaque = b"\x00\x00\x00\xff" * tile_w
     zero_row_clear = b"\x00\x00\x00\x00" * tile_w
     chunk_px = 16
@@ -437,68 +416,43 @@ def scan_rgba_diff_heatmap(
             row_px_off = y * tile_w
             row_has_exceed = False
             x = 0
-            if can_skip_chunks:
-                while x <= limit_chunk:
+            while x < tile_w:
+                if can_skip_chunks and x <= limit_chunk:
                     c_off = x * 4
                     chunk = row[c_off : c_off + chunk_bytes]
                     if chunk == zero_chunk_opaque or chunk == zero_chunk_clear:
                         x += chunk_px
                         continue
                     end_x = x + chunk_px
-                    while x < end_x:
-                        off = x * 4
-                        dr = row[off]
-                        dg = row[off + 1]
-                        db = row[off + 2]
-                        m = dr if dr >= dg else dg
-                        if db > m:
-                            m = db
-                        if m > max_ch:
-                            max_ch = m
-                        if m >= diff_threshold:
-                            exceeds[row_px_off + x] = 1
-                            raw_diff_px += 1
-                            row_has_exceed = True
-                            amp = min(255, int(m * gain))
-                            g_off = r0 + off
-                            out_view[g_off] = 255
-                            out_view[g_off + 1] = max(40, 255 - amp // 2)
-                            out_view[g_off + 2] = amp
-                            out_view[g_off + 3] = 255
-                        elif m > 0:
-                            g_off = r0 + off
-                            out_view[g_off] = 20 + (dr >> 2)
-                            out_view[g_off + 1] = 22 + (dg >> 2)
-                            out_view[g_off + 2] = 26 + (db >> 2)
-                            out_view[g_off + 3] = 255
-                        x += 1
-            while x < tile_w:
-                off = x * 4
-                dr = row[off]
-                dg = row[off + 1]
-                db = row[off + 2]
-                m = dr if dr >= dg else dg
-                if db > m:
-                    m = db
-                if m > max_ch:
-                    max_ch = m
-                if m >= diff_threshold:
-                    exceeds[row_px_off + x] = 1
-                    raw_diff_px += 1
-                    row_has_exceed = True
-                    amp = min(255, int(m * gain))
-                    g_off = r0 + off
-                    out_view[g_off] = 255
-                    out_view[g_off + 1] = max(40, 255 - amp // 2)
-                    out_view[g_off + 2] = amp
-                    out_view[g_off + 3] = 255
-                elif m > 0:
-                    g_off = r0 + off
-                    out_view[g_off] = 20 + (dr >> 2)
-                    out_view[g_off + 1] = 22 + (dg >> 2)
-                    out_view[g_off + 2] = 26 + (db >> 2)
-                    out_view[g_off + 3] = 255
-                x += 1
+                else:
+                    end_x = tile_w
+                while x < end_x:
+                    off = x * 4
+                    dr = row[off]
+                    dg = row[off + 1]
+                    db = row[off + 2]
+                    m = dr if dr >= dg else dg
+                    if db > m:
+                        m = db
+                    if m > max_ch:
+                        max_ch = m
+                    if m >= diff_threshold:
+                        exceeds[row_px_off + x] = 1
+                        raw_diff_px += 1
+                        row_has_exceed = True
+                        amp = min(255, int(m * gain))
+                        g_off = r0 + off
+                        out_view[g_off] = 255
+                        out_view[g_off + 1] = max(40, 255 - amp // 2)
+                        out_view[g_off + 2] = amp
+                        out_view[g_off + 3] = 255
+                    elif m > 0:
+                        g_off = r0 + off
+                        out_view[g_off] = 20 + (dr >> 2)
+                        out_view[g_off + 1] = 22 + (dg >> 2)
+                        out_view[g_off + 2] = 26 + (db >> 2)
+                        out_view[g_off + 3] = 255
+                    x += 1
             if row_has_exceed:
                 active_rows.append(y)
 

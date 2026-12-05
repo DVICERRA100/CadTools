@@ -24,7 +24,7 @@ Turns brittle ad-hoc AI CAD scripting into executable engineering guardrails for
 - **Four dedicated Cursor workflows** — `fusion-cad-design` (greenfield parametric parts & assemblies), `fusion-cad-edit` (surgical in-place edits with mating stack-up checks and zero timeline bloat), `fusion-cad-cleanup` (dual-document re-mastering with 7-layer B-Rep XOR parity proof), and `fusion-cad-review` (independent, read-only sign-off review).
 - **Fail-closed pre-execution safety gate (`fusion-cad-guard.py`)** — blocks unsafe shortcuts (`DeleteFace`, pinned moving parts, raw unitless floats, missing document tab locks, unauthorized saves/closes, and >65-line inline scripts outside `/tmp/cad_jobs/`) *before* Fusion executes them.
 - **Guarded Python CAD engine (`cad_sdk.py` + `shape2d.py`)** — 0-DOF parametric sketch primitives on any plane, surface thicken/combine/remove for swept blades and curved shells, holes and ISO threads, automatic 360° continuous-rotor motion sweeps, live parameter stress tests, and native macOS CoreGraphics contact sheets and visual diff heatmaps.
-- **Read-only auditor (`audit_design.py`)** — checks timeline hygiene, assembly interferences, clearances, coaxial bolt alignment, and process-specific DFM rules in one pass, backed by **122** offline unit tests.
+- **Read-only auditor (`audit_design.py`)** — checks timeline hygiene, assembly interferences, clearances, coaxial bolt alignment, and process-specific DFM rules in one pass, backed by **130** offline unit tests.
 
 - **Needs:** Autodesk Fusion, Cursor, Autodesk Fusion MCP server, and Python 3.
 - **Start here:** [fusion-cad-agent/README.md](fusion-cad-agent/README.md)
