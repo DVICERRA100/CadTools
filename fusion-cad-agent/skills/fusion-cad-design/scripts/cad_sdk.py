@@ -213,6 +213,44 @@ def document_is_saved(doc: adsk.core.Document) -> bool:
         return False
 
 
+def inspect_open_docs() -> list:
+    """Safely summarize all open Fusion documents (tolerates non-parametric direct-modeling tabs)."""
+    app = adsk.core.Application.get()
+    active = app.activeDocument
+    out = []
+    for i in range(app.documents.count):
+        d = app.documents.item(i)
+        des = adsk.fusion.Design.cast(d.products.itemByProductType("DesignProductType"))
+        is_param = bool(des is not None and des.designType == adsk.fusion.DesignTypes.ParametricDesignType)
+        params = {}
+        units = None
+        comps = []
+        if des is not None:
+            try:
+                units = des.unitsManager.defaultLengthUnits
+            except Exception:
+                pass
+            if is_param:
+                for pi in range(des.userParameters.count):
+                    up = des.userParameters.item(pi)
+                    params[up.name] = up.expression
+            try:
+                comps = [o.name for o in des.rootComponent.occurrences]
+            except Exception:
+                pass
+        out.append({
+            "name": d.name,
+            "creationId": d.creationId,
+            "isActive": d == active,
+            "isSaved": document_is_saved(d),
+            "isParametric": is_param,
+            "units": units,
+            "params": params,
+            "components": comps,
+        })
+    return out
+
+
 def validate_brief(brief: dict) -> dict:
     """Validate a Pre-CAD Principal Engineer Brief dict (pure Python, unit-testable)."""
     if not isinstance(brief, dict):
@@ -695,10 +733,16 @@ def ensure_user_params(design: adsk.fusion.Design, specs) -> dict:
     return out
 
 
-def create_component(parent_comp: adsk.fusion.Component, name: str) -> adsk.fusion.Occurrence:
+def create_component(
+    parent_comp: adsk.fusion.Component,
+    name: str,
+    grounded: bool = False,
+) -> adsk.fusion.Occurrence:
     """Create a named Component at Identity transform (returns Occurrence; use `.component` for modeling)."""
     occ = parent_comp.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     occ.component.name = name
+    if grounded:
+        occ.isGrounded = True
     return occ
 
 
@@ -758,8 +802,17 @@ _MATERIAL_ALIASES = {
     "petg": ["PETG", "PET Plastic", "ABS Plastic"],
     "pla": ["PLA", "ABS Plastic"],
     "abs": ["ABS Plastic", "ABS"],
+    "pbt-gf30": ["PBT-GF30", "PBT", "ABS Plastic"],
+    "pbt": ["PBT", "ABS Plastic"],
+    "pvc": ["PVC", "ABS Plastic"],
     "aluminum 6061": ["Aluminum 6061", "Aluminum"],
     "7075": ["Aluminum 7075", "Aluminum 6061"],
+}
+
+_CUSTOM_MATERIAL_DENSITY_G_CM3 = {
+    "pbt-gf30": 1.30,
+    "pbt": 1.30,
+    "pvc": 1.35,
 }
 
 
@@ -929,6 +982,8 @@ def assign_material(
             break
 
     if base_mat is not None:
+        if density_g_cm3 is None and primary_target:
+            density_g_cm3 = _CUSTOM_MATERIAL_DENSITY_G_CM3.get(primary_target.strip().lower())
         if primary_target and doc_mats is not None and (fallback_base is not None or density_g_cm3 is not None):
             try:
                 cloned = doc_mats.addByCopy(base_mat, primary_target)
@@ -963,6 +1018,30 @@ def assign_material(
         raise CADRuleError(
             f"assign_material() could not resolve any material from {names!r} (fallback_base={fallback_base!r})."
         )
+    return None
+
+
+def apply_appearance(targets, appearance_names) -> Optional[str]:
+    """Assign the first matching Fusion library appearance to a BRepBody/Component/Occurrence or sequence thereof."""
+    app = adsk.core.Application.get()
+    names = _normalize_material_names(appearance_names)
+    tlist = list(targets) if isinstance(targets, (list, tuple)) else [targets]
+    for lib_name in ("Fusion Appearance Library", "Fusion 360 Appearance Library"):
+        lib = app.materialLibraries.itemByName(lib_name)
+        if not lib:
+            continue
+        for name in names:
+            ap = lib.appearances.itemByName(name)
+            if ap is not None:
+                applied = False
+                for t in tlist:
+                    try:
+                        t.appearance = ap
+                        applied = True
+                    except Exception:
+                        pass
+                if applied:
+                    return name
     return None
 
 
@@ -1415,6 +1494,294 @@ def add_hole_points(
     return created
 
 
+def add_center_rect(
+    sk: adsk.fusion.Sketch,
+    cx_expr,
+    cy_expr,
+    w_expr,
+    h_expr,
+    *,
+    construction: bool = False,
+    design: Optional[adsk.fusion.Design] = None,
+) -> list:
+    """Draw a 100% constrained parametric rectangle centered at `(cx_expr, cy_expr)` of size `w_expr x h_expr`."""
+    des = design or sk.parentComponent.parentDesign
+    um = des.unitsManager
+    _s = lambda v: v if isinstance(v, str) else f"{float(v):.6g} mm"
+    cx_s, cy_s, w_s, h_s = _s(cx_expr), _s(cy_expr), _s(w_expr), _s(h_expr)
+    cx = um.evaluateExpression(cx_s, "cm")
+    cy = um.evaluateExpression(cy_s, "cm")
+    w = um.evaluateExpression(w_s, "cm")
+    h = um.evaluateExpression(h_s, "cm")
+
+    lines = sk.sketchCurves.sketchLines
+    gc = sk.geometricConstraints
+    dims = sk.sketchDimensions
+
+    p0 = adsk.core.Point3D.create(cx - w / 2.0, cy - h / 2.0, 0.0)
+    p1 = adsk.core.Point3D.create(cx + w / 2.0, cy - h / 2.0, 0.0)
+    p2 = adsk.core.Point3D.create(cx + w / 2.0, cy + h / 2.0, 0.0)
+    p3 = adsk.core.Point3D.create(cx - w / 2.0, cy + h / 2.0, 0.0)
+
+    l_bot = lines.addByTwoPoints(p0, p1)
+    l_rgt = lines.addByTwoPoints(l_bot.endSketchPoint, p2)
+    l_top = lines.addByTwoPoints(l_rgt.endSketchPoint, p3)
+    l_lft = lines.addByTwoPoints(l_top.endSketchPoint, l_bot.startSketchPoint)
+
+    gc.addHorizontal(l_bot)
+    gc.addHorizontal(l_top)
+    gc.addVertical(l_lft)
+    gc.addVertical(l_rgt)
+
+    dw = dims.addDistanceDimension(
+        l_bot.startSketchPoint, l_bot.endSketchPoint,
+        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+        adsk.core.Point3D.create(cx, cy - h / 2.0 - 0.3, 0.0),
+    )
+    dw.parameter.expression = w_s
+
+    dh = dims.addDistanceDimension(
+        l_lft.startSketchPoint, l_lft.endSketchPoint,
+        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+        adsk.core.Point3D.create(cx - w / 2.0 - 0.3, cy, 0.0),
+    )
+    dh.parameter.expression = h_s
+
+    origin_pt = sk.originPoint
+    if abs(cx - w / 2.0) < 1e-6:
+        gc.addVerticalPoints(origin_pt, l_lft.startSketchPoint)
+    elif cx_s.strip() in ("0", "0 mm"):
+        dx = dims.addDistanceDimension(
+            origin_pt, l_lft.startSketchPoint,
+            adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+            adsk.core.Point3D.create(cx - w / 4.0, cy - h / 2.0 - 0.6, 0.0),
+        )
+        dx.parameter.expression = f"({w_s}) / 2"
+    else:
+        dx = dims.addDistanceDimension(
+            origin_pt, l_lft.startSketchPoint,
+            adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+            adsk.core.Point3D.create((cx - w / 2.0) / 2.0, cy - h / 2.0 - 0.6, 0.0),
+        )
+        dx.parameter.expression = f"abs(({cx_s}) - ({w_s}) / 2)"
+
+    if abs(cy - h / 2.0) < 1e-6:
+        gc.addHorizontalPoints(origin_pt, l_bot.startSketchPoint)
+    elif cy_s.strip() in ("0", "0 mm"):
+        dy = dims.addDistanceDimension(
+            origin_pt, l_bot.startSketchPoint,
+            adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+            adsk.core.Point3D.create(cx - w / 2.0 - 0.6, cy - h / 4.0, 0.0),
+        )
+        dy.parameter.expression = f"({h_s}) / 2"
+    else:
+        dy = dims.addDistanceDimension(
+            origin_pt, l_bot.startSketchPoint,
+            adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+            adsk.core.Point3D.create(cx - w / 2.0 - 0.6, (cy - h / 2.0) / 2.0, 0.0),
+        )
+        dy.parameter.expression = f"abs(({cy_s}) - ({h_s}) / 2)"
+
+    out = [l_bot, l_rgt, l_top, l_lft]
+    if construction:
+        for ln in out:
+            ln.isConstruction = True
+    return out
+
+
+def add_concentric_circles(
+    sk: adsk.fusion.Sketch,
+    cx_expr,
+    cy_expr,
+    dia_exprs,
+    *,
+    construction: bool = False,
+    design: Optional[adsk.fusion.Design] = None,
+) -> list:
+    """Draw 1+ concentric 100% constrained circles sharing one centerSketchPoint (zero over-constraints)."""
+    des = design or sk.parentComponent.parentDesign
+    um = des.unitsManager
+    _s = lambda v: v if isinstance(v, str) else f"{float(v):.6g} mm"
+    cx_s, cy_s = _s(cx_expr), _s(cy_expr)
+    dias = [dia_exprs] if isinstance(dia_exprs, (str, int, float)) else list(dia_exprs)
+    cx = um.evaluateExpression(cx_s, "cm")
+    cy = um.evaluateExpression(cy_s, "cm")
+
+    circles = sk.sketchCurves.sketchCircles
+    dims = sk.sketchDimensions
+    gc = sk.geometricConstraints
+    origin_pt = sk.originPoint
+
+    out = []
+    anchor_pt = None
+    for idx, d_raw in enumerate(dias):
+        d_s = _s(d_raw)
+        r = um.evaluateExpression(d_s, "cm") / 2.0
+        if anchor_pt is None:
+            c = circles.addByCenterRadius(adsk.core.Point3D.create(cx, cy, 0.0), r)
+            anchor_pt = c.centerSketchPoint
+            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                gc.addCoincident(origin_pt, anchor_pt)
+            else:
+                if abs(cx) < 1e-6:
+                    gc.addVerticalPoints(origin_pt, anchor_pt)
+                else:
+                    dx = dims.addDistanceDimension(
+                        origin_pt, anchor_pt,
+                        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                        adsk.core.Point3D.create(cx / 2.0, cy - 0.25, 0.0),
+                    )
+                    dx.parameter.expression = f"abs({cx_s})"
+                if abs(cy) < 1e-6:
+                    gc.addHorizontalPoints(origin_pt, anchor_pt)
+                else:
+                    dy = dims.addDistanceDimension(
+                        origin_pt, anchor_pt,
+                        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                        adsk.core.Point3D.create(cx - 0.25, cy / 2.0, 0.0),
+                    )
+                    dy.parameter.expression = f"abs({cy_s})"
+        else:
+            c = circles.addByCenterRadius(anchor_pt, r)
+        ang = 0.785 + 0.35 * idx
+        dd = dims.addDiameterDimension(
+            c, adsk.core.Point3D.create(cx + r * math.cos(ang), cy + r * math.sin(ang), 0.0)
+        )
+        dd.parameter.expression = d_s
+        if construction:
+            c.isConstruction = True
+        out.append(c)
+    return out
+
+
+def add_hole_pattern(
+    sk: adsk.fusion.Sketch,
+    cx_expr,
+    cy_expr,
+    pitch_x_expr,
+    pitch_y_expr,
+    dia_expr=None,
+    *,
+    design: Optional[adsk.fusion.Design] = None,
+) -> tuple:
+    """
+    Draw a 4-corner rectangular mounting/counterbore pattern built on a construction rectangle
+    (zero Fusion H/V auto-inference over-constraints). Returns `(corner_points, circles)`.
+    """
+    des = design or sk.parentComponent.parentDesign
+    l_bot, _l_rgt, l_top, _l_lft = add_center_rect(
+        sk, cx_expr, cy_expr, pitch_x_expr, pitch_y_expr, construction=True, design=des
+    )
+    pts = [l_bot.startSketchPoint, l_bot.endSketchPoint, l_top.startSketchPoint, l_top.endSketchPoint]
+    circles = []
+    if dia_expr is not None:
+        d_s = dia_expr if isinstance(dia_expr, str) else f"{float(dia_expr):.6g} mm"
+        r = des.unitsManager.evaluateExpression(d_s, "cm") / 2.0
+        for pt in pts:
+            circles.append(sk.sketchCurves.sketchCircles.addByCenterRadius(pt, r))
+        p0g = pts[0].geometry
+        dd = sk.sketchDimensions.addDiameterDimension(
+            circles[0], adsk.core.Point3D.create(p0g.x - 0.3, p0g.y - 0.3, 0.0)
+        )
+        dd.parameter.expression = d_s
+        for c_other in circles[1:]:
+            sk.geometricConstraints.addEqual(circles[0], c_other)
+    return pts, circles
+
+
+def add_camber_arc(
+    sk: adsk.fusion.Sketch,
+    cx_expr,
+    cy_expr,
+    d_in_expr,
+    d_out_expr,
+    theta_in_deg: float,
+    theta_out_deg: float,
+    r_sweep_mm: float,
+    *,
+    ccw_scoop: bool = True,
+    design: Optional[adsk.fusion.Design] = None,
+):
+    """
+    Draw a single 100% constrained (0 DOF) sweeping circular SketchArc between concentric
+    construction circles `d_in_expr` and `d_out_expr` at angles `(theta_in_deg, theta_out_deg)`.
+    Ideal for axial fan camber lofts and centrifugal squirrel-cage impeller vanes.
+    """
+    des = design or sk.parentComponent.parentDesign
+    um = des.unitsManager
+    _s = lambda v: v if isinstance(v, str) else f"{float(v):.6g} mm"
+    cx_s, cy_s = _s(cx_expr), _s(cy_expr)
+    din_s, dout_s = _s(d_in_expr), _s(d_out_expr)
+    cx = um.evaluateExpression(cx_s, "cm")
+    cy = um.evaluateExpression(cy_s, "cm")
+    r_in_cm = um.evaluateExpression(din_s, "cm") / 2.0
+    r_out_cm = um.evaluateExpression(dout_s, "cm") / 2.0
+    r_sweep_cm = float(r_sweep_mm) / 10.0
+
+    c_in, c_out = add_concentric_circles(sk, cx_s, cy_s, [din_s, dout_s], construction=True, design=des)
+    ctr_pt = c_in.centerSketchPoint
+
+    lines = sk.sketchCurves.sketchLines
+    arcs = sk.sketchCurves.sketchArcs
+    gc = sk.geometricConstraints
+    dims = sk.sketchDimensions
+
+    ref_x = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(cx + 1.0, cy, 0.0))
+    ref_x.isConstruction = True
+    gc.addHorizontal(ref_x)
+    d_ref = dims.addDistanceDimension(
+        ctr_pt, ref_x.endSketchPoint,
+        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+        adsk.core.Point3D.create(cx + 0.5, cy - 0.2, 0.0),
+    )
+    d_ref.parameter.expression = "10 mm"
+
+    t_in = math.radians(theta_in_deg)
+    t_out = math.radians(theta_out_deg)
+    x0, y0 = cx + r_in_cm * math.cos(t_in), cy + r_in_cm * math.sin(t_in)
+    x1, y1 = cx + r_out_cm * math.cos(t_out), cy + r_out_cm * math.sin(t_out)
+
+    ray_in = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x0, y0, 0.0))
+    ray_in.isConstruction = True
+    gc.addCoincident(ray_in.endSketchPoint, c_in)
+    if abs(theta_in_deg) < 1e-6:
+        gc.addHorizontal(ray_in)
+    else:
+        tm_i = 0.5 * t_in
+        da_i = dims.addAngularDimension(
+            ref_x, ray_in,
+            adsk.core.Point3D.create(cx + 0.55 * r_in_cm * math.cos(tm_i), cy + 0.55 * r_in_cm * math.sin(tm_i), 0.0),
+        )
+        da_i.parameter.expression = f"{theta_in_deg} deg"
+
+    ray_out = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x1, y1, 0.0))
+    ray_out.isConstruction = True
+    gc.addCoincident(ray_out.endSketchPoint, c_out)
+    tm_o = 0.5 * t_out
+    da_o = dims.addAngularDimension(
+        ref_x, ray_out,
+        adsk.core.Point3D.create(cx + 0.65 * r_out_cm * math.cos(tm_o), cy + 0.65 * r_out_cm * math.sin(tm_o), 0.0),
+    )
+    da_o.parameter.expression = f"{theta_out_deg} deg"
+
+    dx, dy = x1 - x0, y1 - y0
+    chord = math.hypot(dx, dy)
+    ul_x, ul_y = -dy / chord, dx / chord
+    sagitta = r_sweep_cm - math.sqrt(max(1e-9, r_sweep_cm * r_sweep_cm - (chord * 0.5) ** 2))
+    sign = -1.0 if ccw_scoop else 1.0
+    mx = 0.5 * (x0 + x1) + sign * sagitta * ul_x
+    my = 0.5 * (y0 + y1) + sign * sagitta * ul_y
+
+    arc = arcs.addByThreePoints(
+        ray_in.endSketchPoint,
+        adsk.core.Point3D.create(mx, my, 0.0),
+        ray_out.endSketchPoint,
+    )
+    dr = dims.addRadialDimension(arc, adsk.core.Point3D.create(mx + 0.25, my - 0.25, 0.0))
+    dr.parameter.expression = f"{r_sweep_mm} mm"
+    return arc
+
+
 # Backwards-compatible alias
 assert_sketch_healthy = finish_sketch
 
@@ -1437,9 +1804,42 @@ def assert_bbox(entity, expected_min_mm, expected_max_mm, tol_mm: float = 0.25):
     return entity
 
 
-def measure_min_distance(design: adsk.fusion.Design, ent1, ent2) -> float:
-    """Return exact minimum 3D Euclidean distance (mm) between two bodies/faces/occurrences."""
-    res = adsk.core.Application.get().measureManager.measureMinimumDistance(ent1, ent2)
+def _visible_solid_proxies(ent) -> Optional[list]:
+    """If `ent` is an Occurrence containing non-solid/hidden construction bodies, return visible solid proxies."""
+    occ = adsk.fusion.Occurrence.cast(ent) if (adsk is not None and hasattr(adsk, "fusion")) else None
+    if occ is None:
+        return None
+    all_bodies = occ.bRepBodies
+    has_non_solid_or_hidden = False
+    solids = []
+    for i in range(all_bodies.count):
+        b = all_bodies.item(i)
+        if not getattr(b, "isSolid", True) or not getattr(b, "isLightBulbOn", True):
+            has_non_solid_or_hidden = True
+        else:
+            solids.append(b)
+    if not has_non_solid_or_hidden or not solids:
+        return None
+    return solids
+
+
+def measure_min_distance(design: adsk.fusion.Design, ent1, ent2, *, solid_only: bool = True) -> float:
+    """Return exact minimum 3D Euclidean distance (mm) between two bodies/faces/occurrences (ignores hidden/open SRF_* bodies on Occurrences when solid_only=True)."""
+    mmgr = adsk.core.Application.get().measureManager
+    if solid_only:
+        s1 = _visible_solid_proxies(ent1)
+        s2 = _visible_solid_proxies(ent2)
+        if s1 is not None or s2 is not None:
+            l1 = s1 if s1 is not None else [ent1]
+            l2 = s2 if s2 is not None else [ent2]
+            best = 1e30
+            for a in l1:
+                for b in l2:
+                    d = mmgr.measureMinimumDistance(a, b).value / MM
+                    if d < best:
+                        best = d
+            return round(best, 4)
+    res = mmgr.measureMinimumDistance(ent1, ent2)
     return round(res.value / MM, 4)
 
 
@@ -1694,6 +2094,10 @@ def find_edges(
     if axis_parallel is not None:
         ax = adsk.core.Vector3D.create(*[float(v) for v in axis_parallel])
         ax.normalize()
+
+    if isinstance(circle_radius_mm, (int, float)):
+        _cr = float(circle_radius_mm)
+        circle_radius_mm = (_cr - 0.15, _cr + 0.15)
 
     # Apply cheap length & boundingBox predicates BEFORE accessing `e.geometry` or coEdge dihedral!
     circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
@@ -2839,6 +3243,83 @@ def combine_cut_keep_tools(
     return assert_healthy(feat, name)
 
 
+def combine_bodies(
+    comp: adsk.fusion.Component,
+    target_body: adsk.fusion.BRepBody,
+    tool_bodies: Sequence[adsk.fusion.BRepBody],
+    operation: str = "join",
+    keep_tools: bool = False,
+    name: Optional[str] = None,
+) -> adsk.fusion.CombineFeature:
+    """Guarded Boolean Combine (`join` | `cut` | `intersect`) with health assertion."""
+    op_map = {
+        "join": adsk.fusion.FeatureOperations.JoinFeatureOperation,
+        "cut": adsk.fusion.FeatureOperations.CutFeatureOperation,
+        "intersect": adsk.fusion.FeatureOperations.IntersectFeatureOperation,
+    }
+    op_key = str(operation).strip().lower()
+    if op_key not in op_map:
+        raise CADRuleError(f"combine_bodies: invalid operation {operation!r}; expected one of {sorted(op_map)}.")
+    tools = _as_collection(tool_bodies)
+    cb_in = comp.features.combineFeatures.createInput(target_body, tools)
+    cb_in.operation = op_map[op_key]
+    cb_in.isKeepToolBodies = bool(keep_tools)
+    feat = comp.features.combineFeatures.add(cb_in)
+    if name:
+        feat.name = name
+    return assert_healthy(feat, name)
+
+
+def thicken_surface(
+    comp: adsk.fusion.Component,
+    bodies_or_faces,
+    thickness_expr: str,
+    *,
+    is_symmetric: bool = True,
+    operation: str = "new",
+    is_chain: bool = True,
+    name: Optional[str] = None,
+) -> adsk.fusion.ThickenFeature:
+    """Guarded ThickenFeature on open surface bodies/faces (note: Fusion applies thickness per side when is_symmetric=True)."""
+    op_map = {
+        "new": adsk.fusion.FeatureOperations.NewBodyFeatureOperation,
+        "join": adsk.fusion.FeatureOperations.JoinFeatureOperation,
+        "cut": adsk.fusion.FeatureOperations.CutFeatureOperation,
+        "intersect": adsk.fusion.FeatureOperations.IntersectFeatureOperation,
+    }
+    op_key = str(operation).strip().lower()
+    if op_key not in op_map:
+        raise CADRuleError(f"thicken_surface: invalid operation {operation!r}; expected one of {sorted(op_map)}.")
+    ents = _as_collection(_iter_collection(bodies_or_faces) if not isinstance(bodies_or_faces, adsk.fusion.BRepBody) else [bodies_or_faces])
+    thk_in = comp.features.thickenFeatures.createInput(
+        ents,
+        adsk.core.ValueInput.createByString(thickness_expr),
+        bool(is_symmetric),
+        op_map[op_key],
+        bool(is_chain),
+    )
+    feat = comp.features.thickenFeatures.add(thk_in)
+    if name:
+        feat.name = name
+    return assert_healthy(feat, name)
+
+
+def remove_bodies(
+    comp: adsk.fusion.Component,
+    bodies,
+    name: Optional[str] = None,
+) -> list:
+    """Parametrically remove temporary construction surface/solid bodies via RemoveFeature (preserves downstream history)."""
+    blist = [bodies] if isinstance(bodies, adsk.fusion.BRepBody) else list(_iter_collection(bodies))
+    feats = []
+    for idx, b in enumerate(blist):
+        feat = comp.features.removeFeatures.add(b)
+        if name:
+            feat.name = name if len(blist) == 1 else f"{name}_{idx + 1}"
+        feats.append(assert_healthy(feat, feat.name))
+    return feats
+
+
 def offset_faces_param(
     comp: adsk.fusion.Component,
     faces,
@@ -3760,10 +4241,15 @@ def capture_section_view(
 def set_clean_viewport_state(design: adsk.fusion.Design) -> dict:
     """
     Persistently hide noisy UI glyph folders (Joints, Origin, Construction, Sketches) on the active
-    Clean document so locked parity triptychs and final renders are glyph-free.
+    Clean document and activate the root component so locked parity triptychs and final renders
+    are glyph-free and 100% opaque (no sub-component active ghosting).
     Strictly skips linked COTS sub-assembly components!
     Never call on a read-only Dirty baseline document!
     """
+    try:
+        design.activateRootComponent()
+    except Exception:
+        pass
     hidden = _suppress_ui_glyphs(design) or []
     return {
         "hidden_count": len(hidden),
@@ -3835,8 +4321,12 @@ def capture_views(
             "iso": _dir(1, 1, 1),
             "iso_rear_bottom": _dir(-1, -1, -1),
             "front": _dir(0, 1, 0),
+            "back": _dir(0, -1, 0),
             "side": _dir(1, 0, 0),
+            "right": _dir(1, 0, 0),
+            "left": _dir(-1, 0, 0),
             "top": _dir(0, 0, 1),
+            "bottom": _dir(0, 0, -1),
         }
         ext = fmt.lstrip(".").lower()
         origin_pt = adsk.core.Point3D.create(0, 0, 0)
@@ -3871,7 +4361,8 @@ def capture_views(
 
 
 def capture_contact_sheet(
-    out_path: str,
+    out_path,
+    *pos_args,
     up_axis=(0.0, 1.0, 0.0),
     views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
     tile_size: int = 384,
@@ -3885,7 +4376,31 @@ def capture_contact_sheet(
     Capture 2 (1x2 strip) or 4 (2x2 grid) tightly framed square views and stitch them into
     ONE single compact JPEG contact sheet (~75 ms total via in-process macOS CoreGraphics,
     1 Read call instead of 4; default 384 px tiles -> exact 768x768 vision tile grid).
+    Tolerates both `(out_path, ...)` and `(design, out_path, ...)` call forms.
     """
+    _extra = list(pos_args)
+    if not isinstance(out_path, str):
+        _des = out_path
+        if not _extra or not isinstance(_extra[0], str):
+            raise TypeError("capture_contact_sheet(design, out_path, ...) requires a string out_path.")
+        out_path = _extra.pop(0)
+        try:
+            _des.activateRootComponent()
+        except Exception:
+            pass
+    else:
+        try:
+            _des = adsk.fusion.Design.cast(adsk.core.Application.get().activeProduct)
+            if _des is not None:
+                _des.activateRootComponent()
+        except Exception:
+            pass
+    if _extra:
+        up_axis = _extra.pop(0)
+    if _extra:
+        views = _extra.pop(0)
+    if _extra:
+        tile_size = _extra.pop(0)
     base, ext = os.path.splitext(out_path)
     if not ext:
         out_path = base + ".jpg"
@@ -3934,6 +4449,10 @@ def capture_composite_sheet(
           L `internal` (with `hide_occs` hidden, else `side`), R `hatched_section` (else opposite `side`).
     Restores all visibility, UI glyph folders, sections, and camera state instantaneously in `finally`.
     """
+    try:
+        design.activateRootComponent()
+    except Exception:
+        pass
     base, ext = os.path.splitext(out_path)
     if not ext:
         out_path = base + ".jpg"
@@ -4146,11 +4665,14 @@ def run_kinematic_sweep(
             lo_deg = math.degrees(rm.rotationLimits.minimumValue) - nom_deg
             hi_deg = math.degrees(rm.rotationLimits.maximumValue) - nom_deg
             deltas_deg = [round(lo_deg + (hi_deg - lo_deg) * (k / 4.0), 3) for k in range(5)]
+        elif not rm.rotationLimits.isMinimumValueEnabled and not rm.rotationLimits.isMaximumValueEnabled:
+            # Continuous 360-degree revolute joint (fan impeller, motor rotor, wheel, gear): 5-pose full sweep
+            deltas_deg = [0.0, 72.0, 144.0, 216.0, 288.0]
         else:
             return {
                 "status": "FAIL",
                 "joint": getattr(joint, "name", "joint"),
-                "reason": "MISSING_KINEMATIC_SWEEP_RANGE: driver joint has no rotationLimits and no deltas_deg provided.",
+                "reason": "MISSING_KINEMATIC_SWEEP_RANGE: driver joint has partial rotationLimits and no deltas_deg provided.",
                 "poses": [],
             }
 

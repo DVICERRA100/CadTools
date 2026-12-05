@@ -214,11 +214,19 @@ def _detect_duplicate_timeline_groups(tl):
                 tok = getattr(ent, "entityToken", None) if ent is not None else None
                 if not tok:
                     continue
+                it_name = getattr(it, "name", "") or ""
+                # Fusion Pin/Unpin ground-state timeline items share the Occurrence's entityToken
+                # with the component-creation item; grounding in Assembly Joints is NOT an overlap.
+                if (
+                    it_name.startswith(("Pin", "Unpin"))
+                    and getattr(ent, "objectType", "") == "adsk::fusion::Occurrence"
+                ):
+                    continue
                 if tok in seen_items and seen_items[tok] != grp.name:
                     issues.append({
                         "kind": "overlapping_group",
                         "groups": [seen_items[tok], grp.name],
-                        "item_name": getattr(it, "name", ""),
+                        "item_name": it_name,
                     })
                 else:
                     seen_items[tok] = grp.name

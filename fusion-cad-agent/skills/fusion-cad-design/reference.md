@@ -12,10 +12,13 @@ Concrete `adsk.fusion` patterns, `cad_sdk.py` quick reference, and verified Fusi
 import sys, os, json
 import adsk.core, adsk.fusion
 
-p = os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts")
+p = os.path.realpath(os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts"))
 if p not in sys.path:
     sys.path.insert(0, p)
-import cad_sdk as sdk  # no importlib.reload needed unless editing cad_sdk.py
+if "cad_sdk" in sys.modules and not os.path.realpath(getattr(sys.modules["cad_sdk"], "__file__", "")).startswith(p):
+    for _m in ("cad_sdk", "shape2d", "audit_design", "cad_compiler", "cad_parity", "cad_edit", "_geom_math", "_cg_render"):
+        sys.modules.pop(_m, None)
+import cad_sdk as sdk  # warm caches preserved; auto-evicts only if Fusion cached a stale skill path
 
 SESSION_CREATION_ID = "<recorded-at-stage-0>"
 
@@ -54,6 +57,7 @@ def run(_context: str):
 ```python
 # Session, State, Checkpoints, Brief, Parameters, Lookups, Components & Materials
 sdk.ctx() -> tuple                                          # (app, doc, design, root) for read-only/setup scripts
+sdk.inspect_open_docs() -> list                             # safe open-doc summary (skips non-parametric direct tabs)
 sdk.stage(expected_creation_id)                             # contextmanager -> (doc, design, root); auto-rollback
 sdk.save_session_state(creation_id, up_axis=None, params=None, completed_parts=None, last_clean_fingerprint=None, extra=None) -> str
 sdk.load_session_state(creation_id, validate_id=True) -> Optional[dict]
@@ -62,11 +66,12 @@ sdk.edit_sketch(sketch, require_constrained=False, allow_spline_or_text=True)  #
 sdk.declare_brief(design, brief) -> dict                    # validates + persists in design.attributes
 sdk.ensure_user_param(design, name, expr, units=None, comment="")
 sdk.ensure_user_params(design, specs) -> dict               # specs={name: expr | (expr, comment)}; 1 modifyParameters call
-sdk.create_component(parent_comp, name) -> Occurrence
+sdk.create_component(parent_comp, name, grounded=False) -> Occurrence
 sdk.instance_component(parent_comp, existing_comp, transform=None) -> Occurrence
 sdk.find_occ(root, name) -> Optional[Occurrence]            # O(1) lookup by occurrence/component name
 sdk.find_body(root, name) -> Optional[BRepBody]             # O(1) visible solid lookup by body/component name
 sdk.assign_material(comp, material_names, fallback_base=None, density_g_cm3=None, strict=False) -> Optional[str]  # aliases + custom density addByCopy
+sdk.apply_appearance(targets, appearance_names) -> Optional[str]  # apply first matching Fusion library appearance
 sdk.insert_cots(parent_comp, data_file, transform=None, linked=True) -> Occurrence
 sdk.rehydrate_cots_manifest(parent_comp, cots_manifest, filter_fn=None, pose_overrides=None, skip_occurrences=None, resolve_data_file=None, pose_tol_mm=0.01, pose_tol_deg=0.01) -> dict  # keys: inserted, occurrences, unlinked_local_cots, skipped
 sdk.anchor_rehydrated_cots(root, cots_occs, host_map=None, packet=None, mode="as_built_rigid", group_name="Assembly Fasteners") -> dict  # 1-call rigid AsBuiltJoint anchoring
@@ -101,6 +106,10 @@ sdk.compose_sketch_profiles(sk, shape, design=None, constrain_check=True) -> Obj
 sdk.sketch_on_face(comp, face, name, project_edges=False, occurrence=None) -> Sketch
 sdk.project_and_offset(sketch, source_entity, offset_expr, direction_pt_model_mm, make_source_construction=True)
 sdk.add_hole_points(sketch, points_xy, design=None) -> list[SketchPoint]  # [(x, y), ...] mm or fx exprs
+sdk.add_center_rect(sk, cx_expr, cy_expr, w_expr, h_expr, construction=False, design=None) -> list[SketchLine]
+sdk.add_concentric_circles(sk, cx_expr, cy_expr, dia_exprs, construction=False, design=None) -> list[SketchCircle]
+sdk.add_hole_pattern(sk, cx_expr, cy_expr, pitch_x_expr, pitch_y_expr, dia_expr=None, design=None) -> (pts, circles)
+sdk.add_camber_arc(sk, cx_expr, cy_expr, d_in_expr, d_out_expr, theta_in_deg, theta_out_deg, r_sweep_mm, ccw_scoop=True, design=None) -> SketchArc
 sdk.finish_sketch(sketch, require_constrained=True, allow_spline_or_text=True)  # pinpoints free entities on fail
 sdk.select_profile_by_centroid(sketch, target_model_mm, max_dist_mm=None) | sdk.find_largest_profile(sk)
 
@@ -113,6 +122,9 @@ sdk.cut_constant_wall_pocket(comp, body, host_face, wall_t_expr, depth_expr, nam
 sdk.loft_profiles(comp, profiles, operation=None, is_solid=True, guide_rails=None, centerline=None, name=None)
 sdk.sweep_profile(comp, profile, path_curves, is_chained=True, operation=None, name=None)
 sdk.shell_body(comp, open_faces, thickness_expr, direction="inside", name=None)
+sdk.thicken_surface(comp, bodies_or_faces, thickness_expr, is_symmetric=True, operation="new", is_chain=True, name=None)
+sdk.combine_bodies(comp, target_body, tool_bodies, operation="join", keep_tools=False, name=None)
+sdk.remove_bodies(comp, bodies, name=None) -> list[RemoveFeature]
 sdk.apply_draft(comp, plane_or_axis, faces, angle_expr, is_tangent_chain=True, name=None)
 sdk.add_web(comp, curves, thickness_expr, target_body=None, depth_expr=None, is_symmetric=True, extend_curves=True, name=None)
 sdk.add_rib(comp, curves, thickness_expr, target_body=None, depth_expr=None, is_symmetric=True, name=None)

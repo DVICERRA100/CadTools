@@ -221,6 +221,15 @@ def lint_fusion_script(script: str, *, _allow_job_loader: bool = True) -> list:
                 return [{"line": 1, "msg": err}]
             sub_violations = lint_fusion_script(job_src, _allow_job_loader=False)
             return [{"line": v["line"], "msg": f"[{job_path}] {v['msg']}"} for v in sub_violations]
+        non_blank = sum(1 for ln in script.splitlines() if ln.strip())
+        if non_blank > 65:
+            return [{
+                "line": 1,
+                "msg": (
+                    f"Inline mutating script is {non_blank} non-blank lines (>65 cap). "
+                    "Write to `/tmp/cad_jobs/<name>.py`, patch via `StrReplace`, and invoke via the 3-line `runpy` loader."
+                ),
+            }]
 
     violations = []
     directives = _extract_comment_directives(script)

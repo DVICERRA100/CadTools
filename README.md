@@ -1,48 +1,47 @@
 # CadTools
 
-Standalone tools for mechanical design, 3D printing prep, and AI-assisted modeling in Autodesk Fusion.
+Standalone tools for mechanical design, reverse engineering, 3D printing prep, and AI-assisted modeling in **Autodesk Fusion**.
 
-Each folder is an independent project with its own setup, docs, and tests—you only need to install
-the one(s) you want.
+Each directory is an independent project with its own setup, documentation, and test suite — install only the ones you need.
+
+```mermaid
+flowchart LR
+    M["STL / OBJ / 3MF Mesh"] --> MS["mesh-to-solid/<br/>Convert prismatic meshes<br/>to exact parametric B-Rep"]
+    C["Design, edit, clean up,<br/>or audit in Cursor"] --> FA["fusion-cad-agent/<br/>Guarded AI CAD workflows<br/>+ 7-layer parity + review"]
+    MS --> F["Autodesk Fusion<br/>Parametric Assembly"]
+    FA --> F
+    F --> PP["print-prep-tools/<br/>Mirror check, isolate, paint,<br/>batch 3MF export to slicer"]
+```
+
+---
 
 ## Tools
 
-### 1. [fusion-cad-agent/](fusion-cad-agent/) — AI CAD Modeling & Review Toolkit for Cursor + Fusion MCP
-If you use Cursor with the Autodesk Fusion MCP server to build or modify CAD models, raw AI-written
-Fusion scripts tend to leave unconstrained sketches, broken timelines, accidental overlaps, or edits
-applied to the wrong open tab.
+### 1. [fusion-cad-agent/](fusion-cad-agent/) — AI CAD Modeling, Cleanup & Review Toolkit for Cursor + Fusion MCP
 
-`fusion-cad-agent` turns those failure modes into code-enforced checks:
-- **Guarded Python SDK (`cad_sdk.py`)** that replaces brittle raw Fusion API calls with verified
-  modeling helpers (sketches, extrudes, holes, fillets/chamfers, joints, clearances, multi-view
-  screenshots, and automatic parameter stress tests).
-- **Pre-execution AST guard hook (`fusion-cad-guard.py`)** that catches banned shortcuts (like
-  `DeleteFace`, `isFixed = True`, unsanctioned saves, or missing active-document checks) *before* a
-  script runs in Fusion.
-- **Read-only design auditor (`audit_design.py`)** that checks timeline health, solid interferences
-  across the assembly, sketch constraints, unused parameters, and grounding in one shot.
-- **Four dedicated skills (`fusion-cad-design`, `fusion-cad-edit`, `fusion-cad-cleanup`, and
-  `fusion-cad-review`)** so one agent can design, edit, or clean up cleanly while a separate
-  read-only agent audits clearances, wall thicknesses, and DFM before you print or machine.
+Turns brittle ad-hoc AI CAD scripting into executable engineering guardrails for **Cursor + Autodesk Fusion MCP**:
 
-- **Needs:** Autodesk Fusion, Cursor, and the Autodesk Fusion MCP server.
+- **Four dedicated Cursor workflows** — `fusion-cad-design` (greenfield parametric parts & assemblies), `fusion-cad-edit` (surgical in-place edits with mating stack-up checks and zero timeline bloat), `fusion-cad-cleanup` (dual-document re-mastering with 7-layer B-Rep XOR parity proof), and `fusion-cad-review` (independent, read-only sign-off review).
+- **Fail-closed pre-execution safety gate (`fusion-cad-guard.py`)** — blocks unsafe shortcuts (`DeleteFace`, pinned moving parts, raw unitless floats, missing document tab locks, unauthorized saves/closes, and >65-line inline scripts outside `/tmp/cad_jobs/`) *before* Fusion executes them.
+- **Guarded Python CAD engine (`cad_sdk.py` + `shape2d.py`)** — 0-DOF parametric sketch primitives on any plane, surface thicken/combine/remove for swept blades and curved shells, holes and ISO threads, automatic 360° continuous-rotor motion sweeps, live parameter stress tests, and native macOS CoreGraphics contact sheets and visual diff heatmaps.
+- **Read-only auditor (`audit_design.py`)** — checks timeline hygiene, assembly interferences, clearances, coaxial bolt alignment, and process-specific DFM rules in one pass, backed by **122** offline unit tests.
+
+- **Needs:** Autodesk Fusion, Cursor, Autodesk Fusion MCP server, and Python 3.
 - **Start here:** [fusion-cad-agent/README.md](fusion-cad-agent/README.md)
 
 ---
 
-### 2. [print-prep-tools/](print-prep-tools/) — Fusion Add-In for 3D Printing Workflows
-Built for multi-part robot and mechanism assemblies where you constantly switch between inspecting
-the full assembly and exporting just the printed parts to a slicer.
+### 2. [print-prep-tools/](print-prep-tools/) — Safe-by-Default Fusion Add-In for 3D Printing Workflows
 
-Adds a **Print Prep Tools** panel directly inside Fusion's Design workspace:
-- **Isolate Prints** — toggle visibility down to only printed bodies, then restore your exact
-  previous view state.
-- **Show Placeholders** — toggle reference/keep-out/FOV placeholder bodies on or off.
-- **Paint Prints White** — preview and apply a clean uniform appearance to printed bodies.
-- **Export Prints (3MF)** — batch-export one 3MF per unique printed body and optionally hand them
-  straight to Bambu Studio (or another slicer).
-- **Mirror Check** — read-only comparison between a left/right assembly and its mirror (body counts,
-  materials, mass, and placement).
+Built for multi-level robot and mechanism assemblies where you frequently switch between reviewing the full assembly and exporting only the 3D-printed parts to a slicer. No command ever auto-saves your design, linked source documents stay untouched unless explicitly confirmed, and visibility changes keep exact per-document rollback snapshots.
+
+Adds a **Print Prep Tools** panel inside Fusion's **Design → SOLID** toolbar:
+
+- **Isolate Prints** — toggle visibility down to printed bodies only, then restore your exact prior view state.
+- **Show Placeholders** — toggle massless reference, FOV cone, Air, and keep-out bodies on or off.
+- **Paint Prints White** — preview and apply a uniform flat appearance to printed bodies for clean inspection renders.
+- **Export Prints (3MF)** — batch-export one `.3mf` per unique printed body with optional single-launch hand-off to Bambu Studio (or another slicer).
+- **Mirror Check** — read-only comparison of an assembly against its mirrored copy (body counts, materials, appearances, per-component mass, and mirrored placement/orientation).
 
 - **Needs:** Autodesk Fusion (macOS or Windows).
 - **Start here:** [print-prep-tools/README.md](print-prep-tools/README.md)
@@ -50,26 +49,28 @@ Adds a **Print Prep Tools** panel directly inside Fusion's Design workspace:
 ---
 
 ### 3. [mesh-to-solid/](mesh-to-solid/) — Prismatic Mesh to Exact Solid Fusion Add-In
-Converts triangle meshes exported from CAD (STL/OBJ/3MF) back into real editable B-Rep solids with
-exact planes, cylinders, cones, spheres, tori, fillets, and chamfers—without turning every curved
-surface into faceted triangles.
 
-- **Needs:** Autodesk Fusion + Python 3 (for one-time setup).
-- **Start here:** [mesh-to-solid/README.md](mesh-to-solid/README.md) (see [Limits](mesh-to-solid/README.md#limits) for current scope).
+Converts triangle, quad, or n-gon meshes of prismatic CAD parts (`STL`, `OBJ`, `3MF`) back into editable B-Rep solid bodies composed of analytic planes, cylinders, cones, spheres, tori, ruled chamfer strips, and NURBS faces — instead of faceted mesh conversions:
+
+- **Dual coarse/fine segmentation pipelines** with axis regularization and surface cleanup.
+- **Parametric blend recovery** that detects fillets and chamfers and rebuilds them as editable Fusion features driven by shared user parameters (in Parametric designs), with automatic retry and fallback.
+- **Built-in accuracy reporting** measuring volume error and bidirectional surface deviation (`Mesh → Body` and `Body → Mesh`) on every run.
+
+- **Needs:** Autodesk Fusion and Python 3 (for one-time NumPy vendoring and tests).
+- **Start here:** [mesh-to-solid/README.md](mesh-to-solid/README.md) (see [Limits & Troubleshooting](mesh-to-solid/README.md#limits--troubleshooting) for current scope).
 
 ---
 
 ## Quick Comparison
 
-| Project | Type | Runs in | Tests |
-| --- | --- | --- | --- |
-| [fusion-cad-agent/](fusion-cad-agent/) | Cursor skills, Python SDK, AST hook | Cursor + Fusion MCP | `python3 -m unittest discover -s skills/fusion-cad-design/tests -v` |
-| [print-prep-tools/](print-prep-tools/) | Fusion add-in | Autodesk Fusion | `python3 -m unittest discover -s tests -v` |
-| [mesh-to-solid/](mesh-to-solid/) | Fusion add-in + Python core | Autodesk Fusion | `.venv/bin/pytest` (from `core/`) |
+| Project | Type | Runs in | Setup | Tests |
+| --- | --- | --- | --- | --- |
+| [fusion-cad-agent/](fusion-cad-agent/) | Cursor skills, Python SDK, AST guard hook | Cursor + Fusion MCP | [Setup](fusion-cad-agent/README.md#setup) | `python3 -m unittest discover -s skills/fusion-cad-design/tests -v` |
+| [print-prep-tools/](print-prep-tools/) | Fusion add-in | Autodesk Fusion | [Setup](print-prep-tools/README.md#setup) | `python3 -m unittest discover -s tests -v` |
+| [mesh-to-solid/](mesh-to-solid/) | Fusion add-in + Python fitting core | Autodesk Fusion | [Setup](mesh-to-solid/README.md#setup) | `.venv/bin/pytest` (from `core/`) |
 
 Run each project's setup and test commands from inside its own folder.
 
 ## License
 
-`mesh-to-solid` is MIT licensed ([mesh-to-solid/LICENSE](mesh-to-solid/LICENSE)). `print-prep-tools`
-and `fusion-cad-agent` do not have a license file yet.
+`mesh-to-solid` is MIT licensed ([mesh-to-solid/LICENSE](mesh-to-solid/LICENSE)). `print-prep-tools` and `fusion-cad-agent` do not have a license file yet.

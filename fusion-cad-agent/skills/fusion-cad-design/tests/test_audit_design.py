@@ -698,6 +698,22 @@ class TestAuditDesignTriageAndReporting(unittest.TestCase):
             self.assertEqual(len(viols2), 0)
             self.assertEqual(len(checks2), 2)
 
+    def test_pin_ground_state_node_does_not_trigger_overlapping_group(self):
+        occ_ent = types.SimpleNamespace(entityToken="TOK_HOUSING_OCC", objectType="adsk::fusion::Occurrence")
+        grp_part = types.SimpleNamespace(
+            name="Blower Housing",
+            count=1,
+            item=lambda k: types.SimpleNamespace(name="Blower Housing:1", entity=occ_ent),
+        )
+        grp_joints = types.SimpleNamespace(
+            name="Assembly Joints",
+            count=1,
+            item=lambda k: types.SimpleNamespace(name="Pin1", entity=occ_ent),
+        )
+        tl = types.SimpleNamespace(timelineGroups=ff.FakeCollection([grp_part, grp_joints]))
+        issues = audit_design._detect_duplicate_timeline_groups(tl)
+        self.assertEqual(issues, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1017,6 +1017,7 @@ def _draw_leaf_into_sketch(
     design,
     circle_cache: dict,
     eval_cache: Optional[Dict[str, float]] = None,
+    poly_vertex_refs: Optional[list] = None,
 ):
     gc = sk.geometricConstraints
     dims = sk.sketchDimensions
@@ -1103,6 +1104,8 @@ def _draw_leaf_into_sketch(
             prev_pt = ln.endSketchPoint
         for (xv, yv), (xm, ym), sp in zip(leaf.points, pts_mm, sk_pts):
             _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
+            if poly_vertex_refs is not None:
+                poly_vertex_refs.append((sp, xv, yv, xm, ym))
 
     elif isinstance(leaf, RoundedRect):
         # Compile natively with 4 H/V lines + 4 tangent quarter arcs preserving fx expressions!
@@ -1287,101 +1290,140 @@ def compose_sketch_profiles(
         design = sk.parentComponent.parentDesign
 
     eval_cache: Dict[str, float] = {}
+    poly_vertex_refs: list = []
     was_deferred = sk.isComputeDeferred
     sk.isComputeDeferred = True
     try:
         circle_cache: dict = {}
         for leaf in shape.iter_leaves():
-            _draw_leaf_into_sketch(sk, leaf, design, circle_cache, eval_cache=eval_cache)
+            _draw_leaf_into_sketch(
+                sk, leaf, design, circle_cache,
+                eval_cache=eval_cache, poly_vertex_refs=poly_vertex_refs,
+            )
     finally:
-        sk.isComputeDeferred = was_deferred
+        # Force compute ON before inspecting isFullyConstrained / sk.profiles even if caller
+        # nested compose_sketch_profiles inside edit_sketch(sk); restore was_deferred below.
+        sk.isComputeDeferred = False
 
-    if constrain_check and not sk.isFullyConstrained:
-        unconstrained = []
-        try:
-            import cad_sdk as _sdk
-            unconstrained = _sdk._describe_unconstrained_entities(sk)
-        except Exception:
-            pass
-        detail_str = f" Unconstrained entities (mm): {unconstrained}." if unconstrained else ""
-        raise RuntimeError(
-            f"Composed sketch '{sk.name}' is not fully constrained after compiling Shape2D.{detail_str} "
-            "Check for degenerate/coincident polygon vertices or overlapping tangent hubs."
-        )
-
-    # Pre-resolve all expressions & bitangent quads ONCE (sharing eval_cache!) before classifying profiles
-    baked = shape.bake(design=design, eval_cache=eval_cache)
-    shape_bounds = None
     try:
-        shape_bounds = baked.bounds()
-    except Exception:
-        shape_bounds = None
-    matched = adsk.core.ObjectCollection.create()
-    debug_pts = []
-    circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
-    profiles = sk.profiles
-    for pi in range(profiles.count):
-        prof = profiles.item(pi)
-        # Fast-reject profiles whose sketch-space boundingBox is disjoint from the baked Shape2D bounds
-        if shape_bounds is not None:
-            bb = getattr(prof, "boundingBox", None)
-            if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
-                sx0, sy0, sx1, sy1 = shape_bounds
-                if (
-                    bb.maxPoint.x * 10.0 < sx0 - 1e-2
-                    or bb.minPoint.x * 10.0 > sx1 + 1e-2
-                    or bb.maxPoint.y * 10.0 < sy0 - 1e-2
-                    or bb.minPoint.y * 10.0 > sy1 + 1e-2
-                ):
-                    continue
-        loops = prof.profileLoops
-        # Fast-path: single-loop pure circle -> center is strictly interior (0 stroking!)
-        if loops.count == 1:
-            lp0 = loops.item(0)
-            if lp0.profileCurves.count == 1:
-                g0 = lp0.profileCurves.item(0).geometry
-                if g0.curveType == circle_type:
-                    cc = adsk.core.Circle3D.cast(g0).center
-                    px, py = cc.x * 10.0, cc.y * 10.0
-                    debug_pts.append((round(px, 2), round(py, 2)))
-                    if baked.contains(px, py):
-                        matched.add(prof)
-                    continue
-        outer, inners = _profile_rings_mm(prof)
-        if len(outer) < 3:
-            continue
-        hint = None
-        try:
-            c = _profile_area_props(prof).centroid
-            hint = (c.x * 10.0, c.y * 10.0)
-        except Exception:
-            pass
-        px, py = find_interior_point_in_rings(outer, inners, centroid_hint=hint)
-        debug_pts.append((round(px, 2), round(py, 2)))
-        if baked.contains(px, py):
-            matched.add(prof)
+        # Post-un-defer constraint repair: if Fusion deferred-mode H/V auto-inference dropped a
+        # constraint on concave/collinear Polygon vertices, lock any still-free vertex explicitly.
+        if poly_vertex_refs and not sk.isFullyConstrained:
+            for sp, xv, yv, xm, ym in poly_vertex_refs:
+                if not getattr(sp, "isFullyConstrained", True):
+                    _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
+        if constrain_check and not sk.isFullyConstrained:
+            unconstrained = []
+            try:
+                import cad_sdk as _sdk
+                unconstrained = _sdk._describe_unconstrained_entities(sk)
+            except Exception:
+                pass
+            detail_str = f" Unconstrained entities (mm): {unconstrained}." if unconstrained else ""
+            raise RuntimeError(
+                f"Composed sketch '{sk.name}' is not fully constrained after compiling Shape2D.{detail_str} "
+                "Check for degenerate/coincident polygon vertices or overlapping tangent hubs."
+            )
 
-    if matched.count == 0:
-        raise RuntimeError(
-            f"Shape2D matched 0 profiles out of {profiles.count} in sketch '{sk.name}'. "
-            f"Sampled profile interior points (mm): {debug_pts}; shape bounds: {baked.bounds()}."
+        # Pre-resolve all expressions & bitangent quads ONCE (sharing eval_cache!) before classifying profiles
+        baked = shape.bake(design=design, eval_cache=eval_cache)
+        shape_bounds = None
+        try:
+            shape_bounds = baked.bounds()
+        except Exception:
+            shape_bounds = None
+        # prof.boundingBox is in 3D component space; only safe for direct 2D XY fast-reject when sketch plane == XY
+        sk_xf = getattr(sk, "transform", None)
+        is_xy_aligned = (
+            sk_xf is None
+            or (
+                abs(sk_xf.getCell(0, 0) - 1.0) < 1e-4
+                and abs(sk_xf.getCell(1, 1) - 1.0) < 1e-4
+                and abs(sk_xf.getCell(2, 2) - 1.0) < 1e-4
+                and abs(sk_xf.getCell(0, 3)) < 1e-6
+                and abs(sk_xf.getCell(1, 3)) < 1e-6
+            )
         )
-    return matched
+        matched = adsk.core.ObjectCollection.create()
+        debug_pts = []
+        circle_type = adsk.core.Curve3DTypes.Circle3DCurveType
+        profiles = sk.profiles
+        for pi in range(profiles.count):
+            prof = profiles.item(pi)
+            if shape_bounds is not None and is_xy_aligned:
+                bb = getattr(prof, "boundingBox", None)
+                if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
+                    sx0, sy0, sx1, sy1 = shape_bounds
+                    if (
+                        bb.maxPoint.x * 10.0 < sx0 - 1e-2
+                        or bb.minPoint.x * 10.0 > sx1 + 1e-2
+                        or bb.maxPoint.y * 10.0 < sy0 - 1e-2
+                        or bb.minPoint.y * 10.0 > sy1 + 1e-2
+                    ):
+                        continue
+            loops = prof.profileLoops
+            # Fast-path: single-loop pure circle -> center is strictly interior (0 stroking!)
+            if loops.count == 1:
+                lp0 = loops.item(0)
+                if lp0.profileCurves.count == 1:
+                    g0 = lp0.profileCurves.item(0).geometry
+                    if g0.curveType == circle_type:
+                        cc = adsk.core.Circle3D.cast(g0).center
+                        px, py = cc.x * 10.0, cc.y * 10.0
+                        debug_pts.append((round(px, 2), round(py, 2)))
+                        if baked.contains(px, py):
+                            matched.add(prof)
+                        continue
+            outer, inners = _profile_rings_mm(prof)
+            if len(outer) < 3:
+                continue
+            hint = None
+            try:
+                c = _profile_area_props(prof).centroid
+                hint = (c.x * 10.0, c.y * 10.0)
+            except Exception:
+                pass
+            px, py = find_interior_point_in_rings(outer, inners, centroid_hint=hint)
+            debug_pts.append((round(px, 2), round(py, 2)))
+            if baked.contains(px, py):
+                matched.add(prof)
+
+        if matched.count == 0:
+            raise RuntimeError(
+                f"Shape2D matched 0 profiles out of {profiles.count} in sketch '{sk.name}'. "
+                f"Sampled profile interior points (mm): {debug_pts}; shape bounds: {baked.bounds()}."
+            )
+        return matched
+    finally:
+        if was_deferred:
+            sk.isComputeDeferred = was_deferred
 
 
 def find_profile_containing(sk, x_mm: float, y_mm: float):
     """Deterministically pick the single Fusion `Profile` containing sketch point `(x_mm, y_mm)`."""
+    sk_xf = getattr(sk, "transform", None)
+    is_xy_aligned = (
+        sk_xf is None
+        or (
+            abs(sk_xf.getCell(0, 0) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(1, 1) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(2, 2) - 1.0) < 1e-4
+            and abs(sk_xf.getCell(0, 3)) < 1e-6
+            and abs(sk_xf.getCell(1, 3)) < 1e-6
+        )
+    )
     for pi in range(sk.profiles.count):
         prof = sk.profiles.item(pi)
-        bb = getattr(prof, "boundingBox", None)
-        if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
-            if (
-                x_mm < bb.minPoint.x * 10.0 - 1e-2
-                or x_mm > bb.maxPoint.x * 10.0 + 1e-2
-                or y_mm < bb.minPoint.y * 10.0 - 1e-2
-                or y_mm > bb.maxPoint.y * 10.0 + 1e-2
-            ):
-                continue
+        if is_xy_aligned:
+            bb = getattr(prof, "boundingBox", None)
+            if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
+                if (
+                    x_mm < bb.minPoint.x * 10.0 - 1e-2
+                    or x_mm > bb.maxPoint.x * 10.0 + 1e-2
+                    or y_mm < bb.minPoint.y * 10.0 - 1e-2
+                    or y_mm > bb.maxPoint.y * 10.0 + 1e-2
+                ):
+                    continue
         outer, inners = _profile_rings_mm(prof)
         if len(outer) >= 3 and point_in_polygon(x_mm, y_mm, outer) and not any(point_in_polygon(x_mm, y_mm, h) for h in inners):
             return prof

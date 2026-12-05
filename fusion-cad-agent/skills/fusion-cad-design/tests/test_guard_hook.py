@@ -379,6 +379,28 @@ class TestFusionCadGuardHook(unittest.TestCase):
                     except OSError:
                         pass
 
+    def test_inline_script_over_65_nonblank_lines_blocked_but_file_backed_allowed(self):
+        import os
+        long_body = "\n".join(f"        x_{i} = {i}" for i in range(70))
+        long_src = f"import cad_sdk as sdk\ndef run(_context: str):\n    with sdk.stage('cid'):\n{long_body}\n"
+        res_inline = _helpers.run_hook_cli(_helpers.mcp_script_payload(long_src))
+        self.assertEqual(res_inline["permission"], "deny")
+        self.assertIn("/tmp/cad_jobs/", res_inline.get("agent_message", ""))
+
+        os.makedirs("/tmp/cad_jobs", exist_ok=True)
+        long_job = "/tmp/cad_jobs/_test_long_ok.py"
+        try:
+            with open(long_job, "w", encoding="utf-8") as fh:
+                fh.write(long_src)
+            loader = f"import runpy\ndef run(_context: str):\n    runpy.run_path({long_job!r})['run'](_context)\n"
+            res_loader = _helpers.run_hook_cli(_helpers.mcp_script_payload(loader))
+            self.assertEqual(res_loader["permission"], "allow")
+        finally:
+            try:
+                os.unlink(long_job)
+            except OSError:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,7 @@ What the safety gate guarantees:
 - **Tab lock:** Every edit must lock onto the exact open Fusion document ID so switching tabs never modifies the wrong assembly.
 - **No silent saves or closes:** The agent cannot save over or close your Fusion document unless you explicitly say to save.
 - **Parametric discipline:** Raw shortcuts (copy-pasting B-Rep solids, deleting faces to patch geometry, pinning moving parts, hardcoding raw unitless floats instead of named parameters) are blocked before execution.
+- **File-backed job scripts:** Mutating scripts longer than 65 non-blank lines are blocked inline and must live in `/tmp/cad_jobs/`, so retries patch only the changed line instead of re-sending the whole script.
 - **Fail-closed:** If a script is malformed or tries to hide behind a file loader outside `/tmp/cad_jobs/`, it is rejected automatically.
 
 ---
@@ -168,8 +169,8 @@ flowchart LR
 
 Inside `skills/fusion-cad-design/scripts/`, the Python engine is split into focused modules:
 
-- **`cad_sdk.py`** — Main guarded modeling commands, tab locks, materials, holes, threads, session state, contact sheets, and sign-off bundles.
-- **`shape2d.py`** — Builds 2D sketch profiles (circles, slots, rounded rectangles, boolean cuts/unions) and compiles them into fully constrained Fusion sketches.
+- **`cad_sdk.py`** — Main guarded modeling commands: tab locks, safe multi-tab inspection, materials and appearances, 0-DOF sketch primitives, surface thicken/combine/remove for swept blades and curved shells, holes, threads, automatic 360° continuous-rotor motion sweeps, opaque root-activated contact sheets, and sign-off bundles.
+- **`shape2d.py`** — Builds 2D sketch profiles (circles, slots, rounded rectangles, polygons, boolean cuts/unions) and compiles them into fully constrained Fusion sketches on any plane (`XY`, `XZ`, `YZ`, or offset construction planes).
 - **`cad_compiler.py`** — Compiles multi-feature parts and batches with per-feature rollback checkpoints, hardware anchoring, and joint rigging.
 - **`cad_edit.py`** — Inspects mating stack-up, applies in-place parameter or timeline-node edits, and runs scoped post-edit checks.
 - **`audit_design.py`** — Read-only auditor for timeline hygiene, cross-part interferences, clearances, coaxial bolt alignment, and manufacturing DFM checks.
@@ -220,7 +221,7 @@ If you ever want to disable the safety hook temporarily without uninstalling it,
 
 ## Running the offline tests
 
-All **120** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, 2D profile math, CoreGraphics heatmap rendering, and doc-to-code signature contracts:
+All **122** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, 2D profile math, CoreGraphics heatmap rendering, and doc-to-code signature contracts:
 
 ```bash
 python3 -m unittest discover -s skills/fusion-cad-design/tests -v
