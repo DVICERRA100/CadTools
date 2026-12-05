@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union as TUnion
 
 try:
@@ -781,12 +782,34 @@ class RoundedPoly(Shape2D):
 class Loop2D(Shape2D):
     """Closed 2D profile from compact chained `['L', ...]`, `['A', ...]`, or `['C', ...]` segments."""
 
+    _SEG_ARITY = {"C": 4, "L": 5, "A": 10}
+
     def __init__(self, segments: Sequence[Sequence], anchor_params: Optional[Dict[str, Val]] = None):
         if not segments:
             raise ValueError("Loop2D requires at least one segment.")
-        self.segments = [list(s) for s in segments]
+        validated = []
+        for idx, seg in enumerate(segments):
+            if isinstance(seg, (str, bytes)) or not hasattr(seg, "__len__") or len(seg) < 1:
+                raise ValueError(
+                    f"Loop2D segment[{idx}] must be a tagged sequence like ['L', sx, sy, ex, ey], "
+                    f"['A', sx, sy, mx, my, ex, ey, cx, cy, r], or ['C', cx, cy, r]; got {seg!r}. "
+                    "Use Polygon([(x, y), ...]) for bare vertex lists."
+                )
+            tag = str(seg[0]).upper()
+            expected_len = self._SEG_ARITY.get(tag)
+            if expected_len is None:
+                raise ValueError(
+                    f"Loop2D segment[{idx}] has unsupported tag {seg[0]!r} (expected 'L', 'A', or 'C'). "
+                    "Use Polygon([(x, y), ...]) for bare vertex lists."
+                )
+            if len(seg) != expected_len:
+                raise ValueError(
+                    f"Loop2D segment[{idx}] tag '{tag}' expects {expected_len} items, got {len(seg)}: {seg!r}."
+                )
+            validated.append([tag] + list(seg[1:]))
+        self.segments = validated
         self.anchor_params = dict(anchor_params or {})
-        self._is_single_circle = len(self.segments) == 1 and str(self.segments[0][0]).upper() == "C"
+        self._is_single_circle = len(self.segments) == 1 and self.segments[0][0] == "C"
         self._cached_ring: Optional[List[Tuple[float, float]]] = None
         self._cached_bbox: Optional[Tuple[float, float, float, float]] = None
 
@@ -939,15 +962,23 @@ def render_svg(
 
 # Native Parametric Fusion Sketch Compiler + Exact Profile Selector
 
+_NUM_LITERAL_RE = re.compile(r"^\s*[+-]?\d+(?:\.\d+)?\s*(?:mm|cm|deg)?\s*$")
+
+
+def _is_symbolic_val(val: Val) -> bool:
+    """Return True only when `val` is a symbolic `fx` expression (not a pure numeric literal)."""
+    return isinstance(val, str) and not _NUM_LITERAL_RE.match(val)
+
+
 def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: float):
     """Constrain a SketchPoint to `sk.originPoint` using coincident or fx-bound H/V dimensions."""
     gc = sk.geometricConstraints
     dims = sk.sketchDimensions
     orig = sk.originPoint
-    if abs(x_mm) < 1e-4 and abs(y_mm) < 1e-4 and not isinstance(x_val, str) and not isinstance(y_val, str):
+    if abs(x_mm) < 1e-4 and abs(y_mm) < 1e-4 and not _is_symbolic_val(x_val) and not _is_symbolic_val(y_val):
         gc.addCoincident(pt, orig)
         return
-    if abs(x_mm) < 1e-4 and not isinstance(x_val, str):
+    if abs(x_mm) < 1e-4 and not _is_symbolic_val(x_val):
         try:
             gc.addVerticalPoints(pt, orig)
         except RuntimeError:
@@ -959,11 +990,12 @@ def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: floa
                 adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
                 adsk.core.Point3D.create(0.5 * x_mm * MM, (y_mm - 5.0) * MM, 0),
             )
-            d.parameter.expression = f"abs({to_expr(x_val)})" if isinstance(x_val, str) else f"{abs(x_mm):.6g} mm"
+            if _is_symbolic_val(x_val):
+                d.parameter.expression = f"abs({to_expr(x_val)})"
         except RuntimeError as exc:
             if "OVER_CONSTRAINTS" not in str(exc):
                 raise
-    if abs(y_mm) < 1e-4 and not isinstance(y_val, str):
+    if abs(y_mm) < 1e-4 and not _is_symbolic_val(y_val):
         try:
             gc.addHorizontalPoints(pt, orig)
         except RuntimeError:
@@ -975,7 +1007,8 @@ def _dim_point_to_origin(sk, pt, x_val: Val, y_val: Val, x_mm: float, y_mm: floa
                 adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
                 adsk.core.Point3D.create((x_mm + 5.0) * MM, 0.5 * y_mm * MM, 0),
             )
-            d.parameter.expression = f"abs({to_expr(y_val)})" if isinstance(y_val, str) else f"{abs(y_mm):.6g} mm"
+            if _is_symbolic_val(y_val):
+                d.parameter.expression = f"abs({to_expr(y_val)})"
         except RuntimeError as exc:
             if "OVER_CONSTRAINTS" not in str(exc):
                 raise
@@ -1003,7 +1036,8 @@ def _draw_circle_constrained(
     dd = sk.sketchDimensions.addDiameterDimension(
         c, adsk.core.Point3D.create((cx + r * 0.8) * MM, (cy + r * 0.8) * MM, 0)
     )
-    dd.parameter.expression = f"2 * ({to_expr(r_val)})" if isinstance(r_val, str) else f"{2.0 * r:.6g} mm"
+    if _is_symbolic_val(r_val):
+        dd.parameter.expression = f"2 * ({to_expr(r_val)})"
     cache[key] = c
     return c, cx, cy, r
 
@@ -1047,16 +1081,18 @@ def _draw_leaf_into_sketch(
             adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
             adsk.core.Point3D.create(cx * MM, (y0 - 4.0) * MM, 0),
         )
-        dw.parameter.expression = to_expr(leaf.w)
+        if _is_symbolic_val(leaf.w):
+            dw.parameter.expression = to_expr(leaf.w)
         dh = dims.addDistanceDimension(
             l_lft.startSketchPoint, l_lft.endSketchPoint,
             adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
             adsk.core.Point3D.create((x0 - 4.0) * MM, cy * MM, 0),
         )
-        dh.parameter.expression = to_expr(leaf.h)
-        # Anchor lower-left corner cleanly to origin (expr-bound if cx/cy/w/h are expressions)
-        x0_expr = f"({to_expr(leaf.cx)}) - ({to_expr(leaf.w)}) / 2" if (isinstance(leaf.cx, str) or isinstance(leaf.w, str)) else x0
-        y0_expr = f"({to_expr(leaf.cy)}) - ({to_expr(leaf.h)}) / 2" if (isinstance(leaf.cy, str) or isinstance(leaf.h, str)) else y0
+        if _is_symbolic_val(leaf.h):
+            dh.parameter.expression = to_expr(leaf.h)
+        # Anchor lower-left corner cleanly to origin (expr-bound only if cx/cy/w/h are symbolic)
+        x0_expr = f"({to_expr(leaf.cx)}) - ({to_expr(leaf.w)}) / 2" if (_is_symbolic_val(leaf.cx) or _is_symbolic_val(leaf.w)) else x0
+        y0_expr = f"({to_expr(leaf.cy)}) - ({to_expr(leaf.h)}) / 2" if (_is_symbolic_val(leaf.cy) or _is_symbolic_val(leaf.h)) else y0
         _dim_point_to_origin(sk, l_bot.startSketchPoint, x0_expr, y0_expr, x0, y0)
 
     elif isinstance(leaf, TangentHull):
@@ -1088,19 +1124,96 @@ def _draw_leaf_into_sketch(
             (eval_mm(xv, design=design, eval_cache=eval_cache), eval_mm(yv, design=design, eval_cache=eval_cache))
             for xv, yv in leaf.points
         ]
+        n_v = len(pts_mm)
         prev_pt = adsk.core.Point3D.create(pts_mm[0][0] * MM, pts_mm[0][1] * MM, 0)
         first_sk_pt = None
         sk_pts = []
-        for idx in range(len(pts_mm)):
-            nx, ny = pts_mm[(idx + 1) % len(pts_mm)]
-            end_arg = first_sk_pt if idx == len(pts_mm) - 1 else adsk.core.Point3D.create(nx * MM, ny * MM, 0)
+        edge_lines = []
+        for idx in range(n_v):
+            nx, ny = pts_mm[(idx + 1) % n_v]
+            end_arg = first_sk_pt if idx == n_v - 1 else adsk.core.Point3D.create(nx * MM, ny * MM, 0)
             ln = lines.addByTwoPoints(prev_pt, end_arg)
             if first_sk_pt is None:
                 first_sk_pt = ln.startSketchPoint
             sk_pts.append(ln.startSketchPoint)
+            edge_lines.append(ln)
             prev_pt = ln.endSketchPoint
-        for (xv, yv), (xm, ym), sp in zip(leaf.points, pts_mm, sk_pts):
-            _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
+
+        # Minimal-constraint Union-Find: apply H/V on axis-aligned edges so collinear vertices share ONE X or Y dim.
+        px_parent = list(range(n_v))
+        py_parent = list(range(n_v))
+
+        def _uf_find(par, a):
+            while par[a] != a:
+                par[a] = par[par[a]]
+                a = par[a]
+            return a
+
+        def _same_val_key(va, ma, vb, mb):
+            sa, sb = _is_symbolic_val(va), _is_symbolic_val(vb)
+            if sa or sb:
+                return sa and sb and to_expr(va).strip() == to_expr(vb).strip()
+            return abs(ma - mb) < 1e-4
+
+        for idx, ln in enumerate(edge_lines):
+            j = (idx + 1) % n_v
+            xa, ya = pts_mm[idx]
+            xb, yb = pts_mm[j]
+            xva, yva = leaf.points[idx]
+            xvb, yvb = leaf.points[j]
+            if abs(xa - xb) < 1e-4 and abs(ya - yb) >= 1e-4 and _same_val_key(xva, xa, xvb, xb):
+                ra, rb = _uf_find(px_parent, idx), _uf_find(px_parent, j)
+                if ra != rb:
+                    try:
+                        gc.addVertical(ln)
+                        px_parent[rb] = ra
+                    except Exception:
+                        pass
+            elif abs(ya - yb) < 1e-4 and abs(xa - xb) >= 1e-4 and _same_val_key(yva, ya, yvb, yb):
+                ra, rb = _uf_find(py_parent, idx), _uf_find(py_parent, j)
+                if ra != rb:
+                    try:
+                        gc.addHorizontal(ln)
+                        py_parent[rb] = ra
+                    except Exception:
+                        pass
+
+        origin_pt = sk.originPoint
+        pinned_x_roots = set()
+        pinned_y_roots = set()
+        for idx, ((xv, yv), (xm, ym), sp) in enumerate(zip(leaf.points, pts_mm, sk_pts)):
+            rx = _uf_find(px_parent, idx)
+            ry = _uf_find(py_parent, idx)
+            need_x = rx not in pinned_x_roots
+            need_y = ry not in pinned_y_roots
+            if need_x and need_y:
+                _dim_point_to_origin(sk, sp, xv, yv, xm, ym)
+                pinned_x_roots.add(rx)
+                pinned_y_roots.add(ry)
+            elif need_x:
+                if abs(xm) < 1e-4 and not _is_symbolic_val(xv):
+                    gc.addVerticalPoints(origin_pt, sp)
+                else:
+                    dx = dims.addDistanceDimension(
+                        origin_pt, sp,
+                        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                        adsk.core.Point3D.create(0.5 * xm * MM, (ym - 3.0) * MM, 0),
+                    )
+                    if _is_symbolic_val(xv):
+                        dx.parameter.expression = f"abs({to_expr(xv)})"
+                pinned_x_roots.add(rx)
+            elif need_y:
+                if abs(ym) < 1e-4 and not _is_symbolic_val(yv):
+                    gc.addHorizontalPoints(origin_pt, sp)
+                else:
+                    dy = dims.addDistanceDimension(
+                        origin_pt, sp,
+                        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                        adsk.core.Point3D.create((xm - 3.0) * MM, 0.5 * ym * MM, 0),
+                    )
+                    if _is_symbolic_val(yv):
+                        dy.parameter.expression = f"abs({to_expr(yv)})"
+                pinned_y_roots.add(ry)
             if poly_vertex_refs is not None:
                 poly_vertex_refs.append((sp, xv, yv, xm, ym))
 
@@ -1137,11 +1250,14 @@ def _draw_leaf_into_sketch(
         for ar in (a_tr, a_tl, a_bl):
             gc.addEqual(a_br, ar)
         dr = dims.addRadialDimension(a_br, adsk.core.Point3D.create((x1 + 2.0) * MM, (y0 - 2.0) * MM, 0))
-        dr.parameter.expression = to_expr(leaf.r)
+        if _is_symbolic_val(leaf.r):
+            dr.parameter.expression = to_expr(leaf.r)
         dw = dims.addDistanceDimension(l_lft, l_rgt, adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation, adsk.core.Point3D.create(cx_mm * MM, (y1 + 5.0) * MM, 0))
-        dw.parameter.expression = to_expr(leaf.w)
+        if _is_symbolic_val(leaf.w):
+            dw.parameter.expression = to_expr(leaf.w)
         dh = dims.addDistanceDimension(l_bot, l_top, adsk.fusion.DimensionOrientations.VerticalDimensionOrientation, adsk.core.Point3D.create((x1 + 5.0) * MM, cy_mm * MM, 0))
-        dh.parameter.expression = to_expr(leaf.h)
+        if _is_symbolic_val(leaf.h):
+            dh.parameter.expression = to_expr(leaf.h)
         # Anchor center via midpoint construction line
         c_diag = lines.addByTwoPoints(a_bl.centerSketchPoint, a_tr.centerSketchPoint)
         c_diag.isConstruction = True
@@ -1171,6 +1287,10 @@ def _draw_leaf_into_sketch(
 
         first_sk_pt = None
         prev_sk_pt = None
+        loop_verts: List[Tuple[Any, float, float]] = []
+        loop_hv_edges: List[Tuple[int, int, Any, str]] = []
+        arc_centers: List[Tuple[Any, float, float]] = []
+
         for idx, seg in enumerate(segs):
             is_last = (idx == len(segs) - 1)
             kind = seg[0]
@@ -1181,9 +1301,17 @@ def _draw_leaf_into_sketch(
                 ln = lines.addByTwoPoints(p_start, p_end)
                 if first_sk_pt is None:
                     first_sk_pt = ln.startSketchPoint
-                    _dim_point_to_origin(sk, ln.startSketchPoint, sx, sy, sx, sy)
+                    loop_verts.append((ln.startSketchPoint, sx, sy))
+                i_start = len(loop_verts) - 1
                 if not is_last:
-                    _dim_point_to_origin(sk, ln.endSketchPoint, ex, ey, ex, ey)
+                    loop_verts.append((ln.endSketchPoint, ex, ey))
+                    i_end = len(loop_verts) - 1
+                else:
+                    i_end = 0
+                if abs(sx - ex) < 1e-4 and abs(sy - ey) >= 1e-4:
+                    loop_hv_edges.append((i_start, i_end, ln, "V"))
+                elif abs(sy - ey) < 1e-4 and abs(sx - ex) >= 1e-4:
+                    loop_hv_edges.append((i_start, i_end, ln, "H"))
                 prev_sk_pt = ln.endSketchPoint
             elif kind == "A":
                 sx, sy, mx, my, ex, ey, cx, cy, r = seg[1:10]
@@ -1196,12 +1324,78 @@ def _draw_leaf_into_sketch(
                 arc_end_pt = _pick_endpoint(arc, ex, ey)
                 if first_sk_pt is None:
                     first_sk_pt = arc_start_pt
-                    _dim_point_to_origin(sk, arc_start_pt, sx, sy, sx, sy)
+                    loop_verts.append((arc_start_pt, sx, sy))
                 if not is_last:
-                    _dim_point_to_origin(sk, arc_end_pt, ex, ey, ex, ey)
-                # Pin arc center explicitly so arc has zero reflection ambiguity
-                _dim_point_to_origin(sk, arc.centerSketchPoint, cx, cy, cx, cy)
+                    loop_verts.append((arc_end_pt, ex, ey))
+                arc_centers.append((arc.centerSketchPoint, cx, cy))
                 prev_sk_pt = arc_end_pt
+
+        # Minimal-constraint Union-Find over axis-aligned Loop2D 'L' segments (cuts model params ~2-3x & avoids over-constraints).
+        n_lv = len(loop_verts)
+        lx_parent = list(range(n_lv))
+        ly_parent = list(range(n_lv))
+
+        def _luf_find(par, a):
+            while par[a] != a:
+                par[a] = par[par[a]]
+                a = par[a]
+            return a
+
+        for ia, ib, ln, hv in loop_hv_edges:
+            if hv == "V":
+                ra, rb = _luf_find(lx_parent, ia), _luf_find(lx_parent, ib)
+                if ra != rb:
+                    try:
+                        gc.addVertical(ln)
+                        lx_parent[rb] = ra
+                    except Exception:
+                        pass
+            elif hv == "H":
+                ra, rb = _luf_find(ly_parent, ia), _luf_find(ly_parent, ib)
+                if ra != rb:
+                    try:
+                        gc.addHorizontal(ln)
+                        ly_parent[rb] = ra
+                    except Exception:
+                        pass
+
+        origin_pt = sk.originPoint
+        pinned_lx = set()
+        pinned_ly = set()
+        for idx_v, (sp, xm, ym) in enumerate(loop_verts):
+            rx = _luf_find(lx_parent, idx_v)
+            ry = _luf_find(ly_parent, idx_v)
+            need_x = rx not in pinned_lx
+            need_y = ry not in pinned_ly
+            if need_x and need_y:
+                _dim_point_to_origin(sk, sp, xm, ym, xm, ym)
+                pinned_lx.add(rx)
+                pinned_ly.add(ry)
+            elif need_x:
+                if abs(xm) < 1e-4:
+                    gc.addVerticalPoints(origin_pt, sp)
+                else:
+                    dims.addDistanceDimension(
+                        origin_pt, sp,
+                        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                        adsk.core.Point3D.create(0.5 * xm * MM, (ym - 3.0) * MM, 0),
+                    )
+                pinned_lx.add(rx)
+            elif need_y:
+                if abs(ym) < 1e-4:
+                    gc.addHorizontalPoints(origin_pt, sp)
+                else:
+                    dims.addDistanceDimension(
+                        origin_pt, sp,
+                        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                        adsk.core.Point3D.create((xm - 3.0) * MM, 0.5 * ym * MM, 0),
+                    )
+                pinned_ly.add(ry)
+            if poly_vertex_refs is not None:
+                poly_vertex_refs.append((sp, xm, ym, xm, ym))
+
+        for cpt, cx, cy in arc_centers:
+            _dim_point_to_origin(sk, cpt, cx, cy, cx, cy)
 
 
 def _profile_rings_mm(prof) -> Tuple[List[Tuple[float, float]], List[List[Tuple[float, float]]]]:

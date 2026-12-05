@@ -21,6 +21,7 @@ from cad_blueprint import (
 from _geom_math import (
     compute_clean_fingerprint_from_records as _compute_clean_fingerprint_from_records,
     is_cots_occ as _is_cots_occ,
+    is_ref_or_placeholder as _is_ref_or_placeholder,
     matrix_pose_delta as _matrix_delta,
     restore_ui_glyphs as _restore_ui_glyphs,
     suppress_ui_glyphs as _suppress_ui_glyphs,
@@ -722,7 +723,8 @@ def _collect_live_custom_and_cots(
         b = root.bRepBodies.item(bi)
         if not b.isSolid:
             continue
-        is_ref = bool(REF_PREFIX_RE.match(b.name or ""))
+        bmat = getattr(getattr(b, "material", None), "name", None)
+        is_ref = _is_ref_or_placeholder(b.name or "", "", bmat)
         vis = bool(b.isVisible)
         is_orphan = (not vis) and (not is_ref)
         rec = _extract_live_body_record(
@@ -759,7 +761,8 @@ def _collect_live_custom_and_cots(
             b = occ.bRepBodies.item(bi)
             if not b.isSolid:
                 continue
-            is_ref = bool(REF_PREFIX_RE.match(b.name or "")) or bool(REF_PREFIX_RE.match(comp.name or ""))
+            bmat = getattr(getattr(b, "material", None), "name", None)
+            is_ref = _is_ref_or_placeholder(b.name or "", comp.name or "", bmat)
             vis = occ_vis and bool(b.isVisible)
             is_orphan = (not vis) and (not is_ref)
             phys_ov = _phys_for_occ_body(occ, comp, b, occ_mat) if (include_phys and not is_orphan) else None
@@ -2430,8 +2433,8 @@ def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
     def _fits() -> bool:
         return _json_compact_bytes(digest) <= budget
 
-    # Stage 1: Trim secondary cylinder lists, sloped planes, process hints, and interfaces
-    for cyl_key in ("primary_cylinders", "non_primary_cylinders"):
+    # Stage 1: Trim secondary cylinder lists, compile hints, sloped planes, process hints, and interfaces
+    for cyl_key in ("primary_cylinders", "non_primary_cylinders", "extrude_clusters", "hole_ops"):
         val = digest.get(cyl_key)
         if isinstance(val, list) and len(val) > 0:
             orig_len = len(bp.get(cyl_key) or val)
@@ -2542,6 +2545,8 @@ def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
         "primary_cylinders",
         "non_primary_cylinders",
         "process_hints",
+        "extrude_clusters",
+        "hole_ops",
         "svg_path",
     ):
         if _fits():
@@ -2978,6 +2983,42 @@ def extract_forensic_packet(
             glyph_report=dirty_glyphs,
         )
 
+    part_feature_counts = {}
+    try:
+        _r = design.rootComponent
+        _seen_pfc = set()
+
+        def _walk_pfc(occs):
+            if occs is None:
+                return
+            for oi in range(occs.count):
+                oc = occs.item(oi)
+                if _is_cots_occ(oc):
+                    continue
+                c = getattr(oc, "component", None)
+                if c is not None and c is not _r:
+                    cid = getattr(c, "entityToken", None) or id(c)
+                    if cid not in _seen_pfc:
+                        _seen_pfc.add(cid)
+                        feats = getattr(c, "features", None)
+                        if feats is not None:
+                            # Skip imported STEP/BaseFeature dirty components (dirty_n=1 is not a parametric budget!)
+                            bfs = getattr(feats, "baseFeatures", None)
+                            if bfs is None or int(getattr(bfs, "count", 0) or 0) == 0:
+                                cnt = int(feats.count)
+                                for ex_attr in ("holeFeatures", "mirrorFeatures"):
+                                    ec = getattr(feats, ex_attr, None)
+                                    if ec is not None:
+                                        cnt -= int(getattr(ec, "count", 0) or 0)
+                                part_feature_counts[c.name] = max(0, cnt)
+                kids = getattr(oc, "childOccurrences", None)
+                if kids is not None and getattr(kids, "count", 0) > 0:
+                    _walk_pfc(kids)
+
+        _walk_pfc(getattr(_r, "occurrences", None))
+    except Exception:
+        pass
+
     packet = {
         "schema_version": "1.2",
         "meta": {
@@ -2991,6 +3032,7 @@ def extract_forensic_packet(
         },
         "triage": triage,
         "smt_path": smt_path,
+        "part_feature_counts": part_feature_counts,
         "feature_recipes": feature_recipes,
         "part_blueprints": part_blueprints,
         "shared_bbox_cm": shared_bbox_cm,
@@ -3044,14 +3086,28 @@ def extract_forensic_packet(
     }
 
 
+_PACKET_CACHE: Dict[str, Tuple[int, dict]] = {}
+
+
 def _load_packet(packet_or_path) -> dict:
     if isinstance(packet_or_path, dict):
         return packet_or_path
     path = str(packet_or_path)
     if os.path.isdir(path):
         path = os.path.join(path, "spec_packet.json")
-    with open(path, "r", encoding="utf-8") as fh:
-        return json.load(fh)
+    apath = os.path.abspath(path)
+    try:
+        mtime_ns = os.stat(apath).st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    cached = _PACKET_CACHE.get(apath)
+    if cached is not None and cached[0] == mtime_ns and mtime_ns >= 0:
+        return cached[1]
+    with open(apath, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if mtime_ns >= 0:
+        _PACKET_CACHE[apath] = (mtime_ns, data)
+    return data
 
 
 def _match_old_to_new_bodies(old_recs: List[dict], new_recs: List[dict]) -> Tuple[List[dict], List[dict], List[dict]]:
@@ -3279,7 +3335,7 @@ def _compare_body_group_xor(
     sliver_pct = (sliver_total_mm3 / max(float(old_vol_mm3), 1e-6)) * 100.0
 
     hausdorff_skipped = False
-    if parity_method == "xor_exact" and not always_hausdorff and missing_vol_mm3 == 0.0 and extra_vol_mm3 == 0.0:
+    if parity_method == "xor_exact" and not always_hausdorff and (missing_vol_mm3 + extra_vol_mm3) <= 1e-3:
         hausdorff_mm = 0.0
         hausdorff_skipped = True
     elif parity_method == "xor_exact" and not always_hausdorff and unwaived_fails:
@@ -3924,7 +3980,8 @@ def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
     def _try_body(b, comp_name: str, full_path: str, occ_vis: bool):
         if not b.isSolid:
             return
-        is_ref = bool(REF_PREFIX_RE.match(b.name or "")) or bool(REF_PREFIX_RE.match(comp_name or ""))
+        bmat = getattr(getattr(b, "material", None), "name", None)
+        is_ref = _is_ref_or_placeholder(b.name or "", comp_name or "", bmat)
         vis = occ_vis and bool(b.isVisible)
         if not vis and not is_ref:
             return
@@ -3971,6 +4028,7 @@ def verify_part_parity(
     check_neighbors: bool = True,
     check_dfm: bool = True,
     check_coaxial: bool = True,
+    check_hygiene: bool = True,
     approved_material_changes: Optional[Sequence[str]] = None,
 ) -> dict:
     """Shift-left atomic per-part parity gate (XOR, sketches/features, material, threads, neighbors, DFM, coaxial)."""
@@ -4285,6 +4343,25 @@ def verify_part_parity(
         except Exception as exc:
             warnings.append(f"check_coaxial failed: {exc}")
 
+    # 8. Timeline & modeling hygiene gate (global orphans/expanded groups + per-part consolidation/holes/planes/mirrors)
+    timeline_hygiene = None
+    if check_hygiene:
+        try:
+            hyg_full = _ad.audit_timeline_hygiene(
+                clean_design,
+                part_names=target_comp_names,
+                packet=packet,
+                check_global=True,
+            )
+            if hyg_full.get("verdict") != "PASS":
+                reasons.extend(hyg_full.get("reasons", []))
+                timeline_hygiene = hyg_full
+            else:
+                timeline_hygiene = {"verdict": "PASS"}
+        except Exception as exc:
+            reasons.append(f"TIMELINE_HYGIENE_ERROR: {exc}")
+            timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
+
     return {
         "verdict": "PASS" if not reasons else "FAIL",
         "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -4314,6 +4391,7 @@ def verify_part_parity(
         "neighbor_interferences": neighbor_interferences[:10],
         "dfm_findings": dfm_findings[:10],
         "coaxial_misalignments": coaxial_misalignments[:10],
+        "timeline_hygiene": timeline_hygiene,
         "reasons": reasons,
         "warnings": warnings,
         "defects": failing_defects,

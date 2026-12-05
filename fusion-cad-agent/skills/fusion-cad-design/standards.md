@@ -60,4 +60,4 @@ If unstated, infer from refs (inserts/`0.2–0.4 mm` clr/`45°` ramps→FDM; too
 - **1D Stack-Up:** Parametric formulas (`clevis_gap = t_center + 2*t_flange + clr_axial`). For `N >= 3` stacked FDM parts (`±0.15 mm`/ea), add compliance (wave washer/shim/single-part datum).
 - **Hybrid Interfaces:** Size cross-process fits for looser process; datum on most accurate part.
 - **Kinematics/Toggle:** If transmission angle `μ < 25°`, add compliant stop (`TPU 95A` bumper) before dead-center/collision; verify 5 poses (`0/25/50/75/100%`).
-- **Keep-Outs:** `KEEP_OUT_*` for mated connectors (XT30/JST), unplug pull (`+8–15 mm`), cable bend `>= 5×` OD, strain-relief anchors, and hot motor/FET vs polymer HDT.
+- **Keep-Outs:** Model `KEEP_OUT_*` / `NO GO` / `CUTAWAY` / `FOV` (or `Air`-material) volumes for connectors, unplug pull (`+8–15 mm`), cable bend `>= 5×` OD, antennas, and hot motor/FET zones (`audit_design.py` enforces intrusions even when hidden).

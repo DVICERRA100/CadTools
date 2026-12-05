@@ -3,9 +3,27 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, List, Optional, Sequence, Tuple
 
 MM = 0.1  # Fusion internal unit is cm (1 mm = 0.1 cm)
+REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
+KEEP_OUT_RE = re.compile(r"(?:^KEEP_OUT_|keep[\s_-]*out|no[\s_-]*go|cutaway|(?<![A-Za-z0-9])fov(?![A-Za-z0-9]))", re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"(?:^(?:REF_|ENV_|SRF_)|(?<![A-Za-z0-9])placeholder(?![A-Za-z0-9]))", re.IGNORECASE)
+
+
+def is_keepout_entity(name: str = "", comp_name: str = "") -> bool:
+    """True for keep-out / no-go / cutaway / FOV volumes (enforced even when hidden)."""
+    return bool(KEEP_OUT_RE.search(name or "") or KEEP_OUT_RE.search(comp_name or ""))
+
+
+def is_ref_or_placeholder(name: str = "", comp_name: str = "", material_name: Optional[str] = None) -> bool:
+    """True for keep-out, reference, placeholder, or Air-material helper volumes (exempt from physical-solid checks)."""
+    if is_keepout_entity(name, comp_name):
+        return True
+    if PLACEHOLDER_RE.search(name or "") or PLACEHOLDER_RE.search(comp_name or ""):
+        return True
+    return str(material_name or "").strip().lower() == "air"
 
 _UI_GLYPH_ATTRS = (
     "isJointsFolderLightBulbOn",
@@ -171,13 +189,28 @@ def walk_custom_occs(root, *, is_cots_fn=None):
             for item in coll:
                 yield item
 
-    seen_ids = set()
+    seen_keys = set()
+
+    def _occ_key(occ):
+        try:
+            tok = getattr(occ, "entityToken", None)
+            if tok:
+                return ("tok", str(tok))
+        except Exception:
+            pass
+        try:
+            fp = getattr(occ, "fullPathName", None)
+            if fp:
+                return ("fp", str(fp))
+        except Exception:
+            pass
+        return ("id", id(occ))
 
     def _walk(occ, depth: int):
-        oid = id(occ)
-        if oid in seen_ids:
+        okey = _occ_key(occ)
+        if okey in seen_keys:
             return
-        seen_ids.add(oid)
+        seen_keys.add(okey)
         try:
             if bool(getattr(occ, "isReferencedComponent", False)):
                 return
@@ -351,8 +384,7 @@ def compute_clean_fingerprint_from_records(
         raw_name = r.get("name") or r.get("body_name")
         if not raw_name and r.get("path"):
             raw_name = str(r["path"]).rsplit("/", 1)[-1]
-        bname = str(raw_name or "").upper()
-        if bname.startswith(("REF_", "KEEP_OUT_", "ENV_", "SRF_")):
+        if is_ref_or_placeholder(str(raw_name or ""), str(r.get("comp") or ""), r.get("material")):
             continue
         filtered.append(r)
         v = r.get("volume_mm3")

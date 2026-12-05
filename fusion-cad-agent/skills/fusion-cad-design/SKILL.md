@@ -38,7 +38,7 @@ Forward-only, wide & shallow—zero zig-zagging, zero `Position Snapshot`s. Name
 
 - **Parent Stability:** Anchor functional datums/bores/bolts to **Level 0/1 parents** (Origin, `SK_MASTER_*`, grounded COTS faces, un-blended primary faces). Projecting a Tier-1 macro silhouette (`R10–20`/`45°` ramp) and offsetting `-wall_t` is allowed ONLY for leaf constant-wall relief pockets; never host functional sketches on blended/shelled faces.
 - **Hardware Ownership:** Permanent hardware (inserts, PEMs, pressed bushings/bearings, dowels) lives **inside host component**; removable cross-part fasteners live at **assembly root** (`Assembly Fasteners`).
-- **Mandatory Grouping:** Collapse all new/modified features via `sdk.safe_group_timeline(..., collapse=True)` before Stage 5 (`audit_design.py` fails `ungrouped_timeline` at `>= 6` leaves); keep `Assembly Joints`/`Assembly Fasteners` last.
+- **Mandatory Grouping & Timeline Hygiene (Fail-Closed on Every Part):** Collapse all groups via `sdk.safe_group_timeline(..., collapse=True)`. `verify_part_gate()` & `audit_design.audit()` both run `audit_timeline_hygiene()` and FAIL on expanded groups, global orphans, coplanar duplicate sketch+extrudes, extruded circular fastener/CB holes (use `HoleFeature`), duplicate/excess local `ConstructionPlane`s (`>3`, prefer `Master Datums`/`BRepFace`/`start_offset_expr`), asymmetric mirror duplicates (use `MirrorFeature`), and single-body cutter `CombineFeature` hacks; keep `Assembly Joints`/`Assembly Fasteners` last.
 
 ## 3. Process-Indexed Feature & Blend Order
 

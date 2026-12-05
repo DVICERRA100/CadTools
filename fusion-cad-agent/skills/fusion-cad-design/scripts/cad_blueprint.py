@@ -416,8 +416,93 @@ def attribute_xor_defects_to_blueprint(defects: Sequence[dict], bp: Optional[dic
     return out
 
 
+def _build_compile_hints(slices_2d: List[dict], hole_stacks: Sequence[dict]) -> Tuple[List[dict], List[dict]]:
+    """Pre-cluster coplanar slice loops (+ symmetric mirror pairs) and compile-ready hole op groups."""
+    extrude_clusters: List[dict] = []
+    for sl in slices_2d:
+        coord = sl.get("coord_mm")
+        gap = sl.get("gap_mm")
+        inner_loops = []
+        for fc in sl.get("faces", []):
+            for lp in fc.get("loops", []):
+                if lp.get("outer") is False and lp.get("loops_2d"):
+                    inner_loops.extend(lp["loops_2d"])
+        mirror_pairs = 0
+        if len(inner_loops) >= 2:
+            # Count loops whose 2D centroid mirrors cleanly across u=0
+            ctrs = []
+            for segs in inner_loops:
+                xs, ys = [], []
+                for s in segs:
+                    if s[0] == "L":
+                        xs.extend((s[1], s[3]))
+                        ys.extend((s[2], s[4]))
+                    elif s[0] == "C":
+                        xs.append(s[1])
+                        ys.append(s[2])
+                    elif s[0] == "A":
+                        xs.extend((s[1], s[5]))
+                        ys.extend((s[2], s[6]))
+                if xs:
+                    ctrs.append((sum(xs) / len(xs), sum(ys) / len(ys)))
+            used_u = set()
+            used_v = set()
+            v_mirror_pairs = 0
+            for i in range(len(ctrs)):
+                for j in range(i + 1, len(ctrs)):
+                    if i not in used_u and j not in used_u:
+                        if abs(ctrs[i][0]) >= 2.0 and abs(ctrs[i][0] + ctrs[j][0]) <= 0.25 and abs(ctrs[i][1] - ctrs[j][1]) <= 0.25:
+                            used_u.add(i)
+                            used_u.add(j)
+                            mirror_pairs += 1
+                    if i not in used_v and j not in used_v:
+                        if abs(ctrs[i][1]) >= 2.0 and abs(ctrs[i][1] + ctrs[j][1]) <= 0.25 and abs(ctrs[i][0] - ctrs[j][0]) <= 0.25:
+                            used_v.add(i)
+                            used_v.add(j)
+                            v_mirror_pairs += 1
+        else:
+            v_mirror_pairs = 0
+        if len(inner_loops) >= 2 or mirror_pairs > 0 or v_mirror_pairs > 0:
+            extrude_clusters.append({
+                "coord_mm": coord,
+                "gap_mm": gap,
+                "coplanar_inner_loops": len(inner_loops),
+                "u_mirror_pairs": mirror_pairs,
+                "v_mirror_pairs": v_mirror_pairs,
+                "hint": "Consolidate all coplanar same-depth inner loops into ONE sketch+cut (or mirror symmetric pair).",
+            })
+
+    hole_groups: Dict[Tuple, dict] = {}
+    for h in hole_stacks or []:
+        ax = tuple(round(float(v), 2) for v in (h.get("axis") or (0, 0, 1))[:3])
+        thru_d = round(float(h.get("thru_d_mm") or 0.0), 3)
+        cb_d = round(float(h.get("cb_d_mm") or 0.0), 3) if h.get("cb_d_mm") else None
+        cb_dep = round(float(h.get("cb_depth_mm") or 0.0), 3) if h.get("cb_depth_mm") else None
+        th = h.get("thread") or {}
+        desig = th.get("designation") if isinstance(th, dict) else None
+        op_kind = "tapped_holes" if desig else ("counterbored_holes" if cb_d else "holes")
+        key = (op_kind, ax, thru_d, cb_d, cb_dep, desig)
+        grp = hole_groups.setdefault(key, {
+            "op": op_kind,
+            "axis": list(ax),
+            "dia_mm": thru_d,
+            "cb_dia_mm": cb_d,
+            "cb_depth_mm": cb_dep,
+            "designation": desig,
+            "origins_mm": [],
+        })
+        if h.get("origin_mm"):
+            grp["origins_mm"].append([round(float(v), 3) for v in h["origin_mm"][:3]])
+
+    hole_ops = [
+        {k: v for k, v in g.items() if v is not None}
+        for g in list(hole_groups.values())[:12]
+    ]
+    return extrude_clusters[:8], hole_ops
+
+
 def build_compact_blueprint_digest(bp: dict) -> dict:
-    """Build compact 1-screen Part Blueprint digest with chained 2D `(u, v)` slice loops."""
+    """Build compact 1-screen Part Blueprint digest with chained 2D `(u, v)` slice loops and compile hints."""
     frame = bp.get("frame") or {}
     sloped = bp.get("sloped_planes", {})
     if isinstance(sloped, list):
@@ -446,6 +531,9 @@ def build_compact_blueprint_digest(bp: dict) -> dict:
             "faces": faces_out,
         })
 
+    hole_stacks = bp.get("hole_stacks", [])[:24]
+    extrude_clusters, hole_ops = _build_compile_hints(slices_2d, hole_stacks)
+
     return {
         "component": bp.get("component"),
         "key": bp.get("key"),
@@ -460,7 +548,9 @@ def build_compact_blueprint_digest(bp: dict) -> dict:
         "process_hints": bp.get("process_hints", []),
         "revolve_profile": bp.get("revolve_profile"),
         "planar_levels": bp.get("planar_levels", [])[:20],
-        "hole_stacks": bp.get("hole_stacks", [])[:24],
+        "hole_stacks": hole_stacks,
+        "hole_ops": hole_ops,
+        "extrude_clusters": extrude_clusters,
         "interfaces": bp.get("interfaces"),
         "sloped_planes": {
             "draft_wall": sloped.get("draft_wall", [])[:8],
@@ -473,3 +563,195 @@ def build_compact_blueprint_digest(bp: dict) -> dict:
         "svg_path": bp.get("svg_path"),
         "blueprint_path": bp.get("blueprint_path"),
     }
+
+
+# Fusion origin construction plane local basis: (plane_name, sketch_x_world, sketch_y_world, sketch_n_world)
+_ORIGIN_PLANE_BASES = (
+    ("xy", (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    ("xz", (1.0, 0.0, 0.0), (0.0, 0.0, -1.0), (0.0, 1.0, 0.0)),
+    ("yz", (0.0, 0.0, -1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)),
+)
+
+
+def _match_origin_plane(normal_xyz: Sequence[float]) -> Optional[Tuple[str, Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float], float]]:
+    """Match a world normal vector to Fusion's `'xy'|'xz'|'yz'` origin plane; returns `(plane, sx, sy, sn, sign)`."""
+    nx, ny, nz = float(normal_xyz[0]), float(normal_xyz[1]), float(normal_xyz[2])
+    mag = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if mag < 1e-9:
+        return None
+    ux, uy, uz = nx / mag, ny / mag, nz / mag
+    for pname, sx, sy, sn in _ORIGIN_PLANE_BASES:
+        dot = ux * sn[0] + uy * sn[1] + uz * sn[2]
+        if abs(dot) >= 0.999:
+            return (pname, sx, sy, sn, 1.0 if dot >= 0.0 else -1.0)
+    return None
+
+
+def _map_loop2d_to_origin_plane(
+    segs: Sequence[Sequence],
+    frame: dict,
+    sx: Tuple[float, float, float],
+    sy: Tuple[float, float, float],
+) -> List[list]:
+    """Transform chained 2D `(u, v)` blueprint segments into Fusion origin-plane `(sketch_x, sketch_y)` mm coordinates."""
+    u_ax = frame.get("u_axis") or (1.0, 0.0, 0.0)
+    v_ax = frame.get("v_axis") or (0.0, 1.0, 0.0)
+    ux_x = u_ax[0] * sx[0] + u_ax[1] * sx[1] + u_ax[2] * sx[2]
+    vx_x = v_ax[0] * sx[0] + v_ax[1] * sx[1] + v_ax[2] * sx[2]
+    ux_y = u_ax[0] * sy[0] + u_ax[1] * sy[1] + u_ax[2] * sy[2]
+    vx_y = v_ax[0] * sy[0] + v_ax[1] * sy[1] + v_ax[2] * sy[2]
+
+    def _pt(u: float, v: float) -> Tuple[float, float]:
+        return (round(u * ux_x + v * vx_x, 4), round(u * ux_y + v * vx_y, 4))
+
+    out = []
+    for s in segs:
+        if not s or s[0] == "...":
+            continue
+        tag = str(s[0]).upper()
+        if tag == "C" and len(s) == 4:
+            x, y = _pt(float(s[1]), float(s[2]))
+            out.append(["C", x, y, round(float(s[3]), 4)])
+        elif tag == "L" and len(s) == 5:
+            x0, y0 = _pt(float(s[1]), float(s[2]))
+            x1, y1 = _pt(float(s[3]), float(s[4]))
+            out.append(["L", x0, y0, x1, y1])
+        elif tag == "A" and len(s) == 10:
+            x0, y0 = _pt(float(s[1]), float(s[2]))
+            xm, ym = _pt(float(s[3]), float(s[4]))
+            x1, y1 = _pt(float(s[5]), float(s[6]))
+            xc, yc = _pt(float(s[7]), float(s[8]))
+            out.append(["A", x0, y0, xm, ym, x1, y1, xc, yc, round(float(s[9]), 4)])
+    return out
+
+
+def spec_from_digest(
+    digest_or_path,
+    *,
+    name: Optional[str] = None,
+    material: Optional[str] = None,
+    include_holes: bool = True,
+) -> dict:
+    """Build a ready-to-compile `compile_part()` spec skeleton directly from a `digest.json` (zero manual coordinate transforms)."""
+    import json
+    import shape2d as s2d
+
+    if isinstance(digest_or_path, str):
+        with open(digest_or_path, "r", encoding="utf-8") as fh:
+            digest = json.load(fh)
+    else:
+        digest = dict(digest_or_path or {})
+
+    part_name = str(name or digest.get("component") or "Part")
+    mat = material if material is not None else digest.get("material")
+    frame = digest.get("frame") or {}
+    w_ax = frame.get("w_axis") or (0.0, 0.0, 1.0)
+    plane_match = _match_origin_plane(w_ax)
+    bbox = digest.get("bbox_mm")
+    ops: List[dict] = []
+
+    if plane_match is not None:
+        pname, sx, sy, sn, w_sign = plane_match
+        slices = digest.get("slices") or []
+        best_slice = None
+        best_area = -1.0
+        for sl in slices:
+            for fc in sl.get("faces") or []:
+                area = float(fc.get("area_mm2") or 0.0)
+                if area > best_area and any(lp.get("outer") and lp.get("loops_2d") for lp in fc.get("loops") or []):
+                    best_area = area
+                    best_slice = (sl, fc)
+
+        if best_slice is not None and isinstance(bbox, (list, tuple)) and len(bbox) == 6:
+            _sl, fc = best_slice
+            outer_shapes = []
+            inner_shapes = []
+            for lp in fc.get("loops") or []:
+                for chain in lp.get("loops_2d") or []:
+                    mapped = _map_loop2d_to_origin_plane(chain, frame, sx, sy)
+                    if not mapped:
+                        continue
+                    try:
+                        sh = s2d.Loop2D(mapped)
+                    except Exception:
+                        continue
+                    if lp.get("outer"):
+                        outer_shapes.append(sh)
+                    else:
+                        inner_shapes.append(sh)
+            if outer_shapes:
+                shape = outer_shapes[0]
+                for extra_o in outer_shapes[1:]:
+                    shape = shape | extra_o
+                for hole_s in inner_shapes:
+                    # Skip small fastener circles (those belong in native HoleFeatures below)
+                    cspec = hole_s._circle_spec() if isinstance(hole_s, s2d.Loop2D) else None
+                    if cspec is not None and 0.7 <= cspec[2] <= 5.75:
+                        continue
+                    shape = shape - hole_s
+
+                ax_idx = 2 if pname == "xy" else (1 if pname == "xz" else 0)
+                lo_mm = float(bbox[ax_idx])
+                hi_mm = float(bbox[ax_idx + 3])
+                thick_mm = round(hi_mm - lo_mm, 4)
+                if thick_mm > 1e-3:
+                    op_dict: Dict[str, Any] = {
+                        "name": f"EX_{part_name}_Base",
+                        "op": "extrude",
+                        "plane": pname,
+                        "shape": shape,
+                        "distance": f"{thick_mm} mm",
+                        "operation": "new",
+                    }
+                    if abs(lo_mm) > 1e-4:
+                        op_dict["start_offset_expr"] = f"{round(lo_mm, 4)} mm"
+                    ops.append(op_dict)
+
+    if include_holes:
+        for h_idx, h in enumerate(digest.get("hole_ops") or []):
+            hm = _match_origin_plane(h.get("axis") or (0, 0, 1))
+            origins = h.get("origins_mm") or []
+            if hm is None or not origins:
+                continue
+            hpname, hsx, hsy, hsn, _hsign = hm
+            pts_2d = []
+            for org in origins:
+                if len(org) < 3:
+                    continue
+                ox, oy, oz = float(org[0]), float(org[1]), float(org[2])
+                pts_2d.append((
+                    round(ox * hsx[0] + oy * hsx[1] + oz * hsx[2], 4),
+                    round(ox * hsy[0] + oy * hsy[1] + oz * hsy[2], 4),
+                ))
+            if not pts_2d:
+                continue
+            hop: Dict[str, Any] = {
+                "name": f"HOLE_{part_name}_{h_idx + 1}",
+                "op": h["op"],
+                "face_normal": [int(round(v)) for v in hsn],
+                "points": pts_2d,
+            }
+            if h["op"] == "tapped_holes":
+                hop["designation"] = h.get("designation", "M3x0.5")
+            elif h["op"] == "counterbored_holes":
+                hop["dia"] = f"{h['dia_mm']} mm"
+                hop["cb_dia"] = f"{h['cb_dia_mm']} mm"
+                hop["cb_depth"] = f"{h['cb_depth_mm']} mm"
+            else:
+                hop["dia"] = f"{h['dia_mm']} mm"
+            ops.append(hop)
+
+    spec: Dict[str, Any] = {
+        "name": part_name,
+        "material": mat,
+        "ops": ops,
+        "meta": {
+            "extrude_clusters": digest.get("extrude_clusters", []),
+            "planar_levels": digest.get("planar_levels", []),
+            "sloped_planes": digest.get("sloped_planes", {}),
+            "revolve_profile": digest.get("revolve_profile"),
+        },
+    }
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 6:
+        spec["assert_bbox"] = (list(bbox[:3]), list(bbox[3:6]), 0.25)
+    return spec

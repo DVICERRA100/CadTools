@@ -17,7 +17,7 @@ Edit an existing parametric Fusion design **at its upstream source feature or pa
 | **Tier 2 (Node)** | `with sdk.edit_at_timeline_node(design, tl_obj):` inside `edit_fn` | 1 node | `0` | `OneSide`→`TwoSides`, hole `Distance`→`ThroughAll`, sketch loops/constraints, fillet edge sets. |
 | **Tier 3 (In-Group)** | `with sdk.edit_at_timeline_node(design, last_in_group):` | In-group | `> 0` (explicit) | Net-new pocket/relief/hole inserted inside `<Part Name>`'s timeline group (never ungrouped at tail). |
 
-**Anti-Patch Rule:** NEVER append `Extrude`, `MoveFace`, or `OffsetFaces` at the timeline tail to change a dimension owned upstream.
+**Anti-Patch & Timeline Hygiene Rule:** NEVER append `Extrude`, `MoveFace`, or `OffsetFaces` at the timeline tail to change an upstream dimension. Tier-2/3 edits must preserve collapsed groups, consolidated coplanar sketches, native `HoleFeature`s, `MirrorFeature`s, and `<=3` local planes (`apply_timeline_edit` fails on `audit_timeline_hygiene` regressions).
 
 ## 2. Standard 2-Call Workflow
 

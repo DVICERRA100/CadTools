@@ -18,12 +18,12 @@ Independent, adversarial review of the active Fusion model. **Only a verdict fro
 
 ## 1. Automated Gate & Adversarial Mechanical Audit
 
-- **CRITICAL / MAJOR (Auto-FAIL):** Any `fail_reasons` entry (unhealthy timeline, solid/fastener interferences, `brief_clearances` fails, banned direct edits/snapshots/`isFixed`, `suspicious_fit_candidates > 0`, unconstrained sketches, floating hardware, Rule-1 root bodies, slivers/surfaces, unwaived `FAIL` `dfm_findings`, missing `DesignBrief`/calibrated material/`stress_test`, circular COTS, late Body→Component promotion).
-- **MINOR (Warn):** Naming polish, `offset_planes_per_comp > 3`, unused params, `imported_*`, parameterized offset faces (post-`Combine`/`SplitBody`), move/copy features, `ADVISORY`/`waived_1to1` DFM notes.
+- **CRITICAL / MAJOR (Auto-FAIL):** Any `fail_reasons` entry (unhealthy timeline, expanded `TimelineGroup`s, coplanar duplicate sketch+extrudes, extruded circular fastener/CB holes, duplicate/excess local `ConstructionPlane`s, mirror-duplicate features, single-body cutter `CombineFeature` hacks, solid/fastener interferences, `brief_clearances` fails, banned direct edits/snapshots/`isFixed`, `suspicious_fit_candidates > 0`, unconstrained sketches, floating hardware, Rule-1 root bodies, slivers/surfaces, unwaived `FAIL` `dfm_findings`, missing `DesignBrief`/calibrated material/`stress_test`, circular COTS, late Body→Component promotion).
+- **MINOR (Warn):** Naming polish, unused params, `imported_*`, parameterized offset faces (post-`Combine`/`SplitBody`), move/copy features, `ADVISORY`/`waived_1to1` DFM notes.
 - **Load Paths & Process:** Closed box/I-beam/double-shear clevis; FDM: no critical Z-tension, **zero fillets on any down-facing Print-Z edge** (build plate or bridge undersides on every post-split half).
 - **Exact Constraint & Bearings:** **Fixed–Floating** retention on 2-bearing shafts (double-capture = CRITICAL), 3-2-1 datums (no redundant spigot+dowels+tight bolts), seal clearance.
 - **Bolts & Access:** Shear via spigots/dowels/shoulder screws; washers/compression limiters on clamped plastic; stocked lengths + blind tip clearance; hex-key/wrench access & drop-in; heat-set inserts pulled **into** boss with iron-tip cone clearance.
-- **Kinematics & Keep-Outs:** `3× Revolute + 1× Cylindrical` closed loops, toggle guard/`BumpStop`, `PASS` 5-pose sweep on moving assemblies, connector/cable/thermal `KEEP_OUT`s.
+- **Kinematics & Keep-Outs:** `3× Revolute + 1× Cylindrical` closed loops, toggle guard/`BumpStop`, `PASS` 5-pose sweep on moving assemblies, zero `keepout_violations` on connector/antenna/FOV/thermal `KEEP_OUT`/`NO GO`/`CUTAWAY` zones (enforced even when hidden).
 - **Cleanup Calibration:** With passing 7-layer `parity_summary` + `strict_1to1_overrides`, verify zero unwaived XOR/Hausdorff/COTS/clearance/thread/kinematic regressions, zero `BaseFeature` cheats, zero `DEAD_PARAMETER_FAILURE`; textbook DFM notes on preserved R&D geometry are MINOR/ADVISORY.
 
 ## 2. Verdict Format

@@ -224,6 +224,121 @@ def partition_moving_occurrences(
     return static_set, moving_set
 
 
+def _coalesce_coplanar_extrude_ops(ops: Sequence[dict]) -> List[dict]:
+    """Merge consecutive coplanar same-extent `extrude` ops into one sketch + one extrude (`shape_a | shape_b`)."""
+    merged: List[dict] = []
+
+def _resolve_plane_arg(comp, plane_spec):
+    """Resolve plane shorthand `'xy'|'xz'|'yz'` or pass through a Fusion ConstructionPlane/BRepFace."""
+    if isinstance(plane_spec, str):
+        p = plane_spec.strip().lower()
+        if p == "xy":
+            return comp.xYConstructionPlane
+        if p == "xz":
+            return comp.xZConstructionPlane
+        if p == "yz":
+            return comp.yZConstructionPlane
+        raise ValueError(f"Unknown plane shorthand {plane_spec!r}; expected 'xy', 'xz', or 'yz'.")
+    return plane_spec
+
+
+def _resolve_axis_arg(comp, axis_spec):
+    """Resolve axis shorthand `'x'|'y'|'z'` or pass through a Fusion ConstructionAxis/BRepEdge."""
+    if isinstance(axis_spec, str):
+        a = axis_spec.strip().lower()
+        if a == "x":
+            return comp.xConstructionAxis
+        if a == "y":
+            return comp.yConstructionAxis
+        if a == "z":
+            return comp.zConstructionAxis
+        raise ValueError(f"Unknown axis shorthand {axis_spec!r}; expected 'x', 'y', or 'z'.")
+    return axis_spec
+
+
+def _coalesce_coplanar_extrude_ops(ops: Sequence[dict]) -> List[dict]:
+    """Auto-merge adjacent coplanar same-extent declarative Cut/Join extrude ops into one Shape2D union."""
+    if not ops:
+        return []
+
+    # Collect op names referenced downstream (e.g. by mirror/circular_pattern) so we never swallow their individual identity.
+    referenced_names = set()
+    for op_spec in ops:
+        for ref_key in ("features", "feature"):
+            rv = op_spec.get(ref_key)
+            if isinstance(rv, str):
+                referenced_names.add(rv)
+            elif isinstance(rv, (list, tuple)):
+                for item in rv:
+                    if isinstance(item, str):
+                        referenced_names.add(item)
+
+    merged: List[dict] = []
+
+    def _plane_key(pl):
+        if pl is None:
+            return None
+        if isinstance(pl, str):
+            return ("plane_str", pl.strip().lower())
+        tok = getattr(pl, "entityToken", None)
+        if tok:
+            return ("plane_tok", str(tok))
+        return ("plane_id", id(pl))
+
+    def _coplanar_key(op_spec: dict, idx: int):
+        if callable(op_spec.get("fn")) or op_spec.get("coalesce") is False:
+            return None
+        if str(op_spec.get("op") or "").lower() != "extrude":
+            return None
+        op_name = str(op_spec.get("name") or "")
+        if op_name and op_name in referenced_names:
+            return None
+        raw_op_kind = op_spec.get("operation")
+        op_kind = str(raw_op_kind).lower() if raw_op_kind is not None else ("new" if idx == 0 else "join")
+        if op_kind not in ("cut", "join"):
+            return None
+        if op_spec.get("shape") is None or op_spec.get("participant_bodies") is not None:
+            return None
+        pl = op_spec.get("plane")
+        fn_raw = op_spec.get("face_normal")
+        pl_key = _plane_key(pl) if pl is not None else (
+            "face",
+            tuple(fn_raw) if fn_raw is not None else None,
+            op_spec.get("face_mode", "max"),
+            op_spec.get("target_coord_mm"),
+        )
+        return (
+            op_kind,
+            pl_key,
+            str(op_spec.get("distance")),
+            str(op_spec.get("direction")),
+            bool(op_spec.get("symmetric", False)),
+            bool(op_spec.get("full_length", False)),
+            str(op_spec.get("start_offset_expr")),
+            str(op_spec.get("taper_angle_expr")),
+        )
+
+    prev_key = None
+    for idx, op_spec in enumerate(ops):
+        k = _coplanar_key(op_spec, idx)
+        if k is not None and k == prev_key and merged:
+            try:
+                comb_shape = merged[-1]["shape"] | op_spec["shape"]
+                new_prev = dict(merged[-1])
+                new_prev["shape"] = comb_shape
+                aliases = list(new_prev.get("_aliases") or [])
+                if op_spec.get("name"):
+                    aliases.append(str(op_spec["name"]))
+                new_prev["_aliases"] = aliases
+                merged[-1] = new_prev
+                continue
+            except Exception:
+                pass
+        merged.append(op_spec)
+        prev_key = k
+    return merged
+
+
 def compile_part(
     root,
     spec: dict,
@@ -231,18 +346,29 @@ def compile_part(
     packet_path: Optional[str] = None,
     verify: bool = True,
     waived_regions: Optional[Sequence[dict]] = None,
+    replace: bool = False,
+    isolate_viewport: bool = True,
+    atomic_part: Optional[bool] = None,
 ) -> dict:
-    """Compile a declarative part `spec` with per-op checkpoints, material assignment, timeline grouping, and optional gate verification."""
+    """Compile a declarative part `spec` with per-op checkpoints, optional idempotent purge, viewport isolation, auto coplanar merge, material assignment, timeline grouping, and inline gate."""
     import cad_sdk as sdk
 
     t0 = time.perf_counter()
     design = root.parentDesign
     name = str(spec["name"])
     group_name = str(spec.get("group_name") or name)
-    ops = spec.get("ops", [])
+    raw_ops = spec.get("ops", [])
+    ops = _coalesce_coplanar_extrude_ops(raw_ops)
+
+    purged_info = None
+    occ = spec.get("existing_occ")
+    if replace and occ is None and hasattr(sdk, "purge_part"):
+        purged_info = sdk.purge_part(design, name, group_name=group_name)
+
+    # On explicit replace retries, default atomic_part=True so a broken retry never leaves ungrouped partial debris.
+    use_atomic = bool(replace) if atomic_part is None else bool(atomic_part)
     tl_start = int(design.timeline.count)
 
-    occ = spec.get("existing_occ")
     created_new_occ = occ is None
     if isinstance(occ, str):
         occ = sdk.find_occ(root, occ, strict=True)
@@ -268,154 +394,338 @@ def compile_part(
             avail.append(f"{getattr(b, 'name', '?')}(solid={getattr(b, 'isSolid', '?')},vis={getattr(b, 'isVisible', '?')})")
         return f"Available bodies in '{comp.name}' ({len(avail)}): {avail[:10]}"
 
-    for idx, op_spec in enumerate(ops):
-        op_name = str(op_spec.get("name") or f"op_{idx + 1}")
-        with checkpoint(design, op_name, rollback_on_error=True, reraise=False) as cp:
-            fn = op_spec.get("fn")
-            if callable(fn):
-                res = fn(comp, ctx)
-                ctx["features"][op_name] = res
+    def _resolve_feature_refs(refs):
+        if refs is None:
+            return []
+        seq = [refs] if not isinstance(refs, (list, tuple)) else list(refs)
+        out = []
+        for r in seq:
+            if isinstance(r, str):
+                if r not in ctx["features"]:
+                    raise KeyError(f"Feature reference '{r}' not found in ctx['features'] ({list(ctx['features'].keys())}).")
+                out.append(ctx["features"][r])
             else:
-                kind = str(op_spec.get("op") or "").lower()
-                if kind == "extrude":
-                    plane = op_spec.get("plane")
-                    if plane is None:
+                out.append(r)
+        return out
+
+    def _record_feature(op_name: str, op_spec: dict, feat):
+        ctx["features"][op_name] = feat
+        for alias in op_spec.get("_aliases") or ():
+            ctx["features"][alias] = feat
+
+    hidden_siblings = []
+    if isolate_viewport and hasattr(root, "occurrences"):
+        for oi in range(root.occurrences.count):
+            sib = root.occurrences.item(oi)
+            if sib is not occ and getattr(sib, "isLightBulbOn", False):
+                try:
+                    sib.isLightBulbOn = False
+                    hidden_siblings.append(sib)
+                except Exception:
+                    pass
+
+    try:
+        for idx, op_spec in enumerate(ops):
+            op_name = str(op_spec.get("name") or f"op_{idx + 1}")
+            with checkpoint(design, op_name, rollback_on_error=True, reraise=False) as cp:
+                fn = op_spec.get("fn")
+                if callable(fn):
+                    res = fn(comp, ctx)
+                    _record_feature(op_name, op_spec, res)
+                else:
+                    kind = str(op_spec.get("op") or "").lower()
+                    if kind in ("extrude", "extrude_through_all", "extrude_to_face"):
+                        plane = op_spec.get("plane")
+                        if plane is not None:
+                            plane = _resolve_plane_arg(comp, plane)
+                        else:
+                            b = _primary_body()
+                            if b is not None and op_spec.get("face_normal") is not None:
+                                plane = sdk.find_planar_face(
+                                    b,
+                                    normal=op_spec["face_normal"],
+                                    mode=op_spec.get("face_mode", "max"),
+                                    target_coord_mm=op_spec.get("target_coord_mm"),
+                                )
+                            else:
+                                plane = comp.xYConstructionPlane
+                        sk = sdk.sketch_on_face(comp, plane, f"SK_{op_name}")
+                        prof = sdk.compose_sketch_profiles(sk, op_spec["shape"], design=design)
+                        b_cur = _primary_body()
+                        op_kind = op_spec.get("operation", "new" if b_cur is None else "join")
+                        p_bodies = op_spec.get("participant_bodies")
+                        if p_bodies is None and str(op_kind).lower() == "cut":
+                            if b_cur is None:
+                                raise RuntimeError(
+                                    f"compile_part op '{op_name}': cut extrude requires an existing solid body. {_describe_comp_bodies()}"
+                                )
+                            p_bodies = [b_cur]
+                        if kind == "extrude_through_all":
+                            feat = sdk.extrude_through_all(
+                                comp,
+                                prof,
+                                operation=op_kind,
+                                direction=op_spec.get("direction", "neg"),
+                                participant_bodies=p_bodies,
+                                name=op_name,
+                            )
+                        elif kind == "extrude_to_face":
+                            t_face = op_spec.get("target_face")
+                            if t_face is None and b_cur is not None and op_spec.get("target_face_normal") is not None:
+                                t_face = sdk.find_planar_face(
+                                    b_cur,
+                                    normal=op_spec["target_face_normal"],
+                                    mode=op_spec.get("target_face_mode", "max"),
+                                    target_coord_mm=op_spec.get("target_face_coord_mm"),
+                                )
+                            feat = sdk.extrude_to_face(
+                                comp,
+                                prof,
+                                t_face,
+                                operation=op_kind,
+                                participant_bodies=p_bodies,
+                                name=op_name,
+                            )
+                        else:
+                            feat = sdk.extrude_distance(
+                                comp,
+                                prof,
+                                op_spec["distance"],
+                                operation=op_kind,
+                                participant_bodies=p_bodies,
+                                name=op_name,
+                                direction=op_spec.get("direction"),
+                                start_offset_expr=op_spec.get("start_offset_expr"),
+                                taper_angle_expr=op_spec.get("taper_angle_expr"),
+                                symmetric=bool(op_spec.get("symmetric", False)),
+                                full_length=bool(op_spec.get("full_length", False)),
+                            )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind in ("holes", "counterbored_holes", "tapped_holes"):
                         b = _primary_body()
-                        if b is not None and op_spec.get("face_normal") is not None:
-                            plane = sdk.find_planar_face(
+                        if b is None and op_spec.get("participant_bodies") is None:
+                            raise RuntimeError(
+                                f"compile_part op '{op_name}': '{kind}' requires an existing solid body. {_describe_comp_bodies()}"
+                            )
+                        face = op_spec.get("face")
+                        if face is not None:
+                            face = _resolve_plane_arg(comp, face)
+                        elif op_spec.get("plane") is not None:
+                            face = _resolve_plane_arg(comp, op_spec["plane"])
+                        elif b is not None:
+                            face = sdk.find_planar_face(
                                 b,
-                                normal=op_spec["face_normal"],
+                                normal=op_spec.get("face_normal", (0, 0, 1)),
                                 mode=op_spec.get("face_mode", "max"),
                                 target_coord_mm=op_spec.get("target_coord_mm"),
                             )
-                        else:
-                            plane = comp.xYConstructionPlane
-                    sk = sdk.sketch_on_face(comp, plane, f"SK_{op_name}")
-                    prof = sdk.compose_sketch_profiles(sk, op_spec["shape"], design=design)
-                    b_cur = _primary_body()
-                    op_kind = op_spec.get("operation", "new" if b_cur is None else "join")
-                    p_bodies = op_spec.get("participant_bodies")
-                    if p_bodies is None and str(op_kind).lower() == "cut":
-                        if b_cur is None:
-                            raise RuntimeError(
-                                f"compile_part op '{op_name}': cut extrude requires an existing solid body. {_describe_comp_bodies()}"
+                        sk = sdk.sketch_on_face(comp, face, f"SK_{op_name}")
+                        pts = sdk.add_hole_points(sk, op_spec["points"], design=design)
+                        sdk.finish_sketch(sk)
+                        p_bodies = op_spec.get("participant_bodies") or ([b] if b is not None else None)
+                        drill_dir = op_spec.get("drill_dir_xyz")
+                        if kind == "holes":
+                            feat = sdk.add_simple_holes(
+                                comp,
+                                pts,
+                                op_spec["dia"],
+                                depth_expr=op_spec.get("depth"),
+                                participant_bodies=p_bodies,
+                                drill_dir_xyz=drill_dir,
+                                name=op_name,
                             )
-                        p_bodies = [b_cur]
-                    feat = sdk.extrude_distance(
-                        comp,
-                        prof,
-                        op_spec["distance"],
-                        operation=op_kind,
-                        participant_bodies=p_bodies,
-                        name=op_name,
-                        direction=op_spec.get("direction"),
-                        start_offset_expr=op_spec.get("start_offset_expr"),
-                        taper_angle_expr=op_spec.get("taper_angle_expr"),
-                    )
-                    ctx["features"][op_name] = feat
-                elif kind in ("holes", "counterbored_holes", "tapped_holes"):
-                    b = _primary_body()
-                    if b is None and op_spec.get("participant_bodies") is None:
-                        raise RuntimeError(
-                            f"compile_part op '{op_name}': '{kind}' requires an existing solid body. {_describe_comp_bodies()}"
-                        )
-                    face = op_spec.get("face")
-                    if face is None and b is not None:
-                        face = sdk.find_planar_face(
-                            b,
-                            normal=op_spec.get("face_normal", (0, 0, 1)),
-                            mode=op_spec.get("face_mode", "max"),
-                            target_coord_mm=op_spec.get("target_coord_mm"),
-                        )
-                    sk = sdk.sketch_on_face(comp, face, f"SK_{op_name}")
-                    pts = sdk.add_hole_points(sk, op_spec["points"], design=design)
-                    sdk.finish_sketch(sk)
-                    p_bodies = op_spec.get("participant_bodies") or ([b] if b is not None else None)
-                    drill_dir = op_spec.get("drill_dir_xyz")
-                    if kind == "holes":
-                        feat = sdk.add_simple_holes(
+                        elif kind == "counterbored_holes":
+                            feat = sdk.add_counterbored_holes(
+                                comp,
+                                pts,
+                                op_spec["dia"],
+                                op_spec["cb_dia"],
+                                op_spec["cb_depth"],
+                                depth_expr=op_spec.get("depth"),
+                                participant_bodies=p_bodies,
+                                drill_dir_xyz=drill_dir,
+                                screw_head_od_mm=op_spec.get("screw_head_od_mm"),
+                                name=op_name,
+                            )
+                        else:
+                            feat = sdk.add_tapped_holes(
+                                comp,
+                                pts,
+                                op_spec["designation"],
+                                depth_expr=op_spec.get("depth"),
+                                thread_class=op_spec.get("thread_class", "6H"),
+                                is_modeled=bool(op_spec.get("is_modeled", False)),
+                                participant_bodies=p_bodies,
+                                drill_dir_xyz=drill_dir,
+                                name=op_name,
+                            )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "mirror":
+                        plane = _resolve_plane_arg(comp, op_spec["plane"])
+                        feats_to_mirror = _resolve_feature_refs(op_spec["features"])
+                        feat = sdk.mirror_features(comp, feats_to_mirror, plane, name=op_name)
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "circular_pattern":
+                        axis = _resolve_axis_arg(comp, op_spec["axis"])
+                        feats_to_pat = _resolve_feature_refs(op_spec["features"])
+                        feat = sdk.circular_pattern(
                             comp,
-                            pts,
-                            op_spec["dia"],
-                            depth_expr=op_spec.get("depth"),
-                            participant_bodies=p_bodies,
-                            drill_dir_xyz=drill_dir,
+                            feats_to_pat,
+                            axis,
+                            op_spec["qty"],
+                            angle_expr=op_spec.get("angle", "360 deg"),
                             name=op_name,
                         )
-                    elif kind == "counterbored_holes":
-                        feat = sdk.add_counterbored_holes(
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "revolve":
+                        plane = _resolve_plane_arg(comp, op_spec.get("plane", "xz"))
+                        axis = _resolve_axis_arg(comp, op_spec["axis"])
+                        sk = sdk.sketch_on_face(comp, plane, f"SK_{op_name}")
+                        prof = sdk.compose_sketch_profiles(sk, op_spec["shape"], design=design)
+                        b_cur = _primary_body()
+                        op_kind = op_spec.get("operation", "new" if b_cur is None else "join")
+                        feat = sdk.revolve_angle(
                             comp,
-                            pts,
-                            op_spec["dia"],
-                            op_spec["cb_dia"],
-                            op_spec["cb_depth"],
-                            depth_expr=op_spec.get("depth"),
-                            participant_bodies=p_bodies,
-                            drill_dir_xyz=drill_dir,
-                            screw_head_od_mm=op_spec.get("screw_head_od_mm"),
+                            prof,
+                            axis,
+                            angle_expr=op_spec.get("angle", "360 deg"),
+                            operation=op_kind,
                             name=op_name,
                         )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "shell":
+                        b = _primary_body()
+                        if b is None:
+                            raise RuntimeError(f"compile_part op '{op_name}': 'shell' requires an existing solid body.")
+                        if callable(op_spec.get("open_faces_fn")):
+                            open_faces = op_spec["open_faces_fn"](b)
+                        elif op_spec.get("open_faces") is not None:
+                            open_faces = op_spec["open_faces"]
+                        elif op_spec.get("open_face_normals") is not None:
+                            open_faces = [
+                                sdk.find_planar_face(b, normal=nrm, mode=op_spec.get("face_mode", "max"))
+                                for nrm in op_spec["open_face_normals"]
+                            ]
+                        else:
+                            open_faces = [sdk.find_planar_face(b, normal=op_spec.get("face_normal", (0, 0, 1)), mode=op_spec.get("face_mode", "max"))]
+                        feat = sdk.apply_shell(
+                            comp,
+                            open_faces,
+                            op_spec["thickness"],
+                            direction=op_spec.get("direction", "inside"),
+                            name=op_name,
+                        )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "draft":
+                        b = _primary_body()
+                        plane = _resolve_plane_arg(comp, op_spec["plane"])
+                        faces = op_spec["faces_fn"](b) if callable(op_spec.get("faces_fn")) else op_spec["faces"]
+                        feat = sdk.apply_draft(comp, plane, faces, op_spec["angle"], name=op_name)
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "pocket":
+                        b = _primary_body()
+                        if b is None:
+                            raise RuntimeError(f"compile_part op '{op_name}': 'pocket' requires an existing solid body.")
+                        face = op_spec.get("face")
+                        if face is None:
+                            face = sdk.find_planar_face(
+                                b,
+                                normal=op_spec.get("face_normal", (0, 0, 1)),
+                                mode=op_spec.get("face_mode", "max"),
+                                target_coord_mm=op_spec.get("target_coord_mm"),
+                            )
+                        feat = sdk.cut_constant_wall_pocket(
+                            comp,
+                            face,
+                            op_spec["wall_t"],
+                            op_spec["depth"],
+                            name=op_name,
+                            floor_fillet_expr=op_spec.get("floor_fillet"),
+                            taper_angle_expr=op_spec.get("taper"),
+                        )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "loft":
+                        profs = []
+                        for s_idx, sec in enumerate(op_spec["sections"]):
+                            s_plane = _resolve_plane_arg(comp, sec["plane"])
+                            sk_s = sdk.sketch_on_face(comp, s_plane, f"SK_{op_name}_{s_idx + 1}")
+                            profs.append(sdk.compose_sketch_profiles(sk_s, sec["shape"], design=design))
+                        b_cur = _primary_body()
+                        op_kind = op_spec.get("operation", "new" if b_cur is None else "join")
+                        feat = sdk.loft_profiles(comp, profs, operation=op_kind, name=op_name)
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "split_body":
+                        b = op_spec.get("body") or _primary_body()
+                        tool = _resolve_plane_arg(comp, op_spec.get("plane") or op_spec["splitting_tool"])
+                        feat = sdk.split_body(comp, b, tool, name=op_name)
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "fillet":
+                        b = _primary_body()
+                        if b is None and callable(op_spec.get("edges_fn")):
+                            raise RuntimeError(
+                                f"compile_part op '{op_name}': 'fillet' requires an existing solid body. {_describe_comp_bodies()}"
+                            )
+                        edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
+                        feat = sdk.apply_fillet(
+                            comp,
+                            edges,
+                            op_spec["radius"],
+                            name=op_name,
+                            tangent_chain=bool(op_spec.get("tangent_chain", True)),
+                            allow_override=bool(op_spec.get("allow_override", False)),
+                        )
+                        _record_feature(op_name, op_spec, feat)
+                    elif kind == "chamfer":
+                        b = _primary_body()
+                        if b is None and callable(op_spec.get("edges_fn")):
+                            raise RuntimeError(
+                                f"compile_part op '{op_name}': 'chamfer' requires an existing solid body. {_describe_comp_bodies()}"
+                            )
+                        edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
+                        feat = sdk.apply_chamfer(
+                            comp,
+                            edges,
+                            op_spec["dist"],
+                            name=op_name,
+                            tangent_chain=bool(op_spec.get("tangent_chain", False)),
+                            dist2_expr=op_spec.get("dist2"),
+                            angle_expr=op_spec.get("angle"),
+                        )
+                        _record_feature(op_name, op_spec, feat)
                     else:
-                        feat = sdk.add_tapped_holes(
-                            comp,
-                            pts,
-                            op_spec["designation"],
-                            depth_expr=op_spec.get("depth"),
-                            thread_class=op_spec.get("thread_class", "6H"),
-                            is_modeled=bool(op_spec.get("is_modeled", False)),
-                            participant_bodies=p_bodies,
-                            drill_dir_xyz=drill_dir,
-                            name=op_name,
-                        )
-                    ctx["features"][op_name] = feat
-                elif kind == "fillet":
-                    b = _primary_body()
-                    if b is None and callable(op_spec.get("edges_fn")):
-                        raise RuntimeError(
-                            f"compile_part op '{op_name}': 'fillet' requires an existing solid body. {_describe_comp_bodies()}"
-                        )
-                    edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
-                    feat = sdk.apply_fillet(
-                        comp,
-                        edges,
-                        op_spec["radius"],
-                        name=op_name,
-                        tangent_chain=bool(op_spec.get("tangent_chain", True)),
-                        allow_override=bool(op_spec.get("allow_override", False)),
-                    )
-                    ctx["features"][op_name] = feat
-                elif kind == "chamfer":
-                    b = _primary_body()
-                    if b is None and callable(op_spec.get("edges_fn")):
-                        raise RuntimeError(
-                            f"compile_part op '{op_name}': 'chamfer' requires an existing solid body. {_describe_comp_bodies()}"
-                        )
-                    edges = op_spec["edges_fn"](b) if callable(op_spec.get("edges_fn")) else op_spec["edges"]
-                    feat = sdk.apply_chamfer(
-                        comp,
-                        edges,
-                        op_spec["dist"],
-                        name=op_name,
-                        tangent_chain=bool(op_spec.get("tangent_chain", False)),
-                        dist2_expr=op_spec.get("dist2"),
-                        angle_expr=op_spec.get("angle"),
-                    )
-                    ctx["features"][op_name] = feat
-                else:
-                    raise ValueError(f"Unsupported compile_part op kind: {kind!r}")
-        op_results.append({
-            "name": op_name,
-            "ok": cp.ok,
-            "error": cp.error,
-            "rolled_back_count": cp.rolled_back_count,
-        })
-        if not cp.ok:
-            failed_op = op_results[-1]
-            break
+                        raise ValueError(f"Unsupported compile_part op kind: {kind!r}")
+            op_results.append({
+                "name": op_name,
+                "ok": cp.ok,
+                "error": cp.error,
+                "rolled_back_count": cp.rolled_back_count,
+            })
+            if not cp.ok:
+                failed_op = op_results[-1]
+                break
+    finally:
+        for sib in hidden_siblings:
+            try:
+                sib.isLightBulbOn = True
+            except Exception:
+                pass
 
-    # If 0 ops succeeded on a newly created component, roll back the empty component so no orphan shell lingers
-    if failed_op is not None and created_new_occ and not any(r["ok"] for r in op_results):
+    # If atomic_part=True OR 0 ops succeeded on a newly created component, roll back cleanly so no ungrouped orphan lingers.
+    if failed_op is not None and created_new_occ and (use_atomic or not any(r["ok"] for r in op_results)):
         _rollback_timeline_range(design, tl_start)
+
+    # Hygiene: rename default 'Body1' to match component name when a single visible solid body was produced
+    if failed_op is None:
+        vis_solids = [
+            comp.bRepBodies.item(i)
+            for i in range(comp.bRepBodies.count)
+            if getattr(comp.bRepBodies.item(i), "isSolid", False) and getattr(comp.bRepBodies.item(i), "isVisible", False)
+        ]
+        if len(vis_solids) == 1 and str(getattr(vis_solids[0], "name", "")) == "Body1":
+            try:
+                vis_solids[0].name = name
+            except Exception:
+                pass
 
     # Assign calibrated material immediately (only if at least one op succeeded or existing_occ had geometry)
     mat_assigned = None
@@ -479,8 +789,25 @@ def compile_part(
             waived_regions=waived_regions,
         )
 
-    ok_all = (failed_op is None) and (bbox_err is None) and (gate_res is None or gate_res.get("verdict") == "PASS")
-    return {
+    ok_all = (
+        (failed_op is None)
+        and (bbox_err is None)
+        and (group_error is None)
+        and (gate_res is None or gate_res.get("verdict") == "PASS")
+    )
+    dead_params: List[str] = []
+    if ok_all:
+        ups = getattr(design, "userParameters", None)
+        if ups is not None and hasattr(ups, "count"):
+            for pi in range(ups.count):
+                try:
+                    up = ups.item(pi)
+                    deps = getattr(up, "dependentParameters", None)
+                    if deps is not None and int(getattr(deps, "count", 0) or 0) == 0:
+                        dead_params.append(str(getattr(up, "name", "")))
+                except Exception:
+                    pass
+    out_res = {
         "verdict": "PASS" if ok_all else "FAIL",
         "part": name,
         "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -493,6 +820,9 @@ def compile_part(
         "bbox_error": bbox_err,
         "gate": gate_res,
     }
+    if dead_params:
+        out_res["dead_user_params"] = dead_params[:12]
+    return out_res
 
 
 def anchor_rehydrated_cots(
@@ -799,12 +1129,17 @@ def compile_parts(
     t0 = time.perf_counter()
     design = root.parentDesign
     waived_regions = kwargs.get("waived_regions")
+    replace_all = bool(kwargs.get("replace", False))
+    isolate_all = bool(kwargs.get("isolate_viewport", True))
     passed: List[str] = []
     failed: List[str] = []
     results: List[dict] = []
 
     for idx, spec in enumerate(part_specs):
         pname = str(spec.get("name") or f"part_{idx + 1}")
+        want_replace = bool(spec.get("replace", replace_all))
+        if want_replace and spec.get("existing_occ") is None and hasattr(sdk, "purge_part"):
+            sdk.purge_part(design, pname, group_name=str(spec.get("group_name") or pname))
         part_res: Optional[dict] = None
         with sdk.checkpoint(design, f"part:{pname}", rollback_on_error=True, reraise=False) as cp:
             part_res = compile_part(
@@ -813,6 +1148,9 @@ def compile_parts(
                 packet_path=spec.get("packet_path", packet_path),
                 verify=bool(spec.get("verify", verify_each)),
                 waived_regions=spec.get("waived_regions", waived_regions),
+                replace=False,
+                isolate_viewport=bool(spec.get("isolate_viewport", isolate_all)),
+                atomic_part=bool(spec.get("atomic_part", want_replace)),
             )
         if not cp.ok or part_res is None:
             part_res = {

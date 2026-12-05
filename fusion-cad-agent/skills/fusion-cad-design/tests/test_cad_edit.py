@@ -755,6 +755,53 @@ class TestCadEditRuntimeVerbs(unittest.TestCase):
         self.assertEqual(out["results"][0]["result"], "one")
         self.assertEqual(out["results"][2]["result"], "five")
 
+    def test_apply_timeline_edit_delta_hygiene_ignores_preexisting_and_rolls_back_regression(self):
+        """Wave-2 C5: surgical edit on legacy dirty doc passes when no new hygiene regression; fails & rolls back on new regression."""
+        tl = ff.FakeTimeline()
+        tl.push_item("Base")
+        root = types.SimpleNamespace(occurrences=ff.FakeCollection([]), bRepBodies=ff.FakeCollection([]))
+        des = types.SimpleNamespace(rootComponent=root, timeline=tl, userParameters=ff.FakeCollection([]))
+
+        dirty_before = {
+            "verdict": "FAIL",
+            "expanded_groups": [{"name": "LegacyGrp"}],
+            "global_unhealthy": [], "ungrouped_items": [], "coplanar_duplicate_cuts": [],
+            "extruded_fastener_holes": [], "duplicate_construction_planes": [],
+            "high_plane_ratio_components": [], "mirror_duplicate_features": [],
+            "aux_cutter_combines": [], "feature_budget_exceeded": [],
+            "reasons": ["1 expanded TimelineGroup"],
+        }
+        # 1. No new hygiene regression -> PASS
+        with mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]), \
+             mock.patch.object(audit_design, "audit_timeline_hygiene", side_effect=[dirty_before, dirty_before]):
+            res_ok = ce.apply_timeline_edit(
+                des,
+                edit_fn=lambda d: tl.push_item("GoodFillet"),
+                expected_delta_timeline=1,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok.get("reasons"))
+
+        # 2. New extruded fastener hole introduced -> FAIL + atomic rollback
+        dirty_after = dict(dirty_before, extruded_fastener_holes=[{"component": "P", "feature": "CUT_M3"}])
+        tl_count_pre = tl.count
+        with mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]), \
+             mock.patch.object(audit_design, "audit_timeline_hygiene", side_effect=[dirty_before, dirty_after]):
+            res_bad = ce.apply_timeline_edit(
+                des,
+                edit_fn=lambda d: tl.push_item("CUT_M3"),
+                expected_delta_timeline=1,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_bad["verdict"], "FAIL")
+        self.assertTrue(res_bad["rolled_back"])
+        self.assertEqual(tl.count, tl_count_pre)
+
 
 if __name__ == "__main__":
     unittest.main()

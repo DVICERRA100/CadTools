@@ -1468,12 +1468,26 @@ def apply_timeline_edit(
                 "reasons": [f"design.modifyParameters() rejected updates: {updates}"],
             }
 
+    hygiene_before: Optional[dict] = None
+    if edit_fn is not None and hasattr(_ad, "audit_timeline_hygiene"):
+        try:
+            t_parts_pre = list(target_components) if target_components else None
+            hygiene_before = _ad.audit_timeline_hygiene(design, part_names=t_parts_pre, check_global=True)
+        except Exception:
+            hygiene_before = None
+
     if edit_fn is not None:
         try:
             edit_fn_result = edit_fn(design)
         except Exception as exc:
-            if atomic and resolved_params:
-                _restore_params()
+            if atomic:
+                try:
+                    import cad_compiler as _cc
+                    _cc._rollback_timeline_range(design, tl_before)
+                except Exception:
+                    pass
+                if resolved_params:
+                    _restore_params()
                 rolled_back = True
             _maybe_refresh_ui()
             raise _sdk.CADRuleError(f"apply_timeline_edit() edit_fn failed: {exc}") from exc
@@ -1613,7 +1627,51 @@ def apply_timeline_edit(
         except Exception as exc:
             warnings.append(f"brief clearance check failed: {exc}")
 
+    # Timeline hygiene check on Tier-2/3 structural edits (delta_tl > 0 or edit_fn supplied; delta-checked vs baseline so legacy dirty docs don't false-fail)
+    timeline_hygiene: Optional[dict] = None
+    if (delta_tl > 0 or edit_fn is not None) and hasattr(_ad, "audit_timeline_hygiene"):
+        try:
+            t_parts = list(target_components) if target_components else None
+            hyg_after = _ad.audit_timeline_hygiene(design, part_names=t_parts, check_global=True)
+            hyg_keys = (
+                "expanded_groups", "global_unhealthy", "ungrouped_items",
+                "coplanar_duplicate_cuts", "extruded_fastener_holes",
+                "duplicate_construction_planes", "high_plane_ratio_components",
+                "mirror_duplicate_features", "aux_cutter_combines", "feature_budget_exceeded",
+            )
+            if hygiene_before is not None:
+                new_hyg_reasons: List[str] = []
+                for hk in hyg_keys:
+                    b_cnt = len(hygiene_before.get(hk) or [])
+                    a_items = hyg_after.get(hk) or []
+                    if len(a_items) > b_cnt:
+                        new_hyg_reasons.append(f"New timeline hygiene regression in '{hk}': {b_cnt}->{len(a_items)}")
+                if new_hyg_reasons:
+                    reasons.extend(new_hyg_reasons)
+                    timeline_hygiene = hyg_after
+                else:
+                    timeline_hygiene = {"verdict": "PASS"}
+            else:
+                if hyg_after.get("verdict") != "PASS":
+                    reasons.extend(hyg_after.get("reasons", []))
+                    timeline_hygiene = hyg_after
+                else:
+                    timeline_hygiene = {"verdict": "PASS"}
+        except Exception as exc:
+            reasons.append(f"TIMELINE_HYGIENE_ERROR: {exc}")
+            timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
+
     verdict = "PASS" if not reasons else "FAIL"
+    if atomic and verdict == "FAIL" and edit_fn is not None and not rolled_back:
+        try:
+            if int(design.timeline.count) > tl_before:
+                import cad_compiler as _cc
+                _cc._rollback_timeline_range(design, tl_before)
+            if resolved_params:
+                _restore_params()
+            rolled_back = True
+        except Exception:
+            pass
     _maybe_refresh_ui()
 
     sheet_path: Optional[str] = None
@@ -1648,6 +1706,7 @@ def apply_timeline_edit(
         "pre_existing_interferences_count": len(pre_existing_interferences),
         "newly_unseated_hardware": newly_unseated[:10],
         "clearance_violations": clearance_violations[:10],
+        "timeline_hygiene": timeline_hygiene,
         "edit_fn_result": edit_fn_result,
         "reasons": reasons,
         "warnings": warnings,

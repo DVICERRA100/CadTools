@@ -40,8 +40,8 @@ class TestFusionCadGuardHook(unittest.TestCase):
 
     def test_stage_context_manager_strictness(self):
         valid_cases = [
-            ("sdk_stage", "import cad_sdk as sdk\nwith sdk.stage('cid-1'):\n    comp.features.extrudeFeatures.add(i)\n"),
-            ("from_import_stage", "from cad_sdk import stage\nwith stage('cid-1'):\n    comp.features.extrudeFeatures.add(i)\n"),
+            ("sdk_stage", "import cad_sdk as sdk\nwith sdk.stage('cid-1'):\n    sdk.extrude_distance(comp, prof, '10 mm')\n"),
+            ("from_import_stage", "from cad_sdk import stage\nwith stage('cid-1'):\n    sdk.extrude_distance(comp, prof, '10 mm')\n"),
             ("cleanup_stage_two_args", "import cad_sdk as sdk\nwith sdk.cleanup_stage('clean-1', 'dirty-1'):\n    pass\n"),
         ]
         for label, src in valid_cases:
@@ -65,6 +65,7 @@ class TestFusionCadGuardHook(unittest.TestCase):
             ("isFixed_cheat", "import cad_sdk as sdk\nsdk.assert_active_document('id')\npt.isFixed = True", "isFixed"),
             ("raw_fillet", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ncomp.features.filletFeatures.add(i)", "apply_fillet"),
             ("raw_chamfer", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ncomp.features.chamferFeatures.add(i)", "apply_chamfer"),
+            ("raw_extrude", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ncomp.features.extrudeFeatures.add(i)", "extrude_distance"),
             ("delete_face", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ncomp.features.deleteFaceFeatures.add(i)", "deleteFaceFeatures"),
             ("offset_face", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ncomp.features.offsetFacesFeatures.add(i)", "offsetFacesFeatures"),
             ("snapshot", "import cad_sdk as sdk\nsdk.assert_active_document('id')\ndesign.snapshots.add()", "snapshots"),
@@ -81,6 +82,7 @@ class TestFusionCadGuardHook(unittest.TestCase):
                 res = _helpers.run_hook_cli(_helpers.mcp_script_payload(src))
                 self.assertEqual(res["permission"], "deny")
                 self.assertIn(expected_substr, res["agent_message"])
+                self.assertIn(expected_substr, res["user_message"])
 
     def test_anti_cheat_and_aliasing_bypasses_are_denied(self):
         cases = [
@@ -526,6 +528,52 @@ class TestFusionCadGuardHook(unittest.TestCase):
             check=True,
         )
         self.assertEqual(proc.stdout.strip(), '{"permission":"allow"}')
+
+    def test_new_hygiene_bans_construction_planes_combine_and_timeline_groups(self):
+        cases = (
+            ("raw_construction_planes", "comp.constructionPlanes.add(inp)", "sdk.offset_plane"),
+            ("raw_combine_features", "comp.features.combineFeatures.add(inp)", "sdk.combine_bodies"),
+            ("raw_timeline_groups_del", "for g in design.timeline.timelineGroups:\n        g.deleteMe(True)", "sdk.purge_part"),
+        )
+        for label, stmt, expect in cases:
+            with self.subTest(case=label):
+                src = f"import cad_sdk as sdk\nwith sdk.stage('cid'):\n    {stmt}\n"
+                viols = self.guard.lint_fusion_script(src)
+                self.assertTrue(any(expect in v["msg"] for v in viols), f"{label} -> {viols}")
+
+        # Escape hatch & read-only probes allowed
+        ok_combine = "# ALLOW_COMBINE_BOOLEAN\nimport cad_sdk as sdk\nwith sdk.stage('cid'):\n    comp.features.combineFeatures.add(inp)\n"
+        self.assertEqual(self.guard.lint_fusion_script(ok_combine), [])
+        ok_probe = "import cad_sdk as sdk\nwith sdk.stage('cid'):\n    n = comp.constructionPlanes.count\n    m = design.timeline.timelineGroups.count\n"
+        self.assertEqual(self.guard.lint_fusion_script(ok_probe), [])
+
+    def test_wave2_guard_bans_raw_features_raw_sketches_ctx_taint_hygiene_bypass_and_large_jobs(self):
+        cases = (
+            ("raw_holeFeatures", "comp.features.holeFeatures.add(i)", "add_simple_holes"),
+            ("raw_mirrorFeatures", "comp.features.mirrorFeatures.add(i)", "mirror_features"),
+            ("raw_moveFeatures", "comp.features.moveFeatures.add(i)", "moveFeatures"),
+            ("raw_sketchLines", "sk.sketchCurves.sketchLines.addByTwoPoints(a, b)", "ALLOW_RAW_SKETCH"),
+            ("raw_sketchDims", "sk.sketchDimensions.addDistanceDimension(a, b, 0, c)", "ALLOW_RAW_SKETCH"),
+            ("check_hygiene_false", "sdk.verify_part_gate(design, 'P', check_hygiene=False)", "check_hygiene=False"),
+            ("ctx_taint_doc_save", "_, f, _, _ = sdk.ctx()\n    f.save('boom')", "USER_APPROVED_SAVE"),
+        )
+        for label, stmt, expect in cases:
+            with self.subTest(case=label):
+                src = f"import cad_sdk as sdk\nwith sdk.stage('cid'):\n    {stmt}\n"
+                viols = self.guard.lint_fusion_script(src)
+                self.assertTrue(any(expect in v["msg"] for v in viols), f"{label} -> {viols}")
+
+        # # ALLOW_RAW_SKETCH allows raw sketch mutations; read-only probes allowed without directive
+        ok_sk = "# ALLOW_RAW_SKETCH\nimport cad_sdk as sdk\nwith sdk.stage('cid'):\n    sk.sketchCurves.sketchLines.addByTwoPoints(a, b)\n"
+        self.assertEqual(self.guard.lint_fusion_script(ok_sk), [])
+        ok_ro = "import cad_sdk as sdk\nwith sdk.stage('cid'):\n    n = comp.features.holeFeatures.count\n    m = sk.sketchCurves.sketchLines.count\n"
+        self.assertEqual(self.guard.lint_fusion_script(ok_ro), [])
+
+        # >300 code lines in file-backed job blocked unless # ALLOW_LARGE_JOB
+        big = "import cad_sdk as sdk\nwith sdk.stage('cid'):\n" + "".join(f"    x{i} = {i}\n" for i in range(305))
+        viols_big = self.guard.lint_fusion_script(big, _allow_job_loader=False)
+        self.assertTrue(any("ALLOW_LARGE_JOB" in v["msg"] for v in viols_big))
+        self.assertEqual(self.guard.lint_fusion_script("# ALLOW_LARGE_JOB\n" + big, _allow_job_loader=False), [])
 
 
 if __name__ == "__main__":

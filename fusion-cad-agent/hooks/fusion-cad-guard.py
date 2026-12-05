@@ -16,6 +16,9 @@ _DIRECTIVE_TAGS = (
     "ALLOW_BASE_FEATURE_FALLBACK",
     "ALLOW_LOCAL_COTS_IMPORT",
     "ALLOW_SDK_RELOAD",
+    "ALLOW_COMBINE_BOOLEAN",
+    "ALLOW_RAW_SKETCH",
+    "ALLOW_LARGE_JOB",
     "STAGE_0_SETUP",
 )
 _SAVE_CLOSE_ATTRS = frozenset(("save", "saveAs", "close"))
@@ -46,6 +49,27 @@ _BANNED_ATTRS = {
     "deleteFaceFeatures": ("ALLOW_COTS_DEFEATURE", True, "Ban `deleteFaceFeatures`; fix upstream or tag `# ALLOW_COTS_DEFEATURE`."),
     "filletFeatures": (None, True, "Ban raw `filletFeatures`; use `sdk.apply_fillet` or `sdk.apply_rule_fillet`."),
     "chamferFeatures": (None, True, "Ban raw `chamferFeatures`; use `sdk.apply_chamfer(...)`."),
+    "extrudeFeatures": (None, True, "Ban raw `extrudeFeatures`; use `sdk.extrude_distance` / `sdk.extrude_to_face` / `sdk.extrude_through_all` / `sdk.compile_part`."),
+    "holeFeatures": (None, True, "Ban raw `holeFeatures`; use `sdk.add_simple_holes` / `add_counterbored_holes` / `add_tapped_holes` / `sdk.compile_part`."),
+    "revolveFeatures": (None, True, "Ban raw `revolveFeatures`; use `sdk.revolve_angle(...)` or `compile_part` `op='revolve'`."),
+    "loftFeatures": (None, True, "Ban raw `loftFeatures`; use `sdk.loft_profiles(...)` or `compile_part` `op='loft'`."),
+    "sweepFeatures": (None, True, "Ban raw `sweepFeatures`; use `sdk.sweep_profile(...)`."),
+    "shellFeatures": (None, True, "Ban raw `shellFeatures`; use `sdk.apply_shell(...)` or `compile_part` `op='shell'`."),
+    "splitBodyFeatures": (None, True, "Ban raw `splitBodyFeatures`; use `sdk.split_body(...)` or `compile_part` `op='split_body'`."),
+    "mirrorFeatures": (None, True, "Ban raw `mirrorFeatures`; use `sdk.mirror_features(...)` or `compile_part` `op='mirror'`."),
+    "circularPatternFeatures": (None, True, "Ban raw `circularPatternFeatures`; use `sdk.circular_pattern(...)` or `compile_part` `op='circular_pattern'`."),
+    "draftFeatures": (None, True, "Ban raw `draftFeatures`; use `sdk.apply_draft(...)` or `compile_part` `op='draft'`."),
+    "thickenFeatures": (None, True, "Ban raw `thickenFeatures`; use `sdk.thicken_surface(...)`."),
+    "threadFeatures": (None, True, "Ban raw `threadFeatures`; use `sdk.add_thread(...)` or `sdk.add_tapped_holes(...)`."),
+    "moveFeatures": (None, True, "Ban raw `moveFeatures`; model at Identity or use `sdk.add_as_built_joint(...)`."),
+    "constructionPlanes": (None, True, "Ban raw `constructionPlanes`; prefer Origin/Master Datums/BRepFaces/`start_offset_expr` or `sdk.offset_plane(...)`."),
+    "combineFeatures": ("ALLOW_COMBINE_BOOLEAN", True, "Ban raw `combineFeatures`; use `sdk.combine_bodies` (multi-body) or `# ALLOW_COMBINE_BOOLEAN`."),
+    "timelineGroups": (None, True, "Ban raw `timelineGroups` mutation; use `sdk.safe_group_timeline`, `sdk.purge_part`, or `sdk.compile_part(..., replace=True)`."),
+    "sketchLines": ("ALLOW_RAW_SKETCH", True, "Ban raw `sketchLines`; emit a `shape2d` + `sdk.compile_part` spec (or `sdk.add_center_rect`), or tag `# ALLOW_RAW_SKETCH`."),
+    "sketchCircles": ("ALLOW_RAW_SKETCH", True, "Ban raw `sketchCircles`; use `shape2d.Circle` / `sdk.add_hole_points` / `sdk.add_concentric_circles`, or tag `# ALLOW_RAW_SKETCH`."),
+    "sketchArcs": ("ALLOW_RAW_SKETCH", True, "Ban raw `sketchArcs`; use `shape2d.Loop2D` / `RoundedRect` / `RoundedPoly` / `sdk.add_camber_arc`, or tag `# ALLOW_RAW_SKETCH`."),
+    "sketchDimensions": ("ALLOW_RAW_SKETCH", True, "Ban raw `sketchDimensions`; use `shape2d` + `sdk.compile_part`, or tag `# ALLOW_RAW_SKETCH`."),
+    "geometricConstraints": ("ALLOW_RAW_SKETCH", True, "Ban raw `geometricConstraints`; use `shape2d` + `sdk.compile_part`, or tag `# ALLOW_RAW_SKETCH`."),
     "snapshots": (None, True, "Ban `snapshots`; model at Identity and use `sdk.add_as_built_joint(...)`."),
     "copyPasteBodies": (None, False, "Ban `copyPasteBodies`; use `sdk.instance_component(...)` or Derive."),
     "addExistingComponent": (None, False, "Ban `addExistingComponent`; use `sdk.instance_component` / `sdk.rehydrate_cots_manifest`."),
@@ -67,9 +91,12 @@ def _allow() -> None:
 
 def _deny(violations: list) -> None:
     bullets = "\n".join(f"- L{v['line']}: {v['msg']}" for v in violations)
+    summary = "; ".join(f"L{v['line']}: {v['msg']}" for v in violations[:3])
+    if len(violations) > 3:
+        summary += f" (+{len(violations) - 3} more)"
     _emit({
         "permission": "deny",
-        "user_message": f"CAD guard blocked {len(violations)} Fusion API violation(s).",
+        "user_message": f"CAD guard blocked {len(violations)} Fusion API violation(s): {summary}",
         "agent_message": f"CAD guard blocked:\n{bullets}\nUse `cad_sdk as sdk` verbs.",
     })
 
@@ -416,6 +443,14 @@ def lint_fusion_script(script: str, *, _allow_job_loader: bool = True) -> list:
                 if _is_doc_returning_expr(val_expr):
                     tainted_doc_vars.add(tgt.id)
             elif isinstance(tgt, (ast.Tuple, ast.List)):
+                if isinstance(val_expr, ast.Call):
+                    ch_v = _attr_chain(val_expr.func, ast)
+                    if (len(ch_v) == 2 and ch_v[0] in sdk_aliases and ch_v[1] == "ctx") or (
+                        len(ch_v) == 1 and ch_v[0] == "ctx"
+                    ):
+                        # sdk.ctx() returns (app, doc, design, root) — taint index 1 (doc)
+                        if len(tgt.elts) >= 2 and isinstance(tgt.elts[1], ast.Name):
+                            tainted_doc_vars.add(tgt.elts[1].id)
                 if isinstance(val_expr, (ast.Tuple, ast.List)) and len(val_expr.elts) == len(tgt.elts):
                     for sub_t, sub_v in zip(tgt.elts, val_expr.elts):
                         _taint_target(sub_t, sub_v)
@@ -497,6 +532,12 @@ def lint_fusion_script(script: str, *, _allow_job_loader: bool = True) -> list:
                     _seen_attr_lines.add(key)
                     violations.append({"line": node.lineno, "msg": msg})
         elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "check_hygiene" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                    violations.append({
+                        "line": node.lineno,
+                        "msg": "Ban `check_hygiene=False`; fix the timeline hygiene violation instead of disabling the gate.",
+                    })
             fn = node.func
             last = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
             if last not in checked_calls:
@@ -546,6 +587,17 @@ def lint_fusion_script(script: str, *, _allow_job_loader: bool = True) -> list:
                         "line": node.lineno,
                         "msg": f"Ban `{last}()` on `{recv_raw or '?'}`; ask user and tag `# USER_APPROVED_SAVE`.",
                     })
+
+    if "ALLOW_LARGE_JOB" not in directives:
+        code_lines = sum(
+            1 for ln in script.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        )
+        if code_lines > 300:
+            violations.append({
+                "line": 1,
+                "msg": f"Script has {code_lines} code lines (>300); emit a concise `sdk.compile_part(...)` spec (1 part per job) or tag `# ALLOW_LARGE_JOB`.",
+            })
 
     if not has_assert_active_doc and not is_stage0:
         violations.append({

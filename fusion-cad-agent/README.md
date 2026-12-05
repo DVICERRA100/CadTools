@@ -66,8 +66,8 @@ What the safety gate guarantees:
 
 - **Tab lock:** Every edit must lock onto the exact open Fusion document ID so switching tabs never modifies the wrong assembly.
 - **No silent saves or closes:** The agent cannot save over or close your Fusion document unless you explicitly say to save.
-- **Parametric discipline:** Raw shortcuts (copy-pasting B-Rep solids, deleting faces to patch geometry, pinning moving parts, hardcoding raw unitless floats instead of named parameters) are blocked before execution.
-- **File-backed job scripts:** Mutating scripts longer than 65 non-blank lines are blocked inline and must live in `/tmp/cad_jobs/`, so retries patch only the changed line instead of re-sending the whole script.
+- **Parametric & timeline discipline:** Raw shortcuts (copy-pasting B-Rep solids, deleting faces to patch geometry, pinning moving parts, raw feature/plane/combine/timeline-group mutations, raw imperative sketch sprawl, `check_hygiene=False` bypasses, and hardcoding raw unitless floats instead of named parameters) are blocked before execution.
+- **Concise file-backed job scripts:** Mutating scripts longer than 65 non-blank lines are blocked inline and must live in `/tmp/cad_jobs/` (capped at 300 code lines per job so parts stay declarative via `compile_part()` and retries patch only the changed line).
 - **Fail-closed:** If a script is malformed or tries to hide behind a file loader outside `/tmp/cad_jobs/`, it is rejected automatically.
 
 ---
@@ -169,12 +169,12 @@ flowchart LR
 
 Inside `skills/fusion-cad-design/scripts/`, the Python engine is split into focused modules:
 
-- **`cad_sdk.py`** — Main guarded modeling commands: tab locks, safe multi-tab inspection, materials and appearances, 0-DOF sketch primitives, surface thicken/combine/remove for swept blades and curved shells, holes, threads, automatic 360° continuous-rotor motion sweeps, opaque root-activated contact sheets, and sign-off bundles.
-- **`shape2d.py`** — Builds 2D sketch profiles (circles, slots, rounded rectangles, polygons, boolean cuts/unions) and compiles them into fully constrained Fusion sketches on any plane (`XY`, `XZ`, `YZ`, or offset construction planes).
-- **`cad_compiler.py`** — Compiles multi-feature parts and batches with per-feature rollback checkpoints, hardware anchoring, and joint rigging.
-- **`cad_edit.py`** — Inspects mating stack-up, applies in-place parameter or timeline-node edits, and runs scoped post-edit checks.
-- **`audit_design.py`** — Read-only auditor for timeline hygiene, cross-part interferences, clearances, coaxial bolt alignment, and manufacturing DFM checks.
-- **`cad_parity.py` + `cad_blueprint.py`** — Forensic snapshot extraction, compact 2D part digests, 7-layer parity verification, and locked-camera visual diff triptychs.
+- **`cad_sdk.py`** — Main guarded modeling commands: tab locks, safe multi-tab inspection, materials and appearances, 0-DOF deferred sketch primitives, surface thicken/combine/remove for swept blades and curved shells, native holes and ISO threads, `purge_part()` idempotent part/orphan/joint cleanup, automatic 360° continuous-rotor motion sweeps, opaque root-activated contact sheets, and sign-off bundles.
+- **`shape2d.py`** — Builds 2D sketch profiles (circles, slots, rounded rectangles, polygons, `Loop2D` line/arc chains, boolean cuts/unions) with strict segment validation and Union-Find minimal H/V constraints that compile into fully constrained Fusion sketches on any plane (`XY`, `XZ`, `YZ`, or offset planes).
+- **`cad_compiler.py`** — Declarative part and batch compiler (`extrude`, `holes`, `mirror`, `revolve`, `shell`, `draft`, `pocket`, `loft`, `fillet`, `chamfer` with `'xy'|'xz'|'yz'` plane shorthands), automatic coplanar extrude coalescing, viewport isolation (`isolate_viewport=True`), idempotent `replace=True` rebuilds with per-op rollback checkpoints, hardware anchoring, and joint rigging.
+- **`cad_edit.py`** — Inspects mating stack-up, applies in-place parameter or timeline-node edits with delta timeline-hygiene checks, and runs scoped post-edit checks with atomic rollback.
+- **`audit_design.py`** — Read-only auditor and fail-closed `audit_timeline_hygiene()` gate (blocking expanded groups, stranded orphans, coplanar duplicate sketch+extrudes, extruded circular fastener/CB holes, duplicate/excess local `ConstructionPlane`s, mirror-duplicate features, single-body cutter `CombineFeature` hacks, and Dirty feature-budget regressions), plus assembly interferences, hidden `KEEP_OUT`/`NO GO`/`CUTAWAY`/`FOV` intrusion checks, clearances, coaxial bolt alignment, and manufacturing DFM checks.
+- **`cad_parity.py` + `cad_blueprint.py`** — Forensic snapshot extraction, compact 2D part digests with pre-clustered `extrude_clusters`/`hole_ops`, `spec_from_digest()` direct `compile_part()` spec bootstrapping, 7-layer parity verification with mtime packet caching, and locked-camera visual diff triptychs.
 - **`_geom_math.py` + `_cg_render.py`** — Shared 3D math, anti-tamper fingerprinting, and native macOS CoreGraphics contact-sheet and difference-heatmap rendering (no external Python packages required).
 
 ---
@@ -221,7 +221,7 @@ If you ever want to disable the safety hook temporarily without uninstalling it,
 
 ## Running the offline tests
 
-All **130** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, interference classification, surgical editing, 7-layer parity logic, parallel Hausdorff & CoreGraphics heatmap rendering, 2D profile math, prompt token budgets, and doc-to-code signature contracts:
+All **141** pure-Python unit tests run without Autodesk Fusion open and verify the safety hook, engineering brief validation, timeline hygiene rules, interference and keep-out classification, surgical editing, declarative compilation, 7-layer parity logic, parallel Hausdorff & CoreGraphics heatmap rendering, 2D profile math, prompt token budgets, and doc-to-code signature contracts:
 
 ```bash
 python3 -m unittest discover -s skills/fusion-cad-design/tests -v

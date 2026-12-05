@@ -1413,74 +1413,75 @@ def add_center_rect(
     gc = sk.geometricConstraints
     dims = sk.sketchDimensions
 
-    p0 = adsk.core.Point3D.create(cx - w / 2.0, cy - h / 2.0, 0.0)
-    p1 = adsk.core.Point3D.create(cx + w / 2.0, cy - h / 2.0, 0.0)
-    p2 = adsk.core.Point3D.create(cx + w / 2.0, cy + h / 2.0, 0.0)
-    p3 = adsk.core.Point3D.create(cx - w / 2.0, cy + h / 2.0, 0.0)
+    with edit_sketch(sk):
+        p0 = adsk.core.Point3D.create(cx - w / 2.0, cy - h / 2.0, 0.0)
+        p1 = adsk.core.Point3D.create(cx + w / 2.0, cy - h / 2.0, 0.0)
+        p2 = adsk.core.Point3D.create(cx + w / 2.0, cy + h / 2.0, 0.0)
+        p3 = adsk.core.Point3D.create(cx - w / 2.0, cy + h / 2.0, 0.0)
 
-    l_bot = lines.addByTwoPoints(p0, p1)
-    l_rgt = lines.addByTwoPoints(l_bot.endSketchPoint, p2)
-    l_top = lines.addByTwoPoints(l_rgt.endSketchPoint, p3)
-    l_lft = lines.addByTwoPoints(l_top.endSketchPoint, l_bot.startSketchPoint)
+        l_bot = lines.addByTwoPoints(p0, p1)
+        l_rgt = lines.addByTwoPoints(l_bot.endSketchPoint, p2)
+        l_top = lines.addByTwoPoints(l_rgt.endSketchPoint, p3)
+        l_lft = lines.addByTwoPoints(l_top.endSketchPoint, l_bot.startSketchPoint)
 
-    gc.addHorizontal(l_bot)
-    gc.addHorizontal(l_top)
-    gc.addVertical(l_lft)
-    gc.addVertical(l_rgt)
+        gc.addHorizontal(l_bot)
+        gc.addHorizontal(l_top)
+        gc.addVertical(l_lft)
+        gc.addVertical(l_rgt)
 
-    dw = dims.addDistanceDimension(
-        l_bot.startSketchPoint, l_bot.endSketchPoint,
-        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
-        adsk.core.Point3D.create(cx, cy - h / 2.0 - 0.3, 0.0),
-    )
-    dw.parameter.expression = w_s
-
-    dh = dims.addDistanceDimension(
-        l_lft.startSketchPoint, l_lft.endSketchPoint,
-        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
-        adsk.core.Point3D.create(cx - w / 2.0 - 0.3, cy, 0.0),
-    )
-    dh.parameter.expression = h_s
-
-    origin_pt = sk.originPoint
-    if abs(cx - w / 2.0) < 1e-6:
-        gc.addVerticalPoints(origin_pt, l_lft.startSketchPoint)
-    elif cx_s.strip() in ("0", "0 mm"):
-        dx = dims.addDistanceDimension(
-            origin_pt, l_lft.startSketchPoint,
+        dw = dims.addDistanceDimension(
+            l_bot.startSketchPoint, l_bot.endSketchPoint,
             adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
-            adsk.core.Point3D.create(cx - w / 4.0, cy - h / 2.0 - 0.6, 0.0),
+            adsk.core.Point3D.create(cx, cy - h / 2.0 - 0.3, 0.0),
         )
-        dx.parameter.expression = f"({w_s}) / 2"
-    else:
-        dx = dims.addDistanceDimension(
-            origin_pt, l_lft.startSketchPoint,
-            adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
-            adsk.core.Point3D.create((cx - w / 2.0) / 2.0, cy - h / 2.0 - 0.6, 0.0),
-        )
-        dx.parameter.expression = f"abs(({cx_s}) - ({w_s}) / 2)"
+        dw.parameter.expression = w_s
 
-    if abs(cy - h / 2.0) < 1e-6:
-        gc.addHorizontalPoints(origin_pt, l_bot.startSketchPoint)
-    elif cy_s.strip() in ("0", "0 mm"):
-        dy = dims.addDistanceDimension(
-            origin_pt, l_bot.startSketchPoint,
+        dh = dims.addDistanceDimension(
+            l_lft.startSketchPoint, l_lft.endSketchPoint,
             adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
-            adsk.core.Point3D.create(cx - w / 2.0 - 0.6, cy - h / 4.0, 0.0),
+            adsk.core.Point3D.create(cx - w / 2.0 - 0.3, cy, 0.0),
         )
-        dy.parameter.expression = f"({h_s}) / 2"
-    else:
-        dy = dims.addDistanceDimension(
-            origin_pt, l_bot.startSketchPoint,
-            adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
-            adsk.core.Point3D.create(cx - w / 2.0 - 0.6, (cy - h / 2.0) / 2.0, 0.0),
-        )
-        dy.parameter.expression = f"abs(({cy_s}) - ({h_s}) / 2)"
+        dh.parameter.expression = h_s
 
-    out = [l_bot, l_rgt, l_top, l_lft]
-    if construction:
-        for ln in out:
-            ln.isConstruction = True
+        origin_pt = sk.originPoint
+        if abs(cx - w / 2.0) < 1e-6:
+            gc.addVerticalPoints(origin_pt, l_lft.startSketchPoint)
+        elif cx_s.strip() in ("0", "0 mm"):
+            dx = dims.addDistanceDimension(
+                origin_pt, l_lft.startSketchPoint,
+                adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                adsk.core.Point3D.create(cx - w / 4.0, cy - h / 2.0 - 0.6, 0.0),
+            )
+            dx.parameter.expression = f"({w_s}) / 2"
+        else:
+            dx = dims.addDistanceDimension(
+                origin_pt, l_lft.startSketchPoint,
+                adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                adsk.core.Point3D.create((cx - w / 2.0) / 2.0, cy - h / 2.0 - 0.6, 0.0),
+            )
+            dx.parameter.expression = f"abs(({cx_s}) - ({w_s}) / 2)"
+
+        if abs(cy - h / 2.0) < 1e-6:
+            gc.addHorizontalPoints(origin_pt, l_bot.startSketchPoint)
+        elif cy_s.strip() in ("0", "0 mm"):
+            dy = dims.addDistanceDimension(
+                origin_pt, l_bot.startSketchPoint,
+                adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                adsk.core.Point3D.create(cx - w / 2.0 - 0.6, cy - h / 4.0, 0.0),
+            )
+            dy.parameter.expression = f"({h_s}) / 2"
+        else:
+            dy = dims.addDistanceDimension(
+                origin_pt, l_bot.startSketchPoint,
+                adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                adsk.core.Point3D.create(cx - w / 2.0 - 0.6, (cy - h / 2.0) / 2.0, 0.0),
+            )
+            dy.parameter.expression = f"abs(({cy_s}) - ({h_s}) / 2)"
+
+        out = [l_bot, l_rgt, l_top, l_lft]
+        if construction:
+            for ln in out:
+                ln.isConstruction = True
     return out
 
 
@@ -1509,43 +1510,44 @@ def add_concentric_circles(
 
     out = []
     anchor_pt = None
-    for idx, d_raw in enumerate(dias):
-        d_s = _s(d_raw)
-        r = um.evaluateExpression(d_s, "cm") / 2.0
-        if anchor_pt is None:
-            c = circles.addByCenterRadius(adsk.core.Point3D.create(cx, cy, 0.0), r)
-            anchor_pt = c.centerSketchPoint
-            if abs(cx) < 1e-6 and abs(cy) < 1e-6:
-                gc.addCoincident(origin_pt, anchor_pt)
+    with edit_sketch(sk):
+        for idx, d_raw in enumerate(dias):
+            d_s = _s(d_raw)
+            r = um.evaluateExpression(d_s, "cm") / 2.0
+            if anchor_pt is None:
+                c = circles.addByCenterRadius(adsk.core.Point3D.create(cx, cy, 0.0), r)
+                anchor_pt = c.centerSketchPoint
+                if abs(cx) < 1e-6 and abs(cy) < 1e-6:
+                    gc.addCoincident(origin_pt, anchor_pt)
+                else:
+                    if abs(cx) < 1e-6:
+                        gc.addVerticalPoints(origin_pt, anchor_pt)
+                    else:
+                        dx = dims.addDistanceDimension(
+                            origin_pt, anchor_pt,
+                            adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                            adsk.core.Point3D.create(cx / 2.0, cy - 0.25, 0.0),
+                        )
+                        dx.parameter.expression = f"abs({cx_s})"
+                    if abs(cy) < 1e-6:
+                        gc.addHorizontalPoints(origin_pt, anchor_pt)
+                    else:
+                        dy = dims.addDistanceDimension(
+                            origin_pt, anchor_pt,
+                            adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                            adsk.core.Point3D.create(cx - 0.25, cy / 2.0, 0.0),
+                        )
+                        dy.parameter.expression = f"abs({cy_s})"
             else:
-                if abs(cx) < 1e-6:
-                    gc.addVerticalPoints(origin_pt, anchor_pt)
-                else:
-                    dx = dims.addDistanceDimension(
-                        origin_pt, anchor_pt,
-                        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
-                        adsk.core.Point3D.create(cx / 2.0, cy - 0.25, 0.0),
-                    )
-                    dx.parameter.expression = f"abs({cx_s})"
-                if abs(cy) < 1e-6:
-                    gc.addHorizontalPoints(origin_pt, anchor_pt)
-                else:
-                    dy = dims.addDistanceDimension(
-                        origin_pt, anchor_pt,
-                        adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
-                        adsk.core.Point3D.create(cx - 0.25, cy / 2.0, 0.0),
-                    )
-                    dy.parameter.expression = f"abs({cy_s})"
-        else:
-            c = circles.addByCenterRadius(anchor_pt, r)
-        ang = 0.785 + 0.35 * idx
-        dd = dims.addDiameterDimension(
-            c, adsk.core.Point3D.create(cx + r * math.cos(ang), cy + r * math.sin(ang), 0.0)
-        )
-        dd.parameter.expression = d_s
-        if construction:
-            c.isConstruction = True
-        out.append(c)
+                c = circles.addByCenterRadius(anchor_pt, r)
+            ang = 0.785 + 0.35 * idx
+            dd = dims.addDiameterDimension(
+                c, adsk.core.Point3D.create(cx + r * math.cos(ang), cy + r * math.sin(ang), 0.0)
+            )
+            dd.parameter.expression = d_s
+            if construction:
+                c.isConstruction = True
+            out.append(c)
     return out
 
 
@@ -1561,23 +1563,24 @@ def add_hole_pattern(
 ) -> tuple:
     """Draw a 4-corner rectangular hole pattern on a construction rectangle; returns `(corner_points, circles)`."""
     des = design or sk.parentComponent.parentDesign
-    l_bot, _l_rgt, l_top, _l_lft = add_center_rect(
-        sk, cx_expr, cy_expr, pitch_x_expr, pitch_y_expr, construction=True, design=des
-    )
-    pts = [l_bot.startSketchPoint, l_bot.endSketchPoint, l_top.startSketchPoint, l_top.endSketchPoint]
-    circles = []
-    if dia_expr is not None:
-        d_s = dia_expr if isinstance(dia_expr, str) else f"{float(dia_expr):.6g} mm"
-        r = des.unitsManager.evaluateExpression(d_s, "cm") / 2.0
-        for pt in pts:
-            circles.append(sk.sketchCurves.sketchCircles.addByCenterRadius(pt, r))
-        p0g = pts[0].geometry
-        dd = sk.sketchDimensions.addDiameterDimension(
-            circles[0], adsk.core.Point3D.create(p0g.x - 0.3, p0g.y - 0.3, 0.0)
+    with edit_sketch(sk):
+        l_bot, _l_rgt, l_top, _l_lft = add_center_rect(
+            sk, cx_expr, cy_expr, pitch_x_expr, pitch_y_expr, construction=True, design=des
         )
-        dd.parameter.expression = d_s
-        for c_other in circles[1:]:
-            sk.geometricConstraints.addEqual(circles[0], c_other)
+        pts = [l_bot.startSketchPoint, l_bot.endSketchPoint, l_top.startSketchPoint, l_top.endSketchPoint]
+        circles = []
+        if dia_expr is not None:
+            d_s = dia_expr if isinstance(dia_expr, str) else f"{float(dia_expr):.6g} mm"
+            r = des.unitsManager.evaluateExpression(d_s, "cm") / 2.0
+            for pt in pts:
+                circles.append(sk.sketchCurves.sketchCircles.addByCenterRadius(pt, r))
+            p0g = pts[0].geometry
+            dd = sk.sketchDimensions.addDiameterDimension(
+                circles[0], adsk.core.Point3D.create(p0g.x - 0.3, p0g.y - 0.3, 0.0)
+            )
+            dd.parameter.expression = d_s
+            for c_other in circles[1:]:
+                sk.geometricConstraints.addEqual(circles[0], c_other)
     return pts, circles
 
 
@@ -1606,67 +1609,68 @@ def add_camber_arc(
     r_out_cm = um.evaluateExpression(dout_s, "cm") / 2.0
     r_sweep_cm = float(r_sweep_mm) / 10.0
 
-    c_in, c_out = add_concentric_circles(sk, cx_s, cy_s, [din_s, dout_s], construction=True, design=des)
-    ctr_pt = c_in.centerSketchPoint
+    with edit_sketch(sk):
+        c_in, c_out = add_concentric_circles(sk, cx_s, cy_s, [din_s, dout_s], construction=True, design=des)
+        ctr_pt = c_in.centerSketchPoint
 
-    lines = sk.sketchCurves.sketchLines
-    arcs = sk.sketchCurves.sketchArcs
-    gc = sk.geometricConstraints
-    dims = sk.sketchDimensions
+        lines = sk.sketchCurves.sketchLines
+        arcs = sk.sketchCurves.sketchArcs
+        gc = sk.geometricConstraints
+        dims = sk.sketchDimensions
 
-    ref_x = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(cx + 1.0, cy, 0.0))
-    ref_x.isConstruction = True
-    gc.addHorizontal(ref_x)
-    d_ref = dims.addDistanceDimension(
-        ctr_pt, ref_x.endSketchPoint,
-        adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
-        adsk.core.Point3D.create(cx + 0.5, cy - 0.2, 0.0),
-    )
-    d_ref.parameter.expression = "10 mm"
-
-    t_in = math.radians(theta_in_deg)
-    t_out = math.radians(theta_out_deg)
-    x0, y0 = cx + r_in_cm * math.cos(t_in), cy + r_in_cm * math.sin(t_in)
-    x1, y1 = cx + r_out_cm * math.cos(t_out), cy + r_out_cm * math.sin(t_out)
-
-    ray_in = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x0, y0, 0.0))
-    ray_in.isConstruction = True
-    gc.addCoincident(ray_in.endSketchPoint, c_in)
-    if abs(theta_in_deg) < 1e-6:
-        gc.addHorizontal(ray_in)
-    else:
-        tm_i = 0.5 * t_in
-        da_i = dims.addAngularDimension(
-            ref_x, ray_in,
-            adsk.core.Point3D.create(cx + 0.55 * r_in_cm * math.cos(tm_i), cy + 0.55 * r_in_cm * math.sin(tm_i), 0.0),
+        ref_x = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(cx + 1.0, cy, 0.0))
+        ref_x.isConstruction = True
+        gc.addHorizontal(ref_x)
+        d_ref = dims.addDistanceDimension(
+            ctr_pt, ref_x.endSketchPoint,
+            adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+            adsk.core.Point3D.create(cx + 0.5, cy - 0.2, 0.0),
         )
-        da_i.parameter.expression = f"{theta_in_deg} deg"
+        d_ref.parameter.expression = "10 mm"
 
-    ray_out = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x1, y1, 0.0))
-    ray_out.isConstruction = True
-    gc.addCoincident(ray_out.endSketchPoint, c_out)
-    tm_o = 0.5 * t_out
-    da_o = dims.addAngularDimension(
-        ref_x, ray_out,
-        adsk.core.Point3D.create(cx + 0.65 * r_out_cm * math.cos(tm_o), cy + 0.65 * r_out_cm * math.sin(tm_o), 0.0),
-    )
-    da_o.parameter.expression = f"{theta_out_deg} deg"
+        t_in = math.radians(theta_in_deg)
+        t_out = math.radians(theta_out_deg)
+        x0, y0 = cx + r_in_cm * math.cos(t_in), cy + r_in_cm * math.sin(t_in)
+        x1, y1 = cx + r_out_cm * math.cos(t_out), cy + r_out_cm * math.sin(t_out)
 
-    dx, dy = x1 - x0, y1 - y0
-    chord = math.hypot(dx, dy)
-    ul_x, ul_y = -dy / chord, dx / chord
-    sagitta = r_sweep_cm - math.sqrt(max(1e-9, r_sweep_cm * r_sweep_cm - (chord * 0.5) ** 2))
-    sign = -1.0 if ccw_scoop else 1.0
-    mx = 0.5 * (x0 + x1) + sign * sagitta * ul_x
-    my = 0.5 * (y0 + y1) + sign * sagitta * ul_y
+        ray_in = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x0, y0, 0.0))
+        ray_in.isConstruction = True
+        gc.addCoincident(ray_in.endSketchPoint, c_in)
+        if abs(theta_in_deg) < 1e-6:
+            gc.addHorizontal(ray_in)
+        else:
+            tm_i = 0.5 * t_in
+            da_i = dims.addAngularDimension(
+                ref_x, ray_in,
+                adsk.core.Point3D.create(cx + 0.55 * r_in_cm * math.cos(tm_i), cy + 0.55 * r_in_cm * math.sin(tm_i), 0.0),
+            )
+            da_i.parameter.expression = f"{theta_in_deg} deg"
 
-    arc = arcs.addByThreePoints(
-        ray_in.endSketchPoint,
-        adsk.core.Point3D.create(mx, my, 0.0),
-        ray_out.endSketchPoint,
-    )
-    dr = dims.addRadialDimension(arc, adsk.core.Point3D.create(mx + 0.25, my - 0.25, 0.0))
-    dr.parameter.expression = f"{r_sweep_mm} mm"
+        ray_out = lines.addByTwoPoints(ctr_pt, adsk.core.Point3D.create(x1, y1, 0.0))
+        ray_out.isConstruction = True
+        gc.addCoincident(ray_out.endSketchPoint, c_out)
+        tm_o = 0.5 * t_out
+        da_o = dims.addAngularDimension(
+            ref_x, ray_out,
+            adsk.core.Point3D.create(cx + 0.65 * r_out_cm * math.cos(tm_o), cy + 0.65 * r_out_cm * math.sin(tm_o), 0.0),
+        )
+        da_o.parameter.expression = f"{theta_out_deg} deg"
+
+        dx, dy = x1 - x0, y1 - y0
+        chord = math.hypot(dx, dy)
+        ul_x, ul_y = -dy / chord, dx / chord
+        sagitta = r_sweep_cm - math.sqrt(max(1e-9, r_sweep_cm * r_sweep_cm - (chord * 0.5) ** 2))
+        sign = -1.0 if ccw_scoop else 1.0
+        mx = 0.5 * (x0 + x1) + sign * sagitta * ul_x
+        my = 0.5 * (y0 + y1) + sign * sagitta * ul_y
+
+        arc = arcs.addByThreePoints(
+            ray_in.endSketchPoint,
+            adsk.core.Point3D.create(mx, my, 0.0),
+            ray_out.endSketchPoint,
+        )
+        dr = dims.addRadialDimension(arc, adsk.core.Point3D.create(mx + 0.25, my - 0.25, 0.0))
+        dr.parameter.expression = f"{r_sweep_mm} mm"
     return arc
 
 
@@ -2557,20 +2561,41 @@ def extrude_distance(
     start_offset_expr: Optional[str] = None,
     sketch_occ: Optional[adsk.fusion.Occurrence] = None,
     taper_angle_expr: Optional[str] = None,
+    symmetric: bool = False,
+    full_length: bool = False,
 ) -> adsk.fusion.ExtrudeFeature:
-    """Extrude by an fx expression (accepts 'new'/'join'/'cut'/'intersect' or enum, optional taper_angle_expr) and assert health."""
+    """Extrude by an fx expression (accepts 'new'/'join'/'cut'/'intersect' or enum; direction='positive'|'negative'|'symmetric'|enum; optional taper_angle_expr) and assert health."""
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     ext_in = comp.features.extrudeFeatures.createInput(profile, op)
     if start_offset_expr:
         ext_in.startExtent = adsk.fusion.OffsetStartDefinition.create(
             adsk.core.ValueInput.createByString(start_offset_expr)
         )
-    ext_dir = direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ)
-    dist_def = adsk.fusion.DistanceExtentDefinition.create(adsk.core.ValueInput.createByString(expr))
-    if taper_angle_expr:
-        ext_in.setOneSideExtent(dist_def, ext_dir, adsk.core.ValueInput.createByString(str(taper_angle_expr)))
+    dir_str = direction.strip().lower() if isinstance(direction, str) else None
+    is_sym = bool(symmetric) or (dir_str == "symmetric")
+    if is_sym:
+        if taper_angle_expr:
+            ext_in.setSymmetricExtent(
+                adsk.core.ValueInput.createByString(expr),
+                bool(full_length),
+                adsk.core.ValueInput.createByString(str(taper_angle_expr)),
+            )
+        else:
+            ext_in.setSymmetricExtent(adsk.core.ValueInput.createByString(expr), bool(full_length))
     else:
-        ext_in.setOneSideExtent(dist_def, ext_dir)
+        if dir_str == "positive":
+            ext_dir = adsk.fusion.ExtentDirections.PositiveExtentDirection
+        elif dir_str == "negative":
+            ext_dir = adsk.fusion.ExtentDirections.NegativeExtentDirection
+        elif direction is not None:
+            ext_dir = direction
+        else:
+            ext_dir = _auto_cut_direction(profile, op, participant_bodies, sketch_occ)
+        dist_def = adsk.fusion.DistanceExtentDefinition.create(adsk.core.ValueInput.createByString(expr))
+        if taper_angle_expr:
+            ext_in.setOneSideExtent(dist_def, ext_dir, adsk.core.ValueInput.createByString(str(taper_angle_expr)))
+        else:
+            ext_in.setOneSideExtent(dist_def, ext_dir)
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
     feat = comp.features.extrudeFeatures.add(ext_in)
@@ -3418,6 +3443,166 @@ def add_tapped_holes(
 
 # Assembly, Hardware Ownership, Kinematics, Sweeps, & Stress Testing
 
+def offset_plane(
+    comp: adsk.fusion.Component,
+    base_plane,
+    offset_expr: str,
+    name: Optional[str] = None,
+) -> adsk.fusion.ConstructionPlane:
+    """Create a named offset ConstructionPlane driven by a string expression (prefer Origin/Master Datums/start_offset_expr first)."""
+    inp = comp.constructionPlanes.createInput()
+    inp.setByOffset(base_plane, adsk.core.ValueInput.createByString(str(offset_expr)))
+    pl = comp.constructionPlanes.add(inp)
+    if name:
+        pl.name = name
+    assert_healthy(pl, name or "OffsetPlane")
+    return pl
+
+
+def purge_part(
+    design: adsk.fusion.Design,
+    part_name: str,
+    *,
+    group_name: Optional[str] = None,
+) -> dict:
+    """Idempotently remove a custom part's TimelineGroup, component timeline orphans, dangling joints, and root Occurrence(s)."""
+    import re
+    root = design.rootComponent
+    tl = design.timeline
+    grp_names = {str(part_name)}
+    if group_name:
+        grp_names.add(str(group_name))
+
+    # Separator-aware regex (space is PART of Fusion component names like "Handle Bar"!) so purging "Handle" never deletes "Handle Bar".
+    name_pat = re.compile(r"(?:^|[_:/])" + re.escape(str(part_name)) + r"(?:$|[_:/])")
+
+    # Count total occurrences referencing each component so shared components aren't stripped out from sibling instances.
+    comp_total_refs: Dict[str, int] = {}
+    comp_target_refs: Dict[str, int] = {}
+    target_occ_tokens = set()
+    for oi in range(root.occurrences.count):
+        oc = root.occurrences.item(oi)
+        ctok = getattr(getattr(oc, "component", None), "entityToken", None)
+        if ctok:
+            comp_total_refs[ctok] = comp_total_refs.get(ctok, 0) + 1
+        if getattr(oc.component, "name", None) == part_name or getattr(oc, "name", "").split(":")[0] == part_name:
+            otok = getattr(oc, "entityToken", None)
+            if otok:
+                target_occ_tokens.add(otok)
+            if ctok:
+                comp_target_refs[ctok] = comp_target_refs.get(ctok, 0) + 1
+
+    # Only delete component-level features when ALL occurrences of that component are being purged.
+    target_comp_tokens = {
+        tok for tok, cnt in comp_target_refs.items()
+        if comp_total_refs.get(tok, 0) <= cnt
+    }
+    errors: List[str] = []
+
+    deleted_groups = []
+    tgs = getattr(tl, "timelineGroups", None)
+    if tgs is not None:
+        for gi in range(tgs.count - 1, -1, -1):
+            g = tgs.item(gi)
+            if getattr(g, "name", None) in grp_names:
+                gname = str(getattr(g, "name", ""))
+                try:
+                    if not g.isCollapsed:
+                        g.isCollapsed = True
+                except Exception:
+                    pass
+                try:
+                    g.deleteMe(True)
+                    deleted_groups.append(gname)
+                except Exception as exc:
+                    errors.append(f"group:{gname}: {exc}")
+
+    # Clean up dangling root Joints / AsBuiltJoints referencing any purged occurrence.
+    deleted_joints = []
+    if target_occ_tokens:
+        for jattr in ("joints", "asBuiltJoints"):
+            jcoll = getattr(root, jattr, None)
+            if jcoll is None:
+                continue
+            for ji in range(jcoll.count - 1, -1, -1):
+                jt = jcoll.item(ji)
+                try:
+                    o1 = getattr(jt, "occurrenceOne", None)
+                    o2 = getattr(jt, "occurrenceTwo", None)
+                    t1 = getattr(o1, "entityToken", None) if o1 is not None else None
+                    t2 = getattr(o2, "entityToken", None) if o2 is not None else None
+                    if (t1 in target_occ_tokens) or (t2 in target_occ_tokens):
+                        jname = str(getattr(jt, "name", ""))
+                        jt.deleteMe()
+                        deleted_joints.append(jname)
+                except Exception as exc:
+                    errors.append(f"joint:{getattr(jt, 'name', '')}: {exc}")
+
+    deleted_orphans = []
+    for ti in range(tl.count - 1, -1, -1):
+        it = tl.item(ti)
+        if getattr(it, "isGroup", False):
+            continue
+        ent = None
+        try:
+            ent = it.entity
+        except Exception:
+            ent = None
+        belongs = False
+        belongs_other_comp = False
+        if ent is not None:
+            pcomp = getattr(ent, "parentComponent", None) or getattr(ent, "component", None)
+            ptok = getattr(pcomp, "entityToken", None) if pcomp is not None else None
+            if ptok and ptok in target_comp_tokens:
+                belongs = True
+            elif ptok and ptok not in target_comp_tokens:
+                belongs_other_comp = True
+        hs = int(getattr(it, "healthState", 0) or 0)
+        iname = str(getattr(it, "name", "") or "")
+        is_named_orphan = (
+            (not belongs_other_comp)
+            and (hs not in (0, 3))
+            and bool(name_pat.search(iname))
+            and (getattr(it, "parentGroup", None) is None)
+        )
+        if belongs or is_named_orphan:
+            try:
+                if ent is not None and hasattr(ent, "deleteMe"):
+                    ent.deleteMe()
+                    deleted_orphans.append(iname)
+                elif hasattr(it, "deleteMe"):
+                    it.deleteMe()
+                    deleted_orphans.append(iname)
+            except Exception as exc:
+                errors.append(f"orphan:{iname}: {exc}")
+
+    deleted_occs = []
+    for oi in range(root.occurrences.count - 1, -1, -1):
+        oc = root.occurrences.item(oi)
+        if getattr(oc.component, "name", None) == part_name or getattr(oc, "name", "").split(":")[0] == part_name:
+            oname = str(getattr(oc, "name", ""))
+            try:
+                oc.deleteMe()
+                deleted_occs.append(oname)
+            except Exception as exc:
+                errors.append(f"occ:{oname}: {exc}")
+
+    remaining_unhealthy = [
+        u for u in unhealthy_timeline_items(design)
+        if name_pat.search(str(u.get("name", "")))
+    ]
+    return {
+        "purged": len(errors) == 0,
+        "part": part_name,
+        "deleted_groups": deleted_groups,
+        "deleted_joints": deleted_joints,
+        "deleted_orphans": deleted_orphans,
+        "deleted_occs": deleted_occs,
+        "remaining_unhealthy": remaining_unhealthy,
+        "errors": errors,
+    }
+
+
 def safe_group_timeline(
     design_or_tl,
     start_idx: int,
@@ -3451,7 +3636,10 @@ def safe_group_timeline(
                     prev_start -= 1
                 else:
                     break
-            grp_idx = getattr(prev_grp, "index", None)
+            try:
+                grp_idx = getattr(prev_grp, "index", None)
+            except Exception:
+                grp_idx = None
             if isinstance(grp_idx, int) and grp_idx >= 0:
                 prev_start = min(prev_start, grp_idx)
             tl_before = int(tl.count)
@@ -4626,6 +4814,7 @@ def verify_part_gate(
     check_neighbors: bool = True,
     check_dfm: bool = True,
     check_coaxial: bool = True,
+    check_hygiene: bool = True,
     approved_material_changes: Optional[Sequence[str]] = None,
 ) -> dict:
     """Per-part shift-left quality gate: delegates to `cad_parity.verify_part_parity()` in cleanup mode or runs greenfield checks."""
@@ -4647,6 +4836,7 @@ def verify_part_gate(
             check_neighbors=check_neighbors,
             check_dfm=check_dfm,
             check_coaxial=check_coaxial,
+            check_hygiene=check_hygiene,
             approved_material_changes=approved_material_changes,
         )
 
@@ -4749,6 +4939,19 @@ def verify_part_gate(
         except Exception:
             pass
 
+    timeline_hygiene = None
+    if check_hygiene:
+        try:
+            hyg_full = _ad.audit_timeline_hygiene(design, part_names=names, check_global=True)
+            if hyg_full.get("verdict") != "PASS":
+                reasons.extend(hyg_full.get("reasons", []))
+                timeline_hygiene = hyg_full
+            else:
+                timeline_hygiene = {"verdict": "PASS"}
+        except Exception as exc:
+            reasons.append(f"TIMELINE_HYGIENE_ERROR: {exc}")
+            timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
+
     return {
         "verdict": "PASS" if not reasons else "FAIL",
         "mode": "greenfield",
@@ -4760,6 +4963,7 @@ def verify_part_gate(
         "neighbor_interferences": neighbor_interferences[:10],
         "dfm_findings": dfm_findings[:10],
         "coaxial_misalignments": coaxial_misalignments[:10],
+        "timeline_hygiene": timeline_hygiene,
         "reasons": reasons,
     }
 
@@ -5035,7 +5239,16 @@ def full_signoff_bundle(
         sweep_result = {"status": "SKIPPED", "poses": []}
 
     precollected = _precollect_signoff_solids(design, include_parity=bool(parity_packet_path))
-    audit_full = _audit_mod.audit(design, detailed=True, precollected=precollected)
+    _signoff_packet = None
+    if parity_packet_path and os.path.exists(str(parity_packet_path)):
+        try:
+            with open(str(parity_packet_path), "r", encoding="utf-8") as _pf:
+                _signoff_packet = json.load(_pf)
+        except Exception:
+            _signoff_packet = None
+    audit_full = _call_with_supported_kwargs(
+        _audit_mod.audit, design, detailed=True, precollected=precollected, packet=_signoff_packet
+    )
     if (
         isinstance(audit_full, dict)
         and audit_full.get("response_format") != "concise"
@@ -5189,6 +5402,10 @@ def full_signoff_bundle(
         "elapsed_s": full_payload["elapsed_s"],
         "clean_fingerprint": full_payload["clean_fingerprint"],
         "truncated": bool(audit_report.get("truncated", False)),
+        "timeline_hygiene_verdict": (
+            (audit_full.get("timeline_hygiene") or {}).get("verdict")
+            if isinstance(audit_full, dict) else None
+        ),
         "fail_reasons": fail_reasons,
         "stress_test": stress_result,
         "kinematic_sweep": sweep_inline,
@@ -5224,5 +5441,18 @@ def full_signoff_bundle(
         inline["brief_material_mismatches"] = mat_mis_list
 
     return inline
+
+
+def spec_from_digest(
+    digest_or_path,
+    *,
+    name: Optional[str] = None,
+    material: Optional[str] = None,
+    include_holes: bool = True,
+) -> dict:
+    """Build a ready-to-compile `compile_part()` spec skeleton directly from a `digest.json`."""
+    import cad_blueprint as _cb
+    return _cb.spec_from_digest(digest_or_path, name=name, material=material, include_holes=include_holes)
+
 
 

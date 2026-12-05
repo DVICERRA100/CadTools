@@ -150,6 +150,47 @@ class TestShape2DPrimitivesAndBooleans(unittest.TestCase):
         self.assertEqual(l2d.bounds(), (7.0, 2.0, 13.0, 8.0))
         self.assertIn("<circle", "".join(l2d.svg_outline()))
 
+    def test_is_symbolic_val_skips_numeric_literal_expressions(self):
+        self.assertFalse(shape2d._is_symbolic_val(12.5))
+        self.assertFalse(shape2d._is_symbolic_val("12.5 mm"))
+        self.assertFalse(shape2d._is_symbolic_val("-4.0"))
+        self.assertTrue(shape2d._is_symbolic_val("wall_t"))
+        self.assertTrue(shape2d._is_symbolic_val("wall_t + 2 mm"))
+
+    def test_loop2d_strict_validation_and_spec_from_digest(self):
+        # Bare vertex tuples fail immediately with actionable message
+        with self.assertRaises(ValueError):
+            shape2d.Loop2D([(0, 0), (10, 0), (10, 10)])
+        with self.assertRaises(ValueError):
+            shape2d.Loop2D([["L", 0, 0, 10]])  # wrong arity
+
+        # sdk.spec_from_digest converts a digest dict directly into a compile_part spec
+        digest = {
+            "component": "Bracket",
+            "material": "PA6-CF",
+            "bbox_mm": [0.0, 0.0, 5.0, 40.0, 20.0, 11.0],
+            "frame": {"u_axis": [1.0, 0.0, 0.0], "v_axis": [0.0, 1.0, 0.0], "w_axis": [0.0, 0.0, 1.0]},
+            "slices": [{
+                "coord_mm": 5.0,
+                "faces": [{
+                    "area_mm2": 800.0,
+                    "loops": [
+                        {"outer": True, "loops_2d": [[["L", 0, 0, 40, 0], ["L", 40, 0, 40, 20], ["L", 40, 20, 0, 20], ["L", 0, 20, 0, 0]]]},
+                        {"outer": False, "loops_2d": [[["C", 10, 10, 1.7]]]},  # fastener hole skipped from base extrude
+                    ],
+                }],
+            }],
+            "hole_ops": [{"op": "holes", "axis": [0, 0, 1], "dia_mm": 3.4, "origins_mm": [[10.0, 10.0, 11.0]]}],
+        }
+        spec = cad_sdk.spec_from_digest(digest)
+        self.assertEqual(spec["name"], "Bracket")
+        self.assertEqual(spec["ops"][0]["op"], "extrude")
+        self.assertEqual(spec["ops"][0]["plane"], "xy")
+        self.assertEqual(spec["ops"][0]["start_offset_expr"], "5.0 mm")
+        self.assertEqual(spec["ops"][0]["distance"], "6.0 mm")
+        self.assertEqual(spec["ops"][1]["op"], "holes")
+        self.assertEqual(spec["ops"][1]["points"], [(10.0, 10.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

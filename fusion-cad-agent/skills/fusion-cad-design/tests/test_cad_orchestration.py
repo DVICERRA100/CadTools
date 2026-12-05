@@ -1652,6 +1652,142 @@ class TestOptimizationsAndDiagnostics(unittest.TestCase):
         self.assertEqual(flat_clrs.count("Frame:1<->Mount:1"), 1)
         self.assertEqual(flat_clrs.count("Frame:1<->Arm:1"), 5)
 
+    def test_compile_part_coalesces_coplanar_ops_isolates_viewport_and_purges_on_replace(self):
+        import cad_compiler
+        import shape2d
+
+        # 1. Coplanar adjacent cuts coalesce into 1 op; distinct depths stay separate
+        ops = [
+            {"op": "extrude", "name": "CUT_L", "operation": "cut", "face_normal": (0, 0, 1), "distance": "3 mm", "shape": shape2d.Rect(-10, 0, 5, 5)},
+            {"op": "extrude", "name": "CUT_R", "operation": "cut", "face_normal": (0, 0, 1), "distance": "3 mm", "shape": shape2d.Rect(10, 0, 5, 5)},
+            {"op": "extrude", "name": "CUT_Deep", "operation": "cut", "face_normal": (0, 0, 1), "distance": "8 mm", "shape": shape2d.Rect(0, 0, 4, 4)},
+        ]
+        merged = cad_compiler._coalesce_coplanar_extrude_ops(ops)
+        self.assertEqual(len(merged), 2)
+        self.assertTrue(merged[0]["shape"].contains(-10, 0))
+        self.assertTrue(merged[0]["shape"].contains(10, 0))
+
+        # 2. compile_part(replace=True, isolate_viewport=True) purges, hides sibling during ops, and restores in finally
+        sib = types.SimpleNamespace(name="Linkage:1", isLightBulbOn=True, component=types.SimpleNamespace(name="Linkage", entityToken="t_sib"))
+        new_comp = types.SimpleNamespace(name="Plate", entityToken="t_new", bRepBodies=ff.FakeCollection())
+        new_occ = types.SimpleNamespace(name="Plate:1", isLightBulbOn=True, component=new_comp)
+        tl = ff.FakeTimeline()
+        root = types.SimpleNamespace(
+            occurrences=ff.FakeCollection([sib]),
+            parentDesign=types.SimpleNamespace(timeline=tl, rootComponent=None),
+        )
+        root.parentDesign.rootComponent = root
+
+        observed = {}
+
+        def _op_fn(comp, ctx):
+            observed["sib_visible_during_op"] = sib.isLightBulbOn
+            tl.push_item("EXT_Base")
+            return "ok"
+
+        with mock.patch.object(cad_sdk, "purge_part", return_value={"purged": True}) as m_purge, \
+             mock.patch.object(cad_sdk, "create_component", return_value=new_occ), \
+             mock.patch.object(cad_sdk, "safe_group_timeline", return_value=types.SimpleNamespace(name="Plate")):
+            res = cad_compiler.compile_part(
+                root,
+                {"name": "Plate", "ops": [{"name": "EXT_Base", "fn": _op_fn}]},
+                verify=False,
+                replace=True,
+                isolate_viewport=True,
+            )
+        self.assertEqual(res["verdict"], "PASS")
+        m_purge.assert_called_once()
+        self.assertFalse(observed["sib_visible_during_op"])
+        self.assertTrue(sib.isLightBulbOn)  # unconditionally restored!
+
+    def test_wave2_compile_part_mirror_revolve_group_error_and_purge_boundary(self):
+        """Wave-2: string plane shortcuts, declarative mirror op, group_error fails verdict, and purge_part boundary safety."""
+        import cad_compiler
+        import shape2d as s2d
+
+        # 1. Coalescing preserves mirror-referenced op names & records aliases on merged ops
+        ops = [
+            {"op": "extrude", "name": "EX_Rib", "plane": "xy", "operation": "join", "distance": "5 mm", "shape": s2d.Rect(0, 0, 10, 5)},
+            {"op": "extrude", "name": "EX_TabA", "plane": "xy", "operation": "join", "distance": "5 mm", "shape": s2d.Rect(20, 0, 4, 4)},
+            {"op": "extrude", "name": "EX_TabB", "plane": "xy", "operation": "join", "distance": "5 mm", "shape": s2d.Rect(30, 0, 4, 4)},
+            {"op": "mirror", "name": "MIR_Rib", "features": ["EX_Rib"], "plane": "yz"},
+        ]
+        merged = cad_compiler._coalesce_coplanar_extrude_ops(ops)
+        # EX_Rib is referenced by mirror -> NOT coalesced with EX_TabA; EX_TabA + EX_TabB ARE coalesced!
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["name"], "EX_Rib")
+        self.assertEqual(merged[1]["_aliases"], ["EX_TabB"])
+
+        # 2. compile_part fails when safe_group_timeline raises (C3 fail-closed)
+        tl = ff.FakeTimeline()
+        des = types.SimpleNamespace(timeline=tl, materials=ff.FakeDocumentMaterials([]))
+        comp = types.SimpleNamespace(
+            name="Cover", parentDesign=des, bRepBodies=ff.FakeCollection([]),
+            xYConstructionPlane="PL_XY", xZConstructionPlane="PL_XZ", yZConstructionPlane="PL_YZ",
+        )
+        occ = types.SimpleNamespace(name="Cover:1", component=comp, isLightBulbOn=True)
+        root = types.SimpleNamespace(parentDesign=des, occurrences=ff.FakeCollection([occ]))
+
+        def _op_two(c, ctx):
+            tl.push_item("SK_1")
+            tl.push_item("EX_1")
+            return "f1"
+
+        with mock.patch.object(cad_sdk, "create_component", return_value=occ), \
+             mock.patch.object(cad_sdk, "mirror_features", return_value="mir1") as m_mir, \
+             mock.patch.object(cad_sdk, "safe_group_timeline", side_effect=RuntimeError("group overlap")):
+            res = cad_compiler.compile_part(
+                root,
+                {"name": "Cover", "ops": [
+                    {"name": "EX_1", "fn": _op_two},
+                    {"op": "mirror", "name": "MIR_1", "features": ["EX_1"], "plane": "yz"},
+                ]},
+                verify=False,
+            )
+        m_mir.assert_called_once_with(comp, ["f1"], "PL_YZ", name="MIR_1")
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertIn("group overlap", res["group_error"])
+
+        # 3. purge_part uses boundary matching ("Handle" must NOT delete "Handle Bar" orphan) + deletes dangling joint
+        deleted = []
+        occ_h = types.SimpleNamespace(
+            name="Handle:1", entityToken="occ_h",
+            component=types.SimpleNamespace(name="Handle", entityToken="comp_h"),
+            deleteMe=lambda: deleted.append("occ:Handle"),
+        )
+        occ_hb = types.SimpleNamespace(
+            name="Handle Bar:1", entityToken="occ_hb",
+            component=types.SimpleNamespace(name="Handle Bar", entityToken="comp_hb"),
+            deleteMe=lambda: deleted.append("occ:Handle Bar"),
+        )
+        jt_h = types.SimpleNamespace(
+            name="J_Handle", occurrenceOne=occ_h, occurrenceTwo=None,
+            deleteMe=lambda: deleted.append("joint:J_Handle"),
+        )
+        it_hb = types.SimpleNamespace(
+            name="CUT_Handle Bar_Slot", isGroup=False, healthState=2, parentGroup=None,
+            entity=types.SimpleNamespace(parentComponent=occ_hb.component, deleteMe=lambda: deleted.append("orphan:HB")),
+        )
+        it_h = types.SimpleNamespace(
+            name="CUT_Handle_Slot", isGroup=False, healthState=2, parentGroup=None,
+            entity=types.SimpleNamespace(parentComponent=None, deleteMe=lambda: deleted.append("orphan:H")),
+        )
+        tl_p = types.SimpleNamespace(count=2, item=lambda i: [it_hb, it_h][i], timelineGroups=ff.FakeCollection([]))
+        root_p = types.SimpleNamespace(
+            occurrences=ff.FakeCollection([occ_h, occ_hb]),
+            joints=ff.FakeCollection([jt_h]),
+            asBuiltJoints=ff.FakeCollection([]),
+        )
+        des_p = types.SimpleNamespace(rootComponent=root_p, timeline=tl_p)
+        with mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]):
+            pres = cad_sdk.purge_part(des_p, "Handle")
+        self.assertTrue(pres["purged"])
+        self.assertIn("joint:J_Handle", deleted)
+        self.assertIn("orphan:H", deleted)
+        self.assertIn("occ:Handle", deleted)
+        self.assertNotIn("orphan:HB", deleted)
+        self.assertNotIn("occ:Handle Bar", deleted)
+
 
 if __name__ == "__main__":
     unittest.main()

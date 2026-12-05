@@ -761,7 +761,295 @@ class TestAuditDesignTriageAndReporting(unittest.TestCase):
         self.assertNotIn("note", concise)
         self.assertNotIn("failures", concise)
         self.assertNotIn("interferences", concise)
+        self.assertNotIn("keepout_violations", concise)
         self.assertLess(len(json.dumps(concise, separators=(",", ":"))), 1200)
+
+    def test_structural_insert_not_hardware_leaf_and_keepout_helpers(self):
+        """Structural parts like 'Battery Insert' must NOT be misclassified as fasteners; keep-outs & Air placeholders must classify cleanly."""
+        import _geom_math
+        self.assertFalse(audit_design._is_hardware_leaf("Battery Insert:1", "Body1", "Battery Insert:1"))
+        self.assertFalse(audit_design._is_hardware_leaf("Battery Door:1", "Body1", "Battery Door:1"))
+        self.assertTrue(audit_design._is_hardware_leaf("M3 Heat-Set Insert:1", "Body1", "M3 Heat-Set Insert:1"))
+        self.assertTrue(_geom_math.is_keepout_entity("ANTENNA NO GO ZONE"))
+        self.assertTrue(_geom_math.is_keepout_entity("USB C CUTAWAY"))
+        self.assertTrue(_geom_math.is_keepout_entity("KEEP_OUT_Cable"))
+        self.assertTrue(_geom_math.is_keepout_entity("Lidar_FOV"))
+        self.assertTrue(_geom_math.is_ref_or_placeholder("Sun Gear Carrier Placeholder"))
+        self.assertTrue(_geom_math.is_ref_or_placeholder("Body1", "", "Air"))
+        # Real battery stand-ins MUST remain physical solids!
+        self.assertFalse(_geom_math.is_ref_or_placeholder("Body1", "Spektrum 22.2V 4000mAh Stand In", "ABS Plastic"))
+
+    def test_keepout_collection_even_when_hidden_and_violation_detection(self):
+        """Hidden NO GO zones and visible Air CUTAWAY zones are skipped from physical/hidden buckets and enforced by check_keepout_violations()."""
+        ko_hidden = types.SimpleNamespace(
+            name="ANTENNA NO GO ZONE", isSolid=True, isVisible=False, entityToken="tok_ko_ant",
+            material=types.SimpleNamespace(name="Air"),
+            boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)),
+            volume=8.0, nativeObject=None,
+        )
+        ko_visible = types.SimpleNamespace(
+            name="USB C CUTAWAY", isSolid=True, isVisible=True, entityToken="tok_ko_usb",
+            material=types.SimpleNamespace(name="Air"),
+            boundingBox=ff.FakeBoundingBox3D((5.0, 0.0, 0.0), (6.0, 1.0, 1.0)),
+            volume=1.0, nativeObject=None,
+        )
+        placeholder = types.SimpleNamespace(
+            name="Carrier Placeholder", isSolid=True, isVisible=True, entityToken="tok_ph",
+            material=types.SimpleNamespace(name="Air"),
+            boundingBox=ff.FakeBoundingBox3D((9.0, 0.0, 0.0), (10.0, 1.0, 1.0)),
+            volume=1.0, nativeObject=None,
+        )
+        intruder = types.SimpleNamespace(
+            name="Body1", isSolid=True, isVisible=True, entityToken="tok_shroud",
+            material=types.SimpleNamespace(name="PA6-CF"),
+            boundingBox=ff.FakeBoundingBox3D((1.0, 0.0, 0.0), (3.0, 2.0, 2.0)),
+            volume=8.0, nativeObject=None,
+        )
+        pcb_occ = types.SimpleNamespace(
+            name="SCOUT_PCB:1", fullPathName="SCOUT_PCB:1", isVisible=True, isLightBulbOn=True,
+            isReferencedComponent=True,
+            component=types.SimpleNamespace(name="SCOUT_PCB", attributes=ff.FakeAttributes()),
+            boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, 0.0), (10.0, 2.0, 2.0)),
+            bRepBodies=ff.FakeCollection([ko_hidden, ko_visible, placeholder]),
+            childOccurrences=ff.FakeCollection(),
+        )
+        shroud_occ = types.SimpleNamespace(
+            name="Front Shroud:1", fullPathName="Front Shroud:1", isVisible=True, isLightBulbOn=True,
+            isReferencedComponent=False,
+            component=types.SimpleNamespace(name="Front Shroud", attributes=ff.FakeAttributes()),
+            boundingBox=ff.FakeBoundingBox3D((1.0, 0.0, 0.0), (3.0, 2.0, 2.0)),
+            bRepBodies=ff.FakeCollection([intruder]),
+            childOccurrences=ff.FakeCollection(),
+        )
+        root = types.SimpleNamespace(
+            name="Root", bRepBodies=ff.FakeCollection(),
+            occurrences=ff.FakeCollection([pcb_occ, shroud_occ]),
+        )
+        rep = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
+        keepouts = []
+        recs = audit_design._collect_all_solids(root, rep, keepout_out=keepouts)
+        self.assertEqual([r["path"] for r in recs], ["Front Shroud:1/Body1"])
+        self.assertEqual(len(keepouts), 2)
+        self.assertEqual({k["path"] for k in keepouts}, {"SCOUT_PCB:1/ANTENNA NO GO ZONE", "SCOUT_PCB:1/USB C CUTAWAY"})
+        self.assertEqual(rep["hidden_custom_bodies"], [])
+
+        fake_adsk = ff.build_fake_adsk()
+
+        class _FakeDesign:
+            def createInterferenceInput(self, col):
+                return types.SimpleNamespace(entities=col, areCoincidentFacesIncluded=True)
+
+            def analyzeInterference(self, inp):
+                items = list(inp.entities._items)
+                if len(items) == 2 and {items[0].entityToken, items[1].entityToken} == {"tok_ko_ant", "tok_shroud"}:
+                    res = types.SimpleNamespace(
+                        entityOne=items[0], entityTwo=items[1],
+                        interferenceBody=types.SimpleNamespace(volume=0.05),
+                    )
+                    return ff.FakeCollection([res])
+                return ff.FakeCollection([])
+
+        with ff.patch_adsk([audit_design], fake_adsk):
+            viols = audit_design.check_keepout_violations(_FakeDesign(), recs, keepouts)
+        self.assertEqual(len(viols), 1)
+        self.assertEqual(viols[0]["keepout"], "SCOUT_PCB:1/ANTENNA NO GO ZONE")
+        self.assertFalse(viols[0]["keepout_visible"])
+        self.assertEqual(viols[0]["intruder"], "Front Shroud:1/Body1")
+        self.assertEqual(viols[0]["volume_mm3"], 50.0)
+
+    def test_audit_timeline_hygiene_catches_all_bloat_patterns_and_passes_clean_part(self):
+        """audit_timeline_hygiene() catches expanded groups, orphans, coplanar cuts, extruded holes, plane spam, mirror dupes, and aux combines."""
+        v3 = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)
+
+        def _make_sk(name, tok, offset_cm=0.0, ref_plane=None):
+            return types.SimpleNamespace(
+                name=name, entityToken=tok,
+                xDirection=v3(1.0, 0.0, 0.0), yDirection=v3(0.0, 1.0, 0.0),
+                origin=v3(0.0, 0.0, offset_cm), referencePlane=ref_plane,
+            )
+
+        def _make_ext(name, tok, sk, *, op=1, depth_cm=0.5, circle_d_mm=None, bbox_mm=None):
+            prof = types.SimpleNamespace(parentSketch=sk, profileLoops=ff.FakeCollection(), circle_diameter_mm=circle_d_mm)
+            ed = types.SimpleNamespace(objectType="adsk::fusion::DistanceExtentDefinition", distance=types.SimpleNamespace(value=depth_cm))
+            return types.SimpleNamespace(
+                name=name, entityToken=tok, operation=op, profile=prof,
+                startExtent=None, extentOne=ed, taperAngleOne=None,
+                isSuppressed=False, faces=ff.FakeCollection(), bbox_mm=bbox_mm,
+            )
+
+        cp1 = types.SimpleNamespace(name="PL_A", entityToken="cp1", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 2.0)))
+        cp2 = types.SimpleNamespace(name="PL_B", entityToken="cp2", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 2.0)))
+        cp3 = types.SimpleNamespace(name="PL_C", entityToken="cp3", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 3.0)))
+        cp4 = types.SimpleNamespace(name="PL_D", entityToken="cp4", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 4.0)))
+
+        sk1 = _make_sk("SK_P1", "sk1", 2.0, cp1)
+        sk2 = _make_sk("SK_P2", "sk2", 2.0, cp2)
+        sk3 = _make_sk("SK_H1", "sk3", 0.0)
+        e1 = _make_ext("CUT_Left", "e1", sk1, op=1, depth_cm=0.5, bbox_mm=[-20.0, -5.0, 15.0, -10.0, 5.0, 20.0])
+        e2 = _make_ext("CUT_Right", "e2", sk2, op=1, depth_cm=0.5, bbox_mm=[10.0, -5.0, 15.0, 20.0, 5.0, 20.0])
+        e3 = _make_ext("HOLE_M3", "e3", sk3, op=1, depth_cm=1.0, circle_d_mm=3.4)
+        cb = types.SimpleNamespace(name="CUT_WedgeBevel", operation=1, isSuppressed=False)
+
+        feats = types.SimpleNamespace(
+            count=12,
+            extrudeFeatures=ff.FakeCollection([e1, e2, e3]),
+            combineFeatures=ff.FakeCollection([cb]),
+            mirrorFeatures=ff.FakeCollection(),
+            loftFeatures=ff.FakeCollection(),
+            shellFeatures=ff.FakeCollection(),
+            splitBodyFeatures=ff.FakeCollection(),
+        )
+        body = types.SimpleNamespace(name="Part", isSolid=True, isVisible=True)
+        comp = types.SimpleNamespace(
+            name="MessyPart", entityToken="comp_messy",
+            constructionPlanes=ff.FakeCollection([cp1, cp2, cp3, cp4]),
+            sketches=ff.FakeCollection([sk1, sk2, sk3]),
+            features=feats,
+            bRepBodies=ff.FakeCollection([body]),
+            attributes=ff.FakeAttributes(),
+        )
+        occ = types.SimpleNamespace(
+            name="MessyPart:1", isReferencedComponent=False, component=comp,
+            isVisible=True, isLightBulbOn=True,
+        )
+        root = types.SimpleNamespace(name="Root", occurrences=ff.FakeCollection([occ]))
+
+        grp = ff.FakeTimelineGroup("MessyPart", [ff.FakeTimelineItem(f"f{i}") for i in range(6)])
+        grp.isCollapsed = False
+        orphan = ff.FakeTimelineItem("CUT_Orphan", health_state=1, error_msg="Profile missing")
+        tl = types.SimpleNamespace(
+            count=2,
+            item=lambda i: [grp, orphan][i],
+            timelineGroups=ff.FakeCollection([grp]),
+        )
+        des = types.SimpleNamespace(rootComponent=root, timeline=tl, attributes=ff.FakeAttributes())
+
+        fake_adsk = ff.build_fake_adsk()
+        with ff.patch_adsk([audit_design], fake_adsk):
+            res = audit_design.audit_timeline_hygiene(des, packet={"part_feature_counts": {"MessyPart": 6}})
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(len(res["expanded_groups"]), 1)
+        self.assertEqual(len(res["global_unhealthy"]), 1)
+        self.assertEqual(len(res["ungrouped_items"]), 1)
+        self.assertEqual(len(res["coplanar_duplicate_cuts"]), 1)
+        self.assertEqual(len(res["extruded_fastener_holes"]), 1)
+        self.assertEqual(len(res["duplicate_construction_planes"]), 1)
+        self.assertEqual(len(res["high_plane_ratio_components"]), 1)
+        self.assertEqual(len(res["mirror_duplicate_features"]), 1)
+        self.assertEqual(len(res["aux_cutter_combines"]), 1)
+        self.assertEqual(len(res["feature_budget_exceeded"]), 1)
+
+        # Clean consolidated component passes with zero failures
+        clean_feats = types.SimpleNamespace(
+            count=3,
+            extrudeFeatures=ff.FakeCollection([_make_ext("CUT_AllPockets", "ce1", sk1, op=1, depth_cm=0.5)]),
+            combineFeatures=ff.FakeCollection([types.SimpleNamespace(name="Lip_Combine", operation=1, isSuppressed=False)]),
+            mirrorFeatures=ff.FakeCollection(),
+            loftFeatures=ff.FakeCollection(),
+            shellFeatures=ff.FakeCollection(),
+            splitBodyFeatures=ff.FakeCollection(),
+        )
+        clean_comp = types.SimpleNamespace(
+            name="CleanPart", entityToken="comp_clean",
+            constructionPlanes=ff.FakeCollection([cp1]),
+            sketches=ff.FakeCollection([sk1]),
+            features=clean_feats,
+            bRepBodies=ff.FakeCollection([body]),
+            attributes=ff.FakeAttributes(),
+        )
+        clean_occ = types.SimpleNamespace(name="CleanPart:1", isReferencedComponent=False, component=clean_comp)
+        cgrp = ff.FakeTimelineGroup("CleanPart", [ff.FakeTimelineItem("c1"), ff.FakeTimelineItem("c2")])
+        cgrp.isCollapsed = True
+        ctl = types.SimpleNamespace(count=1, item=lambda i: cgrp, timelineGroups=ff.FakeCollection([cgrp]))
+        cdes = types.SimpleNamespace(
+            rootComponent=types.SimpleNamespace(name="Root", occurrences=ff.FakeCollection([clean_occ])),
+            timeline=ctl,
+            attributes=ff.FakeAttributes(),
+        )
+        with ff.patch_adsk([audit_design], fake_adsk):
+            cres = audit_design.audit_timeline_hygiene(cdes)
+        self.assertEqual(cres["verdict"], "PASS", cres["reasons"])
+
+    def test_wave2_hygiene_edge_cases_annulus_boss_lip_nested_cp_fallback_and_budget(self):
+        """Wave-2 fixes: C1 plane-sig fallback, C2 nested/Root walk, H7 annulus & boss clearance, H8 CB_Lip_Cut & Intersect, H10 Hole/Mirror budget exemption."""
+        v3 = lambda x, y, z: types.SimpleNamespace(x=x, y=y, z=z)
+
+        class _ThrowingSketch:
+            def __init__(self, name, tok, offset_cm):
+                self.name = name
+                self.entityToken = tok
+                self.xDirection = v3(1.0, 0.0, 0.0)
+                self.yDirection = v3(0.0, 1.0, 0.0)
+                self.origin = v3(0.0, 0.0, offset_cm)
+
+            @property
+            def referencePlane(self):
+                raise RuntimeError("InternalValidationError: face/plane inaccessible")
+
+        # 1. Annular O-ring groove (2 loops!) and Ø10mm RearBoss cut are NOT fastener holes
+        circ_curve = types.SimpleNamespace(geometry=types.SimpleNamespace(curveType=2, objectType="adsk::core::Circle3D", radius=0.5))
+        lp_out = types.SimpleNamespace(isOuter=True, profileCurves=ff.FakeCollection([circ_curve]))
+        lp_in = types.SimpleNamespace(isOuter=False, profileCurves=ff.FakeCollection([circ_curve]))
+        annular_prof = types.SimpleNamespace(profileLoops=ff.FakeCollection([lp_out, lp_in]))
+        single_10mm_prof = types.SimpleNamespace(profileLoops=ff.FakeCollection([lp_out]))
+        f_oring = types.SimpleNamespace(name="CUT_ORingGroove", profile=annular_prof)
+        f_boss = types.SimpleNamespace(name="CUT_BattInsert_RearBoss", profile=single_10mm_prof)
+        f_m3 = types.SimpleNamespace(name="CUT_M3_Bolt", profile=types.SimpleNamespace(
+            profileLoops=ff.FakeCollection([types.SimpleNamespace(
+                isOuter=True,
+                profileCurves=ff.FakeCollection([types.SimpleNamespace(geometry=types.SimpleNamespace(curveType=2, objectType="adsk::core::Circle3D", radius=0.17))])
+            )])
+        ))
+        self.assertIsNone(audit_design._extrude_fastener_circle_diameters_mm(f_oring))
+        self.assertIsNone(audit_design._extrude_fastener_circle_diameters_mm(f_boss))
+        self.assertEqual(audit_design._extrude_fastener_circle_diameters_mm(f_m3), [3.4])
+
+        # 2. C1 + C2 + H8 + H10: nested sub-assembly comp with throwing referencePlane, CB_Lip_Cut exempt, Intersect flagged, Hole/Mirror excluded from budget
+        cp_a = types.SimpleNamespace(name="PL_A", entityToken="t_cpa", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 1.5)))
+        cp_b = types.SimpleNamespace(name="PL_B", entityToken="t_cpb", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 2.5)))
+        cp_c = types.SimpleNamespace(name="PL_C", entityToken="t_cpc", geometry=types.SimpleNamespace(normal=v3(0, 0, 1), origin=v3(0, 0, 3.5)))
+        sks = [_ThrowingSketch(f"SK_{i}", f"sk_{i}", off) for i, off in enumerate((1.5, 2.5, 3.5, 0.0))]
+        sub_feats = types.SimpleNamespace(
+            count=11,  # 11 total, minus 4 holes/mirrors -> 7 <= limit 8!
+            extrudeFeatures=ff.FakeCollection([]),
+            holeFeatures=ff.FakeCollection([1, 2, 3]),
+            mirrorFeatures=ff.FakeCollection([1]),
+            combineFeatures=ff.FakeCollection([
+                types.SimpleNamespace(name="CB_Lip_Cut", operation=1, isSuppressed=False),
+                types.SimpleNamespace(name="COMB_TrimIntersect", operation=2, isSuppressed=False),
+            ]),
+            loftFeatures=ff.FakeCollection([]),
+            shellFeatures=ff.FakeCollection([]),
+            splitBodyFeatures=ff.FakeCollection([]),
+        )
+        sub_comp = types.SimpleNamespace(
+            name="NestedLeaf", entityToken="comp_nested",
+            constructionPlanes=ff.FakeCollection([cp_a, cp_b, cp_c]),
+            sketches=ff.FakeCollection(sks),
+            features=sub_feats,
+            bRepBodies=ff.FakeCollection([
+                types.SimpleNamespace(name="NestedLeaf", isSolid=True, isVisible=True),
+                types.SimpleNamespace(name="REF_Keepout", isSolid=True, isVisible=True),
+            ]),
+            attributes=ff.FakeAttributes(),
+        )
+        leaf_occ = types.SimpleNamespace(name="NestedLeaf:1", isReferencedComponent=False, component=sub_comp, childOccurrences=ff.FakeCollection([]))
+        asm_comp = types.SimpleNamespace(name="SubAsm", entityToken="comp_asm", constructionPlanes=ff.FakeCollection([]), sketches=ff.FakeCollection([]), features=None, bRepBodies=ff.FakeCollection([]), attributes=ff.FakeAttributes())
+        asm_occ = types.SimpleNamespace(name="SubAsm:1", isReferencedComponent=False, component=asm_comp, childOccurrences=ff.FakeCollection([leaf_occ]))
+        tl = types.SimpleNamespace(count=0, item=lambda i: None, timelineGroups=ff.FakeCollection([]))
+        des = types.SimpleNamespace(
+            rootComponent=types.SimpleNamespace(name="Root", occurrences=ff.FakeCollection([asm_occ]), bRepBodies=ff.FakeCollection([])),
+            timeline=tl,
+            attributes=ff.FakeAttributes(),
+        )
+        res = audit_design.audit_timeline_hygiene(des, packet={"part_feature_counts": {"NestedLeaf": 8}})
+        # C1 fallback caught 3/4 = 0.75 > 0.35 local_cp_sketches!
+        self.assertEqual(len(res["high_plane_ratio_components"]), 1)
+        self.assertEqual(res["high_plane_ratio_components"][0]["local_cp_sketches"], 3)
+        # H8: CB_Lip_Cut exempt, COMB_TrimIntersect flagged (even with REF_Keepout present!)
+        self.assertEqual([a["feature"] for a in res["aux_cutter_combines"]], ["COMB_TrimIntersect"])
+        # H10: HoleFeature + MirrorFeature excluded -> 11 - 4 = 7 <= 8 (PASS!)
+        self.assertEqual(res["feature_budget_exceeded"], [])
 
 
 if __name__ == "__main__":
