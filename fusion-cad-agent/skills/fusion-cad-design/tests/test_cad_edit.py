@@ -802,6 +802,393 @@ class TestCadEditRuntimeVerbs(unittest.TestCase):
         self.assertTrue(res_bad["rolled_back"])
         self.assertEqual(tl.count, tl_count_pre)
 
+    def test_w0_3_tier1_rollback_on_interference_tier2_honest_and_tier3_mid_timeline_rollback(self):
+        # 1. Tier-1 parameter edit fails on new interference -> MUST roll back parameter!
+        p_t = types.SimpleNamespace(name="wall_t", expression="3 mm", value=0.3, unit="mm")
+        p_cnt = types.SimpleNamespace(name="tooth_n", expression="12", value=12.0, unit="")
+        tl = ff.FakeTimeline([ff.FakeTimelineItem("Base")])
+        root = types.SimpleNamespace(occurrences=ff.FakeCollection([]), bRepBodies=ff.FakeCollection([]))
+
+        def _mod(params, vals):
+            for p, v in zip(params, vals):
+                s = str(v).replace("VAL(", "").rstrip(")")
+                p.expression = s
+                num = float(s.split()[0])
+                p.value = num / 10.0 if p.unit == "mm" else num
+            return True
+
+        des = types.SimpleNamespace(
+            rootComponent=root,
+            timeline=tl,
+            userParameters=ff.FakeCollection([p_t, p_cnt]),
+            allParameters=ff.FakeCollection([p_t, p_cnt]),
+            modifyParameters=_mod,
+        )
+        with (
+            ff.patch_adsk([ce, cad_sdk], ff.build_fake_adsk()),
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(cad_sdk, "load_brief", return_value=None),
+            mock.patch.object(audit_design, "_collect_all_solids", return_value=[{"top": "A:1", "comp": "A", "bbox": [0, 0, 0, 1, 1, 1], "is_custom": True}]),
+            mock.patch.object(
+                audit_design, "check_interferences",
+                side_effect=[
+                    {"interferences": [], "fastener_crash_interferences": []},
+                    {"interferences": [{"body1": "A", "body2": "B", "volume_mm3": 12.0}], "fastener_crash_interferences": []},
+                ],
+            ),
+        ):
+            res_t1 = ce.apply_timeline_edit(
+                des,
+                param_updates={"wall_t": "8 mm", "tooth_n": "16"},
+                atomic=True,
+                check_unseated_hardware=False,
+            )
+        self.assertEqual(res_t1["verdict"], "FAIL")
+        self.assertTrue(res_t1["rolled_back"])
+        self.assertEqual(p_t.expression, "3 mm")
+        self.assertEqual(p_cnt.expression, "12")
+        # Also verify unitless param_mm didn't scale 12 -> 120
+        cnt_chg = next(c for c in res_t1["param_changes"] if c["name"] == "tooth_n")
+        self.assertAlmostEqual(cnt_chg["old_mm"], 12.0, places=3)
+        self.assertAlmostEqual(cnt_chg["new_mm"], 16.0, places=3)
+
+        # 2. Tier-2 in-place edit_fn with delta_tl=0 that fails -> rolled_back MUST be False (honest!)
+        with (
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(cad_sdk, "load_brief", return_value=None),
+            mock.patch.object(audit_design, "audit_timeline_hygiene", side_effect=[
+                {"verdict": "PASS", "unused_master_datums": []},
+                {"verdict": "FAIL", "unused_master_datums": [{"name": "PL_Orphan"}]},
+            ]),
+        ):
+            res_t2 = ce.apply_timeline_edit(
+                des,
+                edit_fn=lambda d: "mutated_in_place",
+                expected_delta_timeline=0,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_t2["verdict"], "FAIL")
+        self.assertFalse(res_t2["rolled_back"])
+        self.assertTrue(any("unused_master_datums" in r for r in res_t2["reasons"]))
+
+        # 3. Tier-3 mid-timeline insertion rollback removes the inserted mid-item by entityToken!
+        deleted_tokens = []
+
+        class _TokItem:
+            def __init__(self, name, tok, parent_list):
+                self.name = name
+                self.entity = types.SimpleNamespace(
+                    entityToken=tok,
+                    deleteMe=lambda: (deleted_tokens.append(tok), parent_list.remove(self)),
+                )
+
+        items = []
+        items.append(_TokItem("Init", "tok-0", items))
+        items.append(_TokItem("End", "tok-2", items))
+        tl_mid = ff.FakeTimeline(items)
+        des_mid = types.SimpleNamespace(rootComponent=root, timeline=tl_mid, userParameters=ff.FakeCollection([]))
+
+        def _insert_mid(d):
+            d.timeline._items.insert(1, _TokItem("MidInsert", "tok-mid", d.timeline._items))
+
+        with (
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(audit_design, "audit_timeline_hygiene", return_value={"verdict": "PASS"}),
+        ):
+            res_t3 = ce.apply_timeline_edit(
+                des_mid,
+                edit_fn=_insert_mid,
+                expected_delta_timeline=0,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_t3["verdict"], "FAIL")
+        self.assertTrue(res_t3["rolled_back"])
+        self.assertEqual(deleted_tokens, ["tok-mid"])
+        self.assertEqual([it.name for it in tl_mid._items], ["Init", "End"])
+
+    def test_w0_3_collapsed_group_token_rollback_and_unresolved_raises_value_error(self):
+        class _CollapsedSub:
+            def __init__(self, name, tok, grp_ref, idx_val):
+                self.name = name
+                self.entity = types.SimpleNamespace(entityToken=tok)
+                self._grp = grp_ref
+                self._idx = idx_val
+                self.rolled = []
+
+            @property
+            def index(self):
+                if self._grp.isCollapsed:
+                    raise RuntimeError("2 : InternalValidationError : res >= 0")
+                return self._idx
+
+            def rollTo(self, before):
+                self.rolled.append(bool(before))
+
+        grp = ff.FakeTimelineGroup("Part A", [])
+        grp.isCollapsed = True
+        sub = _CollapsedSub("EX_Inside", "tok-inside-1", grp, 4)
+        grp._items.append(sub)
+        tl = ff.FakeTimeline([ff.FakeTimelineItem("Init"), grp])
+        tl.markerPosition = 2
+        des = types.SimpleNamespace(timeline=tl)
+
+        # Rollback by entityToken works even when group is collapsed & restores collapse state
+        with ce.edit_at_timeline_node(des, "tok-inside-1", roll_before=True) as node:
+            self.assertIs(node, sub)
+            self.assertFalse(grp.isCollapsed)
+        self.assertEqual(sub.rolled, [True])
+        self.assertTrue(grp.isCollapsed)
+
+        # Unresolved index or token raises ValueError instead of silently mutating at wrong marker
+        with self.assertRaises(ValueError):
+            with ce.edit_at_timeline_node(des, 999):
+                pass
+        with self.assertRaises(ValueError):
+            with ce.edit_at_timeline_node(des, "tok-does-not-exist"):
+                pass
+        with self.assertRaises(ValueError):
+            ce.edit_timeline_nodes(des, [(999, lambda d: None, "missing")])
+
+    def test_p0_5_mid_timeline_rollback_never_tail_trims_uses_delete_object_and_reports_honestly(self):
+        """P0-5: Mid-timeline rollback checks deleteMe() return, falls back to leaf.deleteObject(), never tail-truncates pre-existing features."""
+        root = types.SimpleNamespace(occurrences=ff.FakeCollection([]), bRepBodies=ff.FakeCollection([]))
+
+        # 1. Untokened mid-timeline insert where ent.deleteMe() returns False -> leaf.deleteObject() deletes it, tail preserved!
+        deleted_via = []
+
+        class _MidLeafDeleteObject:
+            def __init__(self, name, parent_list, *, ent_returns_false=True, allow_leaf_delete=True):
+                self.name = name
+                self._parent = parent_list
+                self._allow_leaf = allow_leaf_delete
+                self.entity = types.SimpleNamespace(
+                    deleteMe=(lambda: False) if ent_returns_false else (lambda: (deleted_via.append(("ent", name)), parent_list.remove(self), True)[-1]),
+                )
+
+            def deleteObject(self):
+                if not self._allow_leaf:
+                    return False
+                deleted_via.append(("deleteObject", self.name))
+                self._parent.remove(self)
+                return True
+
+        items_1 = []
+        items_1.append(ff.FakeTimelineItem("Init"))
+        items_1.append(ff.FakeTimelineItem("Tail_PreExisting"))
+        tl_1 = ff.FakeTimeline(items_1)
+        des_1 = types.SimpleNamespace(rootComponent=root, timeline=tl_1, userParameters=ff.FakeCollection([]))
+
+        with (
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(audit_design, "audit_timeline_hygiene", return_value={"verdict": "PASS"}),
+        ):
+            res_1 = ce.apply_timeline_edit(
+                des_1,
+                edit_fn=lambda d: d.timeline._items.insert(1, _MidLeafDeleteObject("UntokMid", d.timeline._items, ent_returns_false=True, allow_leaf_delete=True)),
+                expected_delta_timeline=0,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_1["verdict"], "FAIL")
+        self.assertTrue(res_1["rolled_back"])
+        self.assertEqual(deleted_via, [("deleteObject", "UntokMid")])
+        self.assertEqual([it.name for it in tl_1._items], ["Init", "Tail_PreExisting"])
+
+        # 2. Undeletable mid-timeline insert -> MUST NOT tail-truncate Tail_PreExisting; reports rolled_back=False honestly!
+        items_2 = []
+        items_2.append(ff.FakeTimelineItem("Init"))
+        items_2.append(ff.FakeTimelineItem("Tail_PreExisting"))
+        tl_2 = ff.FakeTimeline(items_2)
+        des_2 = types.SimpleNamespace(rootComponent=root, timeline=tl_2, userParameters=ff.FakeCollection([]))
+
+        with (
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(audit_design, "audit_timeline_hygiene", return_value={"verdict": "PASS"}),
+        ):
+            res_2 = ce.apply_timeline_edit(
+                des_2,
+                edit_fn=lambda d: d.timeline._items.insert(1, _MidLeafDeleteObject("StuckMid", d.timeline._items, ent_returns_false=True, allow_leaf_delete=False)),
+                expected_delta_timeline=0,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_2["verdict"], "FAIL")
+        self.assertFalse(res_2["rolled_back"])
+        # Pre-existing tail item MUST NOT have been deleted by tail truncation!
+        self.assertIn("Tail_PreExisting", [it.name for it in tl_2._items])
+        self.assertEqual([it.name for it in tl_2._items], ["Init", "StuckMid", "Tail_PreExisting"])
+
+    def test_p1_13_collapsed_group_delta_marker_restore_order_and_depth2_aunt_neighbors(self):
+        """P1-13: Collapsed-group leaf delta, re-collapse before mid-marker restore, and depth>=2 aunt neighbor discovery."""
+        root = types.SimpleNamespace(occurrences=ff.FakeCollection([]), bRepBodies=ff.FakeCollection([]))
+
+        # 1. Tier-3 edit inserting a leaf inside a collapsed TimelineGroup sees real delta_timeline_count=1 & rolls back!
+        class _GrpLeaf:
+            def __init__(self, name, tok, grp_items):
+                self.name = name
+                self.entity = types.SimpleNamespace(
+                    entityToken=tok,
+                    deleteMe=lambda: (grp_items.remove(self), True)[-1],
+                )
+
+        grp = ff.FakeTimelineGroup("PartGrp", [])
+        grp.isCollapsed = True
+        grp._items.append(_GrpLeaf("OrigFeat", "tok_orig_in_grp", grp._items))
+        tl_grp = ff.FakeTimeline([ff.FakeTimelineItem("Init"), grp])
+        des_grp = types.SimpleNamespace(rootComponent=root, timeline=tl_grp, userParameters=ff.FakeCollection([]))
+
+        def _insert_inside_collapsed_group(d):
+            # Top-level tl.count stays 2, but total leaves increases 2 -> 3!
+            grp._items.append(_GrpLeaf("AddedInCollapsedGrp", "tok_added_in_grp", grp._items))
+
+        with (
+            mock.patch.object(cad_sdk, "unhealthy_timeline_items", return_value=[]),
+            mock.patch.object(audit_design, "audit_timeline_hygiene", return_value={"verdict": "PASS"}),
+        ):
+            res_grp = ce.apply_timeline_edit(
+                des_grp,
+                edit_fn=_insert_inside_collapsed_group,
+                expected_delta_timeline=0,
+                atomic=True,
+                check_interferences=False,
+                check_unseated_hardware=False,
+                check_brief_clearances=False,
+            )
+        self.assertEqual(res_grp["verdict"], "FAIL")
+        self.assertEqual(res_grp["delta_timeline_count"], 1)
+        self.assertTrue(res_grp["rolled_back"])
+        self.assertEqual([it.name for it in grp._items], ["OrigFeat"])
+
+        # 2. _restore_timeline_marker with was_at_end=False re-collapses expanded groups BEFORE restoring orig_marker!
+        events = []
+
+        class _TrackedGroup:
+            def __init__(self):
+                self._collapsed = False
+
+            @property
+            def isCollapsed(self):
+                return self._collapsed
+
+            @isCollapsed.setter
+            def isCollapsed(self, val):
+                self._collapsed = bool(val)
+                events.append(("collapse", self._collapsed))
+
+        grp_t = _TrackedGroup()
+
+        class _TrackedTL:
+            def __init__(self):
+                self._marker = 5
+
+            @property
+            def count(self):
+                # Expanded count = 10; collapsed count = 4
+                return 4 if grp_t.isCollapsed else 10
+
+            @property
+            def markerPosition(self):
+                return self._marker
+
+            @markerPosition.setter
+            def markerPosition(self, val):
+                events.append(("marker", val, "collapsed" if grp_t.isCollapsed else "expanded"))
+                self._marker = val
+
+        tl_ord = _TrackedTL()
+        ce._restore_timeline_marker(tl_ord, orig_marker=3, was_at_end=False, expanded_groups=[grp_t])
+        self.assertEqual(events, [("collapse", True), ("marker", 3, "collapsed")])
+        self.assertTrue(grp_t.isCollapsed)
+        self.assertEqual(tl_ord.markerPosition, 3)
+
+        # 3. inspect_edit_target() discovers depth>=2 aunt/uncle neighbors in stack_analysis!
+        def _mk_comp(cid, name):
+            return types.SimpleNamespace(
+                id=cid, name=name, sketches=ff.FakeCollection([]),
+                constructionPlanes=ff.FakeCollection([]),
+                features=types.SimpleNamespace(count=0, extrudeFeatures=ff.FakeCollection([])),
+                bRepBodies=ff.FakeCollection([]),
+            )
+
+        c_top = _mk_comp("c_top", "TopAssy")
+        c_mid = _mk_comp("c_mid", "MidSub")
+        c_tgt = _mk_comp("c_tgt", "TargetPart")
+        c_sib = _mk_comp("c_sib", "SibPart")
+        c_aunt = _mk_comp("c_aunt", "AuntPart")
+
+        occ_top = types.SimpleNamespace(
+            name="TopAssy:1", entityToken="tok_top", component=c_top, transform2=ff.FakeMatrix3D(),
+            isVisible=True, isLightBulbOn=True, isReferencedComponent=False, isGrounded=True,
+            assemblyContext=None, boundingBox=ff.FakeBoundingBox3D((0, 0, 0), (10, 10, 10)),
+            bRepBodies=ff.FakeCollection([]),
+        )
+        occ_mid = types.SimpleNamespace(
+            name="MidSub:1", entityToken="tok_mid", component=c_mid, transform2=ff.FakeMatrix3D(),
+            isVisible=True, isLightBulbOn=True, isReferencedComponent=False, isGrounded=False,
+            assemblyContext=occ_top, boundingBox=ff.FakeBoundingBox3D((0, 0, 0), (5, 5, 6)),
+            bRepBodies=ff.FakeCollection([]),
+        )
+        occ_tgt = types.SimpleNamespace(
+            name="TargetPart:1", entityToken="tok_tgt", component=c_tgt, transform2=ff.FakeMatrix3D(),
+            isVisible=True, isLightBulbOn=True, isReferencedComponent=False, isGrounded=False,
+            assemblyContext=occ_mid, boundingBox=ff.FakeBoundingBox3D((0, 0, 0), (5, 5, 2)),
+            bRepBodies=ff.FakeCollection([]), childOccurrences=ff.FakeCollection([]),
+        )
+        occ_sib = types.SimpleNamespace(
+            name="SibPart:1", entityToken="tok_sib", component=c_sib, transform2=ff.FakeMatrix3D(),
+            isVisible=True, isLightBulbOn=True, isReferencedComponent=False, isGrounded=False,
+            assemblyContext=occ_mid, boundingBox=ff.FakeBoundingBox3D((0, 0, 2), (5, 5, 4)),
+            bRepBodies=ff.FakeCollection([]), childOccurrences=ff.FakeCollection([]),
+        )
+        occ_aunt = types.SimpleNamespace(
+            name="AuntPart:1", entityToken="tok_aunt", component=c_aunt, transform2=ff.FakeMatrix3D(),
+            isVisible=True, isLightBulbOn=True, isReferencedComponent=False, isGrounded=False,
+            assemblyContext=occ_top, boundingBox=ff.FakeBoundingBox3D((0, 0, -2), (5, 5, 0)),
+            bRepBodies=ff.FakeCollection([]), childOccurrences=ff.FakeCollection([]),
+        )
+        occ_mid.childOccurrences = ff.FakeCollection([occ_tgt, occ_sib])
+        occ_top.childOccurrences = ff.FakeCollection([occ_mid, occ_aunt])
+
+        root_deep = types.SimpleNamespace(
+            id="c_root", name="Root",
+            occurrences=ff.FakeCollection([occ_top]),
+            allOccurrences=ff.FakeCollection([occ_top, occ_mid, occ_tgt, occ_sib, occ_aunt]),
+            joints=ff.FakeCollection([]), asBuiltJoints=ff.FakeCollection([]),
+            bRepBodies=ff.FakeCollection([]),
+            sketches=ff.FakeCollection([]),
+            constructionPlanes=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, extrudeFeatures=ff.FakeCollection([])),
+        )
+        des_deep = types.SimpleNamespace(
+            parentDocument=types.SimpleNamespace(name="DeepDoc", creationId="cid-deep"),
+            rootComponent=root_deep,
+            allComponents=ff.FakeCollection([root_deep, c_top, c_mid, c_tgt, c_sib, c_aunt]),
+            timeline=ff.FakeTimeline([]),
+            userParameters=ff.FakeCollection([]),
+            allParameters=ff.FakeCollection([]),
+        )
+        info = ce.inspect_edit_target(des_deep, "TargetPart", axis="Z", contact_pad_mm=2.0)
+        stack = info["stack_analysis"][0]
+        seen_neighbors = {
+            rel["neighbor"]
+            for side in ("+axis", "-axis", "overlapping")
+            for rel in stack.get(side, ())
+        }
+        self.assertIn("SibPart:1", seen_neighbors)
+        self.assertIn("AuntPart:1", seen_neighbors)
+        self.assertNotIn("MidSub:1", seen_neighbors)
+        self.assertNotIn("TopAssy:1", seen_neighbors)
+
 
 if __name__ == "__main__":
     unittest.main()

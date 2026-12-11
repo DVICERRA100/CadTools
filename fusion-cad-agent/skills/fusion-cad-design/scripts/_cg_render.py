@@ -232,6 +232,9 @@ def _stitch_tiles(
     """Stitch equal-sized tile images into `out_path` (in-process macOS CoreGraphics -> PIL -> sips fallback)."""
     if not tile_paths:
         raise ValueError("tile_paths must be non-empty")
+    for tp in tile_paths:
+        if not os.path.isfile(tp) or os.path.getsize(tp) <= 0:
+            raise RuntimeError(f"MISSING_OR_EMPTY_TILE: {tp}")
     if len(tile_paths) == 1:
         src = tile_paths[0]
         same_ext = os.path.splitext(src)[1].lower() == os.path.splitext(out_path)[1].lower()
@@ -298,7 +301,9 @@ def _stitch_tiles(
             for p in tile_paths:
                 if os.path.exists(p) and os.path.abspath(p) != out_abs:
                     os.remove(p)
-    return out_path if stitched else tile_paths[0]
+    if not stitched or not os.path.isfile(out_path) or os.path.getsize(out_path) <= 0:
+        raise RuntimeError(f"TILE_STITCH_FAILED: could not stitch {len(tile_paths)} tiles into {out_path}")
+    return out_path
 
 
 def _stitch_bmp_grid(
@@ -411,7 +416,7 @@ def scan_rgba_diff_heatmap(
         for y in range(tile_h):
             r0 = y * stride
             row = raw_view[r0 : r0 + stride]
-            if row == zero_row_opaque or row == zero_row_clear:
+            if can_skip_chunks and (row == zero_row_opaque or row == zero_row_clear):
                 continue
             row_px_off = y * tile_w
             row_has_exceed = False

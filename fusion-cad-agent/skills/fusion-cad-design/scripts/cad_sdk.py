@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import difflib
 import glob
 import inspect
 import json
 import math
 import os
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import re
+import time
+import types
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+import warnings
 
 from _cg_render import (
     _load_macos_cg,
@@ -17,6 +22,9 @@ from _cg_render import (
     _stitch_tiles,
 )
 from _geom_math import (
+    is_cots_occ as _is_cots_occ,
+    is_keepout_entity as _is_keepout_entity,
+    is_ref_or_placeholder as _is_ref_or_placeholder,
     iter_timeline_leaves as _gm_iter_timeline_leaves,
     matrix_pose_delta as _matrix_pose_delta,
     orthonormalize_rigid_4x4 as _orthonormalize_rigid_4x4,
@@ -50,6 +58,7 @@ _SHAPE2D_EXPORTS = frozenset({
     "find_largest_profile",
     "find_profile_containing",
     "render_svg",
+    "sanitize_coord_mm",
 })
 _SHAPE2D_MOD = None
 
@@ -69,18 +78,27 @@ _PARITY_EXPORTS = frozenset({
     "compose_parity_triptych",
     "classify_xor_lump",
     "compute_t_eff_mm",
-    "inspect_part_blueprint",
+    "inspect_part_blueprints",
     "summarize_part_blueprint",
     "verify_part_parity",
+    "render_part_reference",
+})
+
+_CLEANUP_EXPORTS = frozenset({
+    "inspect_for_cleanup",
+    "scan_out_of_date_references",
+    "update_out_of_date_references",
+    "clone_document_for_cleanup",
+    "apply_in_place_cleanup",
+    "verify_cleanup_delta",
+    "format_delta_markdown",
 })
 
 _COMPILER_EXPORTS = frozenset({
     "checkpoint",
     "compile_part",
-    "compile_parts",
     "anchor_rehydrated_cots",
     "rig_joints_from_packet",
-    "assemble_from_packet",
 })
 
 _EDIT_EXPORTS = frozenset({
@@ -93,21 +111,66 @@ _EDIT_EXPORTS = frozenset({
 })
 
 
+_AUDIT_EXPORTS = frozenset({
+    "forensic_triage",
+    "classify_cleanup_triage",
+})
+
+_BLUEPRINT_EXPORTS = frozenset({
+    "spec_from_digest",
+})
+
+_LAZY_EXPORTS = (
+    _SHAPE2D_EXPORTS
+    | _PARITY_EXPORTS
+    | _CLEANUP_EXPORTS
+    | _COMPILER_EXPORTS
+    | _EDIT_EXPORTS
+    | _AUDIT_EXPORTS
+    | _BLUEPRINT_EXPORTS
+)
+
+
+def _public_sdk_names() -> List[str]:
+    names = set(_LAZY_EXPORTS)
+    for k, v in globals().items():
+        if k.startswith("_") or k == "adsk" or inspect.ismodule(v):
+            continue
+        mod = getattr(v, "__module__", None)
+        if mod is not None:
+            if mod in (__name__, "_sdk_signoff", "_sdk_blends"):
+                names.add(k)
+        elif type(v).__module__ == "builtins":
+            names.add(k)
+    return sorted(names)
+
+
 def __getattr__(name: str):
     if name in _SHAPE2D_EXPORTS:
         return getattr(_get_shape2d(), name)
     if name in _PARITY_EXPORTS:
         import cad_parity as _cp
         return getattr(_cp, name)
+    if name in _CLEANUP_EXPORTS:
+        import cad_cleanup as _ccu
+        return getattr(_ccu, name)
     if name in _COMPILER_EXPORTS:
         import cad_compiler as _cc
         return getattr(_cc, name)
     if name in _EDIT_EXPORTS:
         import cad_edit as _ce
         return getattr(_ce, name)
-    if name in ("forensic_triage", "classify_cleanup_triage"):
+    if name in _AUDIT_EXPORTS:
         import audit_design as _ad
         return getattr(_ad, name)
+    if name in _BLUEPRINT_EXPORTS:
+        import cad_blueprint as _cb
+        return getattr(_cb, name)
+    if not (name.startswith("__") and name.endswith("__")):
+        matches = difflib.get_close_matches(name, _public_sdk_names(), n=3, cutoff=0.6)
+        if matches:
+            hint = ", ".join(matches)
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}. Did you mean: {hint}?")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -139,6 +202,152 @@ def _call_with_supported_kwargs(fn, *args, **optional_kwargs):
         kw = {}
     return fn(*args, **kw)
 
+
+def _set_light_bulb_batch(design, entities: Sequence[Any], is_on: bool) -> List[Any]:
+    """Toggle `isLightBulbOn` on `entities` in one undo step via `design.setLightBulbOn(list, bool)` with per-entity fallback."""
+    targets: List[Any] = []
+    for e in entities:
+        if e is None:
+            continue
+        try:
+            if not getattr(e, "isValid", True):
+                continue
+            if hasattr(e, "isLightBulbOn"):
+                targets.append(e)
+        except RuntimeError:
+            continue
+    if not targets:
+        return []
+    batch_fn = getattr(design, "setLightBulbOn", None) if design is not None else None
+    if callable(batch_fn):
+        try:
+            ok = batch_fn(list(targets), bool(is_on))
+            if ok:
+                return list(targets)
+        except Exception:
+            pass
+    changed: List[Any] = []
+    for ent in targets:
+        try:
+            ent.isLightBulbOn = bool(is_on)
+            changed.append(ent)
+        except Exception:
+            pass
+    return changed
+
+
+def _safe_entity_token(obj: Any) -> Optional[str]:
+    """Safely read `obj.entityToken`, returning None when absent or when Fusion raises on nested proxies."""
+    if obj is None:
+        return None
+    try:
+        tok = getattr(obj, "entityToken", None)
+        return str(tok) if tok else None
+    except Exception:
+        return None
+
+
+def _entity_identity_key(obj: Any) -> tuple:
+    """Stable hashable identity key for Fusion objects (safe on nested proxies whose `entityToken` raises)."""
+    tok = _safe_entity_token(obj)
+    if tok:
+        return ("tok", tok)
+    try:
+        fp = getattr(obj, "fullPathName", None)
+        if fp:
+            return ("path", str(fp))
+    except Exception:
+        pass
+    try:
+        oid = getattr(obj, "id", None)
+        if oid:
+            return ("id_attr", str(oid))
+    except Exception:
+        pass
+    return ("pyid", id(obj))
+
+
+def _safe_assembly_context(ent: Any) -> Any:
+    if ent is None:
+        return None
+    try:
+        return getattr(ent, "assemblyContext", None)
+    except Exception:
+        return None
+
+
+def _safe_entity_label(obj: Any) -> str:
+    if obj is None:
+        return "None"
+    for attr in ("fullPathName", "name"):
+        try:
+            v = getattr(obj, attr, None)
+            if v:
+                return str(v)
+        except Exception:
+            pass
+    return type(obj).__name__
+
+
+def _same_entity(a: Any, b: Any) -> bool:
+    """Safely compare two Fusion entities/occurrences without crashing on proxy `entityToken`."""
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    ta = _safe_entity_token(a)
+    tb = _safe_entity_token(b)
+    if ta and tb:
+        return ta == tb
+    try:
+        fpa = getattr(a, "fullPathName", None)
+        fpb = getattr(b, "fullPathName", None)
+        if fpa and fpb:
+            return str(fpa) == str(fpb)
+    except Exception:
+        pass
+    try:
+        ida = getattr(a, "id", None)
+        idb = getattr(b, "id", None)
+        if ida and idb:
+            return str(ida) == str(idb)
+    except Exception:
+        pass
+    if not isinstance(a, types.SimpleNamespace) and not isinstance(b, types.SimpleNamespace):
+        try:
+            return bool(a == b)
+        except Exception:
+            pass
+    return False
+
+
+def _same_geometry_entity(a: Any, b: Any) -> bool:
+    """Compare two geometry entities (edges/faces/proxies), matching native+context pairs safely."""
+    if _same_entity(a, b):
+        return True
+    if a is None or b is None:
+        return False
+    try:
+        na = getattr(a, "nativeObject", None)
+    except Exception:
+        na = None
+    try:
+        nb = getattr(b, "nativeObject", None)
+    except Exception:
+        nb = None
+    if na is not None or nb is not None:
+        base_a = na if na is not None else a
+        base_b = nb if nb is not None else b
+        if _same_entity(base_a, base_b):
+            ctx_a = _safe_assembly_context(a)
+            ctx_b = _safe_assembly_context(b)
+            if ctx_a is None and ctx_b is None:
+                return True
+            if ctx_a is not None and ctx_b is not None:
+                return _same_entity(ctx_a, ctx_b)
+    return False
+
+
 MM = 0.1  # 1 mm = 0.1 cm in Fusion's internal kernel
 ATTR_GROUP = "senior_cad"
 ATTR_BRIEF = "design_brief"
@@ -161,8 +370,18 @@ class SequenceViolationError(CADRuleError):
 
 # Session safety, DesignBrief persistence & staging
 
-def ctx() -> Tuple[Any, Any, Any, Any]:
-    """Return `(app, doc, design, root)` for boilerplate-free Fusion scripts."""
+class CadContext(NamedTuple):
+    """Named tuple `(app, doc, design, root)` returned by `ctx()`."""
+
+    app: Any
+    doc: Any
+    design: Any
+    root: Any
+
+
+def ctx() -> CadContext:
+    """Return `CadContext(app, doc, design, root)` for boilerplate-free Fusion scripts."""
+    heal_mcp_stdio()
     app = adsk.core.Application.get()
     doc = getattr(app, "activeDocument", None)
     prod = getattr(app, "activeProduct", None)
@@ -172,18 +391,56 @@ def ctx() -> Tuple[Any, Any, Any, Any]:
     else:
         design = prod
     root = getattr(design, "rootComponent", None) if design is not None else None
-    return app, doc, design, root
+    return CadContext(app=app, doc=doc, design=design, root=root)
+
+
+def heal_mcp_stdio() -> Dict[str, int]:
+    """Collapse the Fusion MCP `_NsSanitizedWriter` stack on stdout/stderr.
+
+    Fusion's MCP execute tool wraps `sys.stdout`/`sys.stderr` on every call and never unwraps
+    them. In the persistent interpreter the stale layers keep cumulative byte counters, and once
+    any layer passes its 1 MiB cap every later `print` is silently dropped (`message: ""`).
+    Re-pointing the current call's wrapper straight at Fusion's base catcher restores output.
+    """
+    import sys
+
+    def _is_ns_writer(obj) -> bool:
+        try:
+            d = getattr(obj, "__dict__", None)
+            return isinstance(d, dict) and all(k in d for k in ("_original", "_written", "_truncated"))
+        except Exception:
+            return False
+
+    depths = {}
+    for name in ("stdout", "stderr"):
+        try:
+            outer = getattr(sys, name, None)
+            node, depth, seen = outer, 0, set()
+            while _is_ns_writer(node) and id(node) not in seen:
+                seen.add(id(node))
+                node = vars(node)["_original"]
+                depth += 1
+            if _is_ns_writer(node):
+                depth = -1
+            elif depth > 1 and node is not None:
+                vars(outer)["_original"] = node
+        except Exception:
+            depth = -1
+        depths[name] = depth
+    return depths
 
 
 def emit(obj) -> str:
     """Print compact single-line JSON to stdout and return the serialized string."""
+    heal_mcp_stdio()
     s = json.dumps(obj, separators=(",", ":"))
-    print(s)
+    print(s, flush=True)
     return s
 
 
 def assert_active_document(expected_creation_id: str) -> adsk.core.Document:
     """Refuse to edit if the user switched Fusion tabs since Stage 0."""
+    heal_mcp_stdio()
     doc = adsk.core.Application.get().activeDocument
     if doc is None or doc.creationId != expected_creation_id:
         name = doc.name if doc else None
@@ -363,7 +620,7 @@ def save_session_state(
             if k not in payload:
                 payload[k] = v
 
-    tmp_path = f"{path}.tmp"
+    tmp_path = f"{path}.{os.getpid()}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, separators=(",", ":"))
     os.replace(tmp_path, path)
@@ -520,8 +777,12 @@ def save_new_clean_document(
     name: str,
     folder,
     dirty_creation_id: str,
-) -> bool:
-    """Save a brand-new Clean document to `folder`, refusing Dirty doc, already-saved docs, or name collisions."""
+) -> dict:
+    """Save a brand-new Clean document to `folder`, refusing Dirty doc, already-saved docs, or name collisions.
+
+    Live Fusion mutates `clean_doc.creationId` on first `saveAs()`. Always use the returned post-save
+    `creation_id` for subsequent `cleanup_stage()` / `stage()` calls.
+    """
     if not dirty_creation_id:
         raise CADRuleError("save_new_clean_document requires dirty_creation_id for isolation verification.")
     if getattr(clean_doc, "creationId", None) == dirty_creation_id:
@@ -547,7 +808,37 @@ def save_new_clean_document(
                     f"REFUSED: Folder already contains a file named '{existing.name}'. "
                     "Choose a unique Clean document name to avoid overwriting existing data."
                 )
-    return bool(clean_doc.saveAs(clean_name, folder, "Clean parametric re-master (initial save for linked COTS)", ""))
+    pre_cid = getattr(clean_doc, "creationId", None)
+    saved = bool(
+        clean_doc.saveAs(clean_name, folder, "Clean parametric re-master (initial save for linked COTS)", "")
+    )
+    post_cid = None
+    try:
+        post_cid = getattr(clean_doc, "creationId", None)
+    except RuntimeError:
+        post_cid = None
+    if not post_cid:
+        try:
+            active_doc = adsk.core.Application.get().activeDocument
+            if active_doc is not None and getattr(active_doc, "creationId", None) != dirty_creation_id:
+                post_cid = getattr(active_doc, "creationId", None)
+        except Exception:
+            pass
+    try:
+        doc_name = getattr(clean_doc, "name", clean_name)
+    except RuntimeError:
+        doc_name = clean_name
+    return {
+        "saved": saved,
+        "name": doc_name,
+        "previous_creation_id": pre_cid,
+        "creation_id": post_cid,
+        "creation_id_changed": bool(pre_cid and post_cid and post_cid != pre_cid),
+        "note": (
+            "Use the returned post-save `creation_id` for all subsequent `cleanup_stage()` / `stage()` calls "
+            "(Fusion mutates `doc.creationId` on first `saveAs()`)."
+        ),
+    }
 
 
 @contextmanager
@@ -634,6 +925,27 @@ def ensure_user_param(
     return design.userParameters.add(name, adsk.core.ValueInput.createByString(expr), u, comment)
 
 
+def param_mm(param: Any, default: Optional[float] = None) -> Optional[float]:
+    """Read a Fusion Parameter's numeric value in mm (or deg for angle params), returning `default` for text/non-numeric params."""
+    if param is None:
+        return default
+    try:
+        unit = str(getattr(param, "unit", "") or "").strip().lower()
+        expr = str(getattr(param, "expression", "") or "").strip()
+        val = getattr(param, "value", None)
+    except Exception:
+        return default
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return default
+    if unit in ("mm", "cm", "m", "in", "ft") or (
+        not unit and (not expr or "mm" in expr.lower() or "cm" in expr.lower())
+    ):
+        return float(val) * 10.0
+    if unit == "deg":
+        return math.degrees(float(val))
+    return float(val)
+
+
 def ensure_user_params(design: adsk.fusion.Design, specs) -> dict:
     """Create missing User Parameters and batch-update changed ones via `design.modifyParameters()`."""
     ups = design.userParameters
@@ -677,7 +989,7 @@ def create_component(
     occ = parent_comp.occurrences.addNewComponent(adsk.core.Matrix3D.create())
     occ.component.name = name
     if grounded:
-        occ.isGrounded = True
+        set_grounded(occ, True)
     return occ
 
 
@@ -717,9 +1029,156 @@ def instance_component(
 
 
 def _normalize_material_names(material_names) -> list:
-    if isinstance(material_names, str):
-        return [material_names]
-    return list(material_names)
+    out: List[str] = []
+    seen = set()
+
+    def _visit(val):
+        if val is None:
+            return
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s.lower() not in seen:
+                seen.add(s.lower())
+                out.append(s)
+            return
+        if isinstance(val, (list, tuple, set)):
+            for sub in val:
+                _visit(sub)
+            return
+        s = str(val).strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+
+    _visit(material_names)
+    return out
+
+
+def _normalize_fallback_bases(fallback_base) -> List[str]:
+    """Flatten `fallback_base` (str, list, tuple, nested, or comma-separated) while preserving exact comma names first."""
+    out: List[str] = []
+    seen = set()
+
+    def _add(tok: str) -> None:
+        s = tok.strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+
+    def _visit(val) -> None:
+        if val is None:
+            return
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return
+            # Try exact string first (preserves real Fusion names like 'Acetal Resin, White')
+            _add(s)
+            if "," in s:
+                for part in s.split(","):
+                    _add(part)
+            return
+        if isinstance(val, (list, tuple, set)):
+            for sub in val:
+                _visit(sub)
+            return
+        _add(str(val))
+
+    _visit(fallback_base)
+    return out
+
+
+_DENSITY_UNIT_TO_G_CM3 = {
+    "kg/m^3": 1e-3,
+    "kg/cm^3": 1e3,
+    "kg/mm^3": 1e6,
+    "g/cm^3": 1.0,
+    "g/mm^3": 1e3,
+    "g/m^3": 1e-6,
+    "lb/in^3": 27.67990471,
+    "lbm/in^3": 27.67990471,
+    "lbmass/in^3": 27.67990471,
+    "kilogrampercubicmeter": 1e-3,
+    "kilogrampercubiccentimeter": 1e3,
+    "kilogrampercubicmillimeter": 1e6,
+    "grampercubiccentimeter": 1.0,
+    "grampercubicmillimeter": 1e3,
+    "grampercubicmeter": 1e-6,
+    "poundpercubicinch": 27.67990471,
+}
+
+
+def _density_unit_scale_g_cm3(units: Optional[str]) -> float:
+    """Return multiplier converting a Fusion density FloatProperty in `units` to `g/cm^3` (default `kg/m^3` = 1e-3)."""
+    norm = re.sub(r"\s+", "", str(units or "")).lower().replace("\u00b3", "^3")
+    if norm and "^3" not in norm and norm.endswith("3"):
+        norm = norm[:-1] + "^3"
+    return _DENSITY_UNIT_TO_G_CM3.get(norm, 1e-3)
+
+
+def _prop_value_to_g_cm3(val: float, units: Optional[str]) -> float:
+    """Convert a Fusion `structural_Density` FloatProperty value in `units` to `g/cm^3`."""
+    return float(val) * _density_unit_scale_g_cm3(units)
+
+
+def _density_to_prop_value(density_g_cm3: float, units: Optional[str]) -> float:
+    """Convert a target density in `g/cm^3` into the Fusion `FloatProperty` unit string `units` (default `kg/m^3`)."""
+    return float(density_g_cm3) / _density_unit_scale_g_cm3(units)
+
+
+def _read_material_density_g_cm3(mat) -> Optional[float]:
+    """Read Fusion Material 'structural_Density' FloatProperty converted via `.units` to `g/cm^3`, or None."""
+    if mat is None:
+        return None
+    props = getattr(mat, "materialProperties", None)
+    if props is None:
+        return None
+    prop = props.itemById("structural_Density")
+    if prop is None:
+        return None
+    fprop = (
+        adsk.core.FloatProperty.cast(prop)
+        if (adsk is not None and hasattr(adsk, "core") and hasattr(adsk.core, "FloatProperty"))
+        else None
+    ) or prop
+    val = getattr(fprop, "value", None)
+    if val is None:
+        return None
+    try:
+        return _prop_value_to_g_cm3(float(val), getattr(fprop, "units", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _density_matches_target(mat, target_density_g_cm3: float, rel_tol: float = 0.01) -> bool:
+    """Return True iff `mat`'s structural_Density (converted via `.units`) is within `rel_tol` (1%) of `target_density_g_cm3`."""
+    cur_g_cm3 = _read_material_density_g_cm3(mat)
+    if cur_g_cm3 is None:
+        return False
+    target = float(target_density_g_cm3)
+    if target <= 0.0:
+        return False
+    return abs(cur_g_cm3 - target) / target <= rel_tol
+
+
+def _set_material_density(mat, density_g_cm3: float, *, label: str, strict: bool = False) -> bool:
+    """Set Fusion Material 'structural_Density' FloatProperty in its declared `.units` (default SI `kg/m^3`)."""
+    props = getattr(mat, "materialProperties", None)
+    prop = props.itemById("structural_Density") if props is not None else None
+    if prop is None:
+        if strict:
+            raise CADRuleError(
+                f"assign_material(): cloned material '{label}' has no 'structural_Density' property."
+            )
+        return False
+    fprop = (
+        adsk.core.FloatProperty.cast(prop)
+        if (adsk is not None and hasattr(adsk, "core") and hasattr(adsk.core, "FloatProperty"))
+        else None
+    ) or prop
+    units = getattr(fprop, "units", "")
+    fprop.value = _density_to_prop_value(float(density_g_cm3), units)
+    return True
 
 
 _MATERIAL_ALIASES = {
@@ -738,6 +1197,26 @@ _MATERIAL_ALIASES = {
     "aluminum 6061": ["Aluminum 6061", "Aluminum"],
     "7075": ["Aluminum 7075", "Aluminum 6061"],
 }
+
+_MATERIAL_FAMILY_FALLBACKS = (
+    (("pa12", "nylon12"), ("Nylon 12", "Nylon 6/6", "Nylon 6", "Polyamide", "ABS Plastic", "Plastic")),
+    (("pa6", "nylon", "polyamide"), ("Nylon 6/6", "Nylon 6", "Polyamide", "ABS Plastic", "Plastic")),
+    (("petg", "pet"), ("PETG", "PET Plastic", "ABS Plastic", "Plastic")),
+    (("pla",), ("PLA", "ABS Plastic", "Plastic")),
+    (("tpu", "elastomer", "silicone", "rubber"), ("TPU 95A", "Thermoplastic Polyurethane", "Rubber, Soft", "Silicone", "ABS Plastic")),
+    (("acetal", "pom", "delrin"), ("Acetal Resin, White", "POM", "Delrin", "ABS Plastic")),
+    (("pbt",), ("PBT", "ABS Plastic")),
+    (("pvc",), ("PVC", "ABS Plastic")),
+    (("abs", "asa", "polycarbonate", "resin", "plastic", "infill", "filament", "polymer"), ("ABS Plastic", "Polycarbonate", "Nylon 6/6", "Plastic")),
+    (("7075",), ("Aluminum 7075", "Aluminum 6061", "Aluminum")),
+    (("6061", "aluminum", "aluminium"), ("Aluminum 6061", "Aluminum")),
+    (("titanium",), ("Titanium", "Steel")),
+    (("stainless",), ("Stainless Steel", "Steel")),
+    (("steel",), ("Steel",)),
+    (("brass",), ("Brass",)),
+    (("copper",), ("Copper",)),
+    (("carbon", "cf"), ("Nylon 6/6", "ABS Plastic", "Plastic")),
+)
 
 _CUSTOM_MATERIAL_DENSITY_G_CM3 = {
     "pbt-gf30": 1.30,
@@ -844,36 +1323,193 @@ def _lookup_library_material(libs, mname: str):
     return None
 
 
+def _lookup_appearance(app, appearance_names, *, design=None):
+    """Find the first matching Appearance object across document appearances and loaded libraries."""
+    names = _normalize_material_names(appearance_names)
+    if not names:
+        return None
+    doc_aps = getattr(design, "appearances", None) if design is not None else None
+    if doc_aps is not None:
+        for name in names:
+            ap = doc_aps.itemByName(name)
+            if ap is not None:
+                return ap
+    libs = getattr(app, "materialLibraries", None) if app is not None else None
+    if libs is None:
+        return None
+    ordered_libs = []
+    seen_ids = set()
+    for pref_name in ("Fusion Appearance Library", "Fusion 360 Appearance Library"):
+        lib = libs.itemByName(pref_name)
+        if lib is not None and id(lib) not in seen_ids:
+            seen_ids.add(id(lib))
+            ordered_libs.append(lib)
+    for li in range(libs.count):
+        lib = libs.item(li)
+        if lib is not None and id(lib) not in seen_ids:
+            seen_ids.add(id(lib))
+            ordered_libs.append(lib)
+    for lib in ordered_libs:
+        aps = getattr(lib, "appearances", None)
+        if aps is None:
+            continue
+        for name in names:
+            ap = aps.itemByName(name)
+            if ap is not None:
+                return ap
+    return None
+
+
+def _appearance_matches(mat, appearance_names) -> bool:
+    if appearance_names is None:
+        return True
+    names = _normalize_material_names(appearance_names)
+    if not names:
+        return True
+    cur_ap = getattr(mat, "appearance", None)
+    cur_name = getattr(cur_ap, "name", None) if cur_ap is not None else None
+    if not cur_name:
+        return False
+    cur_low = cur_name.strip().lower()
+    return any(cur_low == n.strip().lower() for n in names)
+
+
+def _set_material_appearance(mat, ap, *, design=None) -> bool:
+    if mat is None or ap is None:
+        return False
+    try:
+        mat.appearance = ap
+        return True
+    except Exception:
+        doc_aps = getattr(design, "appearances", None) if design is not None else None
+        if doc_aps is not None and hasattr(doc_aps, "addByCopy"):
+            try:
+                ap_name = getattr(ap, "name", None) or f"{getattr(mat, 'name', 'Custom')} Appearance"
+                existing = doc_aps.itemByName(ap_name) if hasattr(doc_aps, "itemByName") else None
+                doc_ap = existing or doc_aps.addByCopy(ap, ap_name)
+                mat.appearance = doc_ap
+                return True
+            except Exception:
+                return False
+        return False
+
+
 def assign_material(
     comp: adsk.fusion.Component,
     material_names,
     *,
-    fallback_base: Optional[str] = None,
+    fallback_base: Optional[Any] = None,
     density_g_cm3: Optional[float] = None,
     strict: bool = False,
+    appearance_name: Optional[Any] = None,
 ) -> Optional[str]:
-    """Assign physical material from document or libraries (supporting aliases, `addByCopy` density cloning, and `strict`)."""
+    """Assign physical material from document or libraries (supporting aliases, `addByCopy` density & appearance calibration, and `strict`)."""
+    if isinstance(material_names, dict):
+        if density_g_cm3 is None and material_names.get("density_g_cm3") is not None:
+            density_g_cm3 = float(material_names["density_g_cm3"])
+        if fallback_base is None and material_names.get("fallback_base") is not None:
+            fallback_base = material_names.get("fallback_base")
+        if appearance_name is None and (
+            material_names.get("appearance_name") is not None
+            or material_names.get("appearance") is not None
+        ):
+            appearance_name = material_names.get("appearance_name") or material_names.get("appearance")
+        if not strict and material_names.get("strict"):
+            strict = True
+        material_names = material_names.get("name") or material_names.get("names") or []
+
     names = _normalize_material_names(material_names)
     primary_target = names[0] if names else None
+    req_density = float(density_g_cm3) if density_g_cm3 is not None else None
 
-    # 0. Fast-return immediately if component already has a matching material assigned
+    # 0. Fast-return immediately if component already has a matching material assigned (and density + appearance match)
     cur_mat = getattr(comp, "material", None)
     cur_name = getattr(cur_mat, "name", None) if cur_mat is not None else None
     if cur_name and names:
         cur_low = cur_name.strip().lower()
         if any(cur_low == n.strip().lower() for n in names):
-            return cur_name
+            if (req_density is None or _density_matches_target(cur_mat, req_density)) and _appearance_matches(cur_mat, appearance_name):
+                return cur_name
 
     design = getattr(comp, "parentDesign", None)
     doc_mats = getattr(design, "materials", None)
+
+    def _resolve_req_appearance(app_obj):
+        if appearance_name is None:
+            return None
+        ap = _lookup_appearance(app_obj, appearance_name, design=design)
+        if ap is None and strict:
+            raise CADRuleError(
+                f"assign_material(): requested appearance {appearance_name!r} not found in document or loaded libraries."
+            )
+        return ap
+
+    def _apply_cloned_appearance(cloned, src_mat, app_obj):
+        if appearance_name is not None:
+            req_ap = _resolve_req_appearance(app_obj)
+            if req_ap is not None:
+                _set_material_appearance(cloned, req_ap, design=design)
+                return
+        # Preserve source material's appearance on the custom material asset itself when addByCopy omits it
+        src_ap = getattr(src_mat, "appearance", None)
+        if src_ap is not None and getattr(cloned, "appearance", None) is None:
+            _set_material_appearance(cloned, src_ap, design=design)
+
+    def _clone_and_calibrate(src_mat, target_name: str, target_density: Optional[float], app_obj=None):
+        cloned = doc_mats.addByCopy(src_mat, target_name)
+        if target_density is not None:
+            _set_material_density(cloned, target_density, label=target_name, strict=strict)
+        _apply_cloned_appearance(cloned, src_mat, app_obj)
+        return cloned
 
     # 1. Check document-local custom materials first (never cached across documents)
     if doc_mats is not None:
         for mname in names:
             mat = doc_mats.itemByName(mname)
             if mat is not None:
-                comp.material = mat
-                return mat.name
+                density_ok = (req_density is None or _density_matches_target(mat, req_density))
+                ap_ok = _appearance_matches(mat, appearance_name)
+                if density_ok and ap_ok:
+                    comp.material = mat
+                    return mat.name
+                app_for_ap = adsk.core.Application.get() if appearance_name is not None else None
+                # Doc-local material density/appearance differs: calibrate in-place (preserves exact name for L4 parity),
+                # falling back to addByCopy clone if the existing doc material property is read-only.
+                try:
+                    if not density_ok and req_density is not None:
+                        _set_material_density(mat, req_density, label=mat.name, strict=strict)
+                    if not ap_ok and appearance_name is not None:
+                        req_ap = _resolve_req_appearance(app_for_ap)
+                        if req_ap is not None and not _set_material_appearance(mat, req_ap, design=design):
+                            raise RuntimeError("Failed setting appearance on document material")
+                    comp.material = mat
+                    return mat.name
+                except CADRuleError:
+                    raise
+                except Exception as mutate_exc:
+                    cal_name = f"{mat.name} ({req_density:.4g} g/cm3)" if req_density is not None else f"{mat.name} (Custom)"
+                    existing_cal = doc_mats.itemByName(cal_name)
+                    if (
+                        existing_cal is not None
+                        and (req_density is None or _density_matches_target(existing_cal, req_density))
+                        and _appearance_matches(existing_cal, appearance_name)
+                    ):
+                        comp.material = existing_cal
+                        return existing_cal.name
+                    try:
+                        cloned = _clone_and_calibrate(mat, cal_name, req_density, app_obj=app_for_ap)
+                        comp.material = cloned
+                        return cloned.name
+                    except CADRuleError:
+                        raise
+                    except Exception as exc:
+                        if strict:
+                            raise CADRuleError(
+                                f"assign_material(): failed calibrating doc material '{mat.name}' to {req_density} g/cm3: "
+                                f"{mutate_exc} / {exc}"
+                            ) from exc
+                        comp.material = mat
+                        return mat.name
 
     app = adsk.core.Application.get()
     libs = app.materialLibraries
@@ -882,17 +1518,55 @@ def assign_material(
     for mname in names:
         mat = _lookup_library_material(libs, mname)
         if mat is not None:
+            density_ok = (req_density is None or _density_matches_target(mat, req_density))
+            ap_ok = _appearance_matches(mat, appearance_name)
+            if density_ok and ap_ok:
+                comp.material = mat
+                return mat.name
+            # Library material density or appearance differs: NEVER mutate read-only library copy; clone into doc.materials & calibrate!
+            clone_name = primary_target or mat.name
+            if doc_mats is not None:
+                try:
+                    cloned = _clone_and_calibrate(mat, clone_name, req_density, app_obj=app)
+                    comp.material = cloned
+                    return cloned.name
+                except CADRuleError:
+                    raise
+                except Exception as exc:
+                    if strict:
+                        raise CADRuleError(
+                            f"assign_material(): failed cloning/calibrating library material '{clone_name}' "
+                            f"from '{mat.name}' to {req_density} g/cm3: {exc}"
+                        ) from exc
+            elif strict:
+                raise CADRuleError(
+                    f"assign_material(): cannot calibrate library material '{mat.name}' to {req_density} g/cm3 without design.materials."
+                )
             comp.material = mat
             return mat.name
 
-    # 3. Clone custom material with exact name & optional density from `fallback_base` or alias table
-    base_candidates = []
-    if fallback_base:
-        base_candidates.append(fallback_base)
+    # 3. Clone custom material with exact name, optional density & appearance from `fallback_base`, alias table, or polymer/metal family tokens
+    base_candidates = _normalize_fallback_bases(fallback_base)
+    seen_low = {b.lower() for b in base_candidates}
+
+    def _add_candidate(cand: str) -> None:
+        cl = cand.lower()
+        if cl not in seen_low:
+            seen_low.add(cl)
+            base_candidates.append(cand)
+
     for mname in names:
-        for alias in _MATERIAL_ALIASES.get(mname.strip().lower(), []):
-            if alias not in base_candidates:
-                base_candidates.append(alias)
+        low = mname.strip().lower()
+        for alias in _MATERIAL_ALIASES.get(low, []):
+            _add_candidate(alias)
+        tokens = set(re.findall(r"[a-z0-9]+", low))
+        for kw_tuple, fam_cands in _MATERIAL_FAMILY_FALLBACKS:
+            if any(kw in tokens for kw in kw_tuple):
+                for fc in fam_cands:
+                    _add_candidate(fc)
+    if (req_density is not None or appearance_name is not None) and doc_mats is not None:
+        for gen_base in ("ABS Plastic", "Nylon 6/6", "Aluminum 6061", "Steel"):
+            _add_candidate(gen_base)
 
     base_mat = None
     for bname in base_candidates:
@@ -902,26 +1576,16 @@ def assign_material(
             break
 
     if base_mat is not None:
-        if density_g_cm3 is None and primary_target:
-            density_g_cm3 = _CUSTOM_MATERIAL_DENSITY_G_CM3.get(primary_target.strip().lower())
-        if primary_target and doc_mats is not None and (fallback_base is not None or density_g_cm3 is not None):
+        eff_density = req_density
+        if eff_density is None and primary_target:
+            eff_density = _CUSTOM_MATERIAL_DENSITY_G_CM3.get(primary_target.strip().lower())
+        if primary_target and doc_mats is not None and (
+            fallback_base is not None
+            or eff_density is not None
+            or appearance_name is not None
+        ):
             try:
-                cloned = doc_mats.addByCopy(base_mat, primary_target)
-                if density_g_cm3 is not None:
-                    prop = cloned.materialProperties.itemById("structural_Density")
-                    if prop is None:
-                        if strict:
-                            raise CADRuleError(
-                                f"assign_material(): cloned material '{primary_target}' has no 'structural_Density' property."
-                            )
-                    else:
-                        fprop = (
-                            adsk.core.FloatProperty.cast(prop)
-                            if (adsk is not None and hasattr(adsk, "core") and hasattr(adsk.core, "FloatProperty"))
-                            else None
-                        ) or prop
-                        # Fusion FloatProperty 'structural_Density' uses SI kg/m^3 (1 g/cm^3 = 1000.0 kg/m^3)!
-                        fprop.value = float(density_g_cm3) * 1000.0
+                cloned = _clone_and_calibrate(base_mat, primary_target, eff_density, app_obj=app)
                 comp.material = cloned
                 return cloned.name
             except CADRuleError:
@@ -1006,6 +1670,55 @@ def _apply_hidden_child_paths(occ, hidden_child_paths: Sequence[str]) -> List[st
     return hidden_applied
 
 
+def _mat4_mul(a: Sequence[float], b: Sequence[float]) -> List[float]:
+    """Multiply two row-major 4x4 matrices."""
+    out = [0.0] * 16
+    for r in range(4):
+        r4 = r * 4
+        for c in range(4):
+            out[r4 + c] = (
+                float(a[r4 + 0]) * float(b[0 + c])
+                + float(a[r4 + 1]) * float(b[4 + c])
+                + float(a[r4 + 2]) * float(b[8 + c])
+                + float(a[r4 + 3]) * float(b[12 + c])
+            )
+    return out
+
+
+def _mat4_inv_rigid(a: Sequence[float]) -> List[float]:
+    """Exact inverse of a row-major 4x4 rigid transform `[R t; 0 1]` -> `[R^T, -R^T t; 0 1]`."""
+    r00, r01, r02, tx = float(a[0]), float(a[1]), float(a[2]), float(a[3])
+    r10, r11, r12, ty = float(a[4]), float(a[5]), float(a[6]), float(a[7])
+    r20, r21, r22, tz = float(a[8]), float(a[9]), float(a[10]), float(a[11])
+    return [
+        r00, r10, r20, -(r00 * tx + r10 * ty + r20 * tz),
+        r01, r11, r21, -(r01 * tx + r11 * ty + r21 * tz),
+        r02, r12, r22, -(r02 * tx + r12 * ty + r22 * tz),
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _normalize_cots_df_info(entry: dict) -> dict:
+    """Normalize both nested `entry['data_file']` and flat `data_file_id`/`data_file_name` spec_packet schemas."""
+    raw_df = entry.get("data_file")
+    if isinstance(raw_df, dict) and (raw_df.get("data_file_id") or raw_df.get("id") or raw_df.get("name")):
+        df_info = dict(raw_df)
+        if not df_info.get("data_file_id"):
+            df_info["data_file_id"] = raw_df.get("id") or entry.get("data_file_id")
+        if not df_info.get("name"):
+            df_info["name"] = entry.get("data_file_name") or entry.get("component")
+        if "version" not in df_info and entry.get("version") is not None:
+            df_info["version"] = entry.get("version")
+        return df_info
+    df_info = {
+        "data_file_id": entry.get("data_file_id"),
+        "name": entry.get("data_file_name") or entry.get("component"),
+    }
+    if entry.get("version") is not None:
+        df_info["version"] = entry.get("version")
+    return df_info
+
+
 def rehydrate_cots_manifest(
     parent_comp: adsk.fusion.Component,
     cots_manifest: Sequence[dict],
@@ -1016,8 +1729,13 @@ def rehydrate_cots_manifest(
     resolve_data_file=None,
     pose_tol_mm: float = 0.01,
     pose_tol_deg: float = 0.01,
+    suppress_viewport: bool = True,
+    deduplicate: bool = True,
+    subassembly_filter: Optional[Sequence[str]] = None,
+    max_insertions: Optional[int] = None,
+    resume: bool = False,
 ) -> dict:
-    """Replay linked COTS occurrences from `cots_manifest` via `addByInsert`, replaying visibility and asserting pose parity."""
+    """Replay linked COTS occurrences from `cots_manifest` with `data_file_id` cloud dedup, viewport suppression, optional sub-assembly/batch throttling, and idempotent pose-based resume."""
     doc = parent_comp.parentDesign.parentDocument
     if not document_is_saved(doc):
         raise SequenceViolationError(
@@ -1026,6 +1744,8 @@ def rehydrate_cots_manifest(
 
     overrides = dict(pose_overrides or {})
     skip_set = set(skip_occurrences or ())
+    subasm_tokens = tuple(str(t).strip().lower() for t in (subassembly_filter or ()) if str(t).strip())
+    max_ins = int(max_insertions) if max_insertions is not None else None
 
     def _default_resolve_df(df_info: dict):
         _sync_adsk_caches()
@@ -1100,90 +1820,275 @@ def rehydrate_cots_manifest(
     unlinked_local_cots = []
     skipped = []
     unresolved_linked = []
+    already_present = []
+    remaining_indices = []
 
-    for idx, entry in enumerate(cots_manifest):
-        occ_name = entry.get("occurrence") or entry.get("component") or f"cots_{idx}"
-        full_path = entry.get("full_path") or occ_name
+    occs_coll = parent_comp.occurrences
+    can_instance = bool(deduplicate) and hasattr(occs_coll, "addExistingComponent")
+    first_by_df: Dict[str, Tuple[Any, List[float]]] = {}
+    comp_mode_by_df: Dict[str, str] = {}
+    add_by_insert_count = 0
+    instanced_count = 0
 
-        if occ_name in skip_set or full_path in skip_set:
-            skipped.append({"index": idx, "occurrence": occ_name, "reason": "skip_occurrences"})
-            continue
-        if filter_fn is not None and not filter_fn(entry):
-            skipped.append({"index": idx, "occurrence": occ_name, "reason": "filter_fn"})
-            continue
-        if not entry.get("is_visible", True):
-            skipped.append({"index": idx, "occurrence": occ_name, "reason": "invisible_in_baseline"})
-            continue
+    # When resuming incremental batches, index existing referenced occurrences by dataFile/component + pose
+    existing_pose_pool: List[Tuple[str, str, List[float], Any]] = []
+    if resume and hasattr(occs_coll, "count") and hasattr(occs_coll, "item"):
+        for oi in range(int(occs_coll.count)):
+            ex_o = occs_coll.item(oi)
+            try:
+                if not bool(getattr(ex_o, "isReferencedComponent", False)):
+                    continue
+                ex_t = [float(v) for v in ex_o.transform2.asArray()]
+                ex_comp = getattr(ex_o, "component", None)
+                ex_cname = str(getattr(ex_comp, "name", "") or "").strip().lower()
+                ex_df = getattr(getattr(ex_comp, "parentDocument", None), "dataFile", None)
+                ex_fid = str(getattr(ex_df, "id", None) or "")
+                existing_pose_pool.append((ex_fid, ex_cname, ex_t, ex_o))
+                if can_instance and ex_fid and ex_fid not in first_by_df:
+                    first_by_df[ex_fid] = (ex_o, ex_t)
+            except Exception:
+                continue
+    used_existing_ids: set = set()
 
-        if not entry.get("is_linked", False) or entry.get("is_local_fallback", False):
-            unlinked_local_cots.append({
-                "index": idx,
-                "occurrence": occ_name,
-                "component": entry.get("component"),
-                "transform2_cm": entry.get("transform2_cm"),
-                "reason": "unlinked_local_cots_rebuild_or_reinsert_manually",
-            })
-            continue
+    def _safe_delete_occ(occ_obj) -> None:
+        if occ_obj is None:
+            return
+        try:
+            if hasattr(occ_obj, "deleteMe"):
+                occ_obj.deleteMe()
+        except Exception:
+            pass
 
-        df_info = entry.get("data_file") or {"name": entry.get("component")}
-        df = resolver(df_info)
-        if df is None:
-            unresolved_linked.append({
-                "index": idx,
-                "occurrence": occ_name,
-                "data_file": df_info,
-            })
-            continue
+    def _make_mat(arr: Sequence[float]):
+        m = adsk.core.Matrix3D.create()
+        m.setWithArray(arr)
+        return m
 
-        base_arr = [float(v) for v in entry.get("transform2_cm", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])]
-        ov = overrides.get(idx, overrides.get(occ_name, overrides.get(full_path)))
-        if ov is not None:
-            if hasattr(ov, "asArray"):
-                target_arr = [float(v) for v in ov.asArray()]
-            elif isinstance(ov, dict):
-                target_arr = list(base_arr)
-                if "transform2_cm" in ov:
-                    target_arr = [float(v) for v in ov["transform2_cm"]]
-                elif "translation_mm" in ov:
-                    tx_mm, ty_mm, tz_mm = ov["translation_mm"]
-                    target_arr[3] = float(tx_mm) / 10.0
-                    target_arr[7] = float(ty_mm) / 10.0
-                    target_arr[11] = float(tz_mm) / 10.0
-                elif "delta_mm" in ov:
-                    dx_mm, dy_mm, dz_mm = ov["delta_mm"]
-                    target_arr[3] += float(dx_mm) / 10.0
-                    target_arr[7] += float(dy_mm) / 10.0
-                    target_arr[11] += float(dz_mm) / 10.0
+    def _try_instance_from_first(df_key: str, target_arr: List[float]):
+        first_occ, first_arr = first_by_df[df_key]
+        first_comp = getattr(first_occ, "component", None)
+        if first_comp is None:
+            return None, None, None
+        mode = comp_mode_by_df.get(df_key)
+        if mode == "fallback":
+            return None, None, None
+
+        def _compensated(m_kind: str) -> List[float]:
+            if m_kind == "left":
+                return _orthonormalize_rigid_4x4(_mat4_mul(_mat4_inv_rigid(first_arr), target_arr))
+            if m_kind == "right":
+                return _orthonormalize_rigid_4x4(_mat4_mul(target_arr, _mat4_inv_rigid(first_arr)))
+            return target_arr
+
+        cand = None
+        try:
+            init_mode = mode or "direct"
+            cand = occs_coll.addExistingComponent(first_comp, _make_mat(_compensated(init_mode)))
+            if not bool(getattr(cand, "isReferencedComponent", False)):
+                _safe_delete_occ(cand)
+                comp_mode_by_df[df_key] = "fallback"
+                return None, None, None
+            actual_arr = [float(v) for v in cand.transform2.asArray()]
+            t_mm, r_deg = _matrix_pose_delta(target_arr, actual_arr)
+            if t_mm <= pose_tol_mm and r_deg <= pose_tol_deg:
+                comp_mode_by_df[df_key] = init_mode
+                return cand, t_mm, r_deg
+
+            # Detect Fusion external-component transform composition (T1 * M or M * T1) and retry once with compensated_mat
+            if mode is None:
+                l_mm, l_deg = _matrix_pose_delta(_mat4_mul(first_arr, target_arr), actual_arr)
+                r_mm, r_deg2 = _matrix_pose_delta(_mat4_mul(target_arr, first_arr), actual_arr)
+                _safe_delete_occ(cand)
+                cand = None
+                det_tol_mm = max(pose_tol_mm * 5.0, 0.05)
+                det_tol_deg = max(pose_tol_deg * 5.0, 0.05)
+                detected = None
+                if l_mm <= det_tol_mm and l_deg <= det_tol_deg:
+                    detected = "left"
+                elif r_mm <= det_tol_mm and r_deg2 <= det_tol_deg:
+                    detected = "right"
+                if detected is not None:
+                    cand = occs_coll.addExistingComponent(first_comp, _make_mat(_compensated(detected)))
+                    if bool(getattr(cand, "isReferencedComponent", False)):
+                        actual2 = [float(v) for v in cand.transform2.asArray()]
+                        t2_mm, r2_deg = _matrix_pose_delta(target_arr, actual2)
+                        if t2_mm <= pose_tol_mm and r2_deg <= pose_tol_deg:
+                            comp_mode_by_df[df_key] = detected
+                            return cand, t2_mm, r2_deg
+            _safe_delete_occ(cand)
+            comp_mode_by_df[df_key] = "fallback"
+            return None, None, None
+        except Exception:
+            _safe_delete_occ(cand)
+            comp_mode_by_df[df_key] = "fallback"
+            return None, None, None
+
+    # Batch-level viewport suppression via official design.setLightBulbOn(list, bool) with per-entity fallback
+    design = getattr(parent_comp, "parentDesign", None)
+    suppressed_occs = []
+    if suppress_viewport and hasattr(occs_coll, "count") and hasattr(occs_coll, "item"):
+        to_hide = [
+            occs_coll.item(oi)
+            for oi in range(int(occs_coll.count))
+            if hasattr(occs_coll.item(oi), "isLightBulbOn") and bool(occs_coll.item(oi).isLightBulbOn)
+        ]
+        if to_hide:
+            suppressed_occs.extend(_set_light_bulb_batch(design, to_hide, False))
+
+    try:
+        for idx, entry in enumerate(cots_manifest):
+            occ_name = entry.get("occurrence") or entry.get("component") or f"cots_{idx}"
+            full_path = entry.get("full_path") or occ_name
+
+            if occ_name in skip_set or full_path in skip_set:
+                skipped.append({"index": idx, "occurrence": occ_name, "reason": "skip_occurrences"})
+                continue
+            if subasm_tokens:
+                hay = f"{full_path} {occ_name} {entry.get('component') or ''}".lower()
+                if not any(tok in hay for tok in subasm_tokens):
+                    skipped.append({"index": idx, "occurrence": occ_name, "reason": "subassembly_filter"})
+                    continue
+            if filter_fn is not None and not filter_fn(entry):
+                skipped.append({"index": idx, "occurrence": occ_name, "reason": "filter_fn"})
+                continue
+            if not entry.get("is_visible", True):
+                skipped.append({"index": idx, "occurrence": occ_name, "reason": "invisible_in_baseline"})
+                continue
+
+            is_linked = bool(entry["is_linked"]) if "is_linked" in entry else bool(entry.get("linked", False))
+            if not is_linked or entry.get("is_local_fallback", False):
+                unlinked_local_cots.append({
+                    "index": idx,
+                    "occurrence": occ_name,
+                    "component": entry.get("component"),
+                    "transform2_cm": entry.get("transform2_cm"),
+                    "reason": "unlinked_local_cots_rebuild_or_reinsert_manually",
+                })
+                continue
+
+            df_info = _normalize_cots_df_info(entry)
+            df = resolver(df_info)
+            if df is None:
+                unresolved_linked.append({
+                    "index": idx,
+                    "occurrence": occ_name,
+                    "data_file": df_info,
+                })
+                continue
+
+            base_arr = [float(v) for v in entry.get("transform2_cm", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])]
+            ov = overrides.get(idx, overrides.get(occ_name, overrides.get(full_path)))
+            if ov is not None:
+                if hasattr(ov, "asArray"):
+                    target_arr = [float(v) for v in ov.asArray()]
+                elif isinstance(ov, dict):
+                    target_arr = list(base_arr)
+                    if "transform2_cm" in ov:
+                        target_arr = [float(v) for v in ov["transform2_cm"]]
+                    elif "translation_mm" in ov:
+                        tx_mm, ty_mm, tz_mm = ov["translation_mm"]
+                        target_arr[3] = float(tx_mm) / 10.0
+                        target_arr[7] = float(ty_mm) / 10.0
+                        target_arr[11] = float(tz_mm) / 10.0
+                    elif "delta_mm" in ov:
+                        dx_mm, dy_mm, dz_mm = ov["delta_mm"]
+                        target_arr[3] += float(dx_mm) / 10.0
+                        target_arr[7] += float(dy_mm) / 10.0
+                        target_arr[11] += float(dz_mm) / 10.0
+                else:
+                    target_arr = [float(v) for v in ov]
             else:
-                target_arr = [float(v) for v in ov]
-        else:
-            target_arr = base_arr
+                target_arr = base_arr
 
-        target_arr = _orthonormalize_rigid_4x4(target_arr)
-        mat = adsk.core.Matrix3D.create()
-        mat.setWithArray(target_arr)
-        occ = parent_comp.occurrences.addByInsert(df, mat, True)
+            target_arr = _orthonormalize_rigid_4x4(target_arr)
+            df_id_raw = getattr(df, "id", None) if not isinstance(df, dict) else df.get("id")
+            df_key = str(df_id_raw or df_info.get("data_file_id") or "")
 
-        # Self-assert <= pose_tol_mm & <= pose_tol_deg pose parity!
-        actual_arr = [float(v) for v in occ.transform2.asArray()]
-        t_mm, r_deg = _matrix_pose_delta(target_arr, actual_arr)
-        if t_mm > pose_tol_mm or r_deg > pose_tol_deg:
-            raise CADRuleError(
-                f"rehydrate_cots_manifest pose assertion FAILED for '{occ_name}' (-> '{occ.name}'): "
-                f"delta={t_mm:.4f} mm / {r_deg:.4f} deg exceeds limit ({pose_tol_mm} mm / {pose_tol_deg} deg)."
-            )
+            if resume and existing_pose_pool:
+                want_cname = str(entry.get("component") or df_info.get("name") or "").strip().lower()
+                matched_ex = None
+                for ex_i, (ex_fid, ex_cname, ex_t, ex_o) in enumerate(existing_pose_pool):
+                    if ex_i in used_existing_ids:
+                        continue
+                    id_ok = bool(df_key and ex_fid and df_key == ex_fid)
+                    name_ok = bool(want_cname and ex_cname and want_cname == ex_cname)
+                    if not (id_ok or name_ok):
+                        continue
+                    et_mm, er_deg = _matrix_pose_delta(target_arr, ex_t)
+                    if et_mm <= pose_tol_mm and er_deg <= pose_tol_deg:
+                        used_existing_ids.add(ex_i)
+                        matched_ex = ex_o
+                        break
+                if matched_ex is not None:
+                    already_present.append({
+                        "index": idx,
+                        "baseline_occurrence": occ_name,
+                        "occurrence_name": getattr(matched_ex, "name", occ_name),
+                    })
+                    continue
 
-        hidden_applied = _apply_hidden_child_paths(occ, entry.get("hidden_child_paths") or [])
-        inserted.append({
-            "index": idx,
-            "baseline_occurrence": occ_name,
-            "occurrence": occ,
-            "occurrence_name": occ.name,
-            "pose_err_mm": round(t_mm, 5),
-            "pose_err_deg": round(r_deg, 5),
-            "override_applied": ov is not None,
-            "hidden_children_applied": hidden_applied,
-        })
+            if max_ins is not None and len(inserted) >= max_ins:
+                remaining_indices.append(idx)
+                continue
+
+            occ = None
+            t_mm = 0.0
+            r_deg = 0.0
+            via_instance = False
+            if can_instance and df_key and df_key in first_by_df:
+                occ, t_mm, r_deg = _try_instance_from_first(df_key, target_arr)
+                if occ is not None:
+                    via_instance = True
+                    instanced_count += 1
+
+            if occ is None:
+                mat = _make_mat(target_arr)
+                try:
+                    occ = occs_coll.addByInsert(df, mat, True)
+                except Exception as exc:
+                    raise CADRuleError(
+                        f"rehydrate_cots_manifest addByInsert(isReferencedComponent=True) failed for '{occ_name}' "
+                        f"(data_file={df_info.get('name') or df_key!r}): {exc}. "
+                        "Verify the DataFile is in the same Fusion project as the destination document "
+                        "(cross-project linked inserts are rejected by Fusion API); if the source is a "
+                        "configured design, insert via `occurrences.addFromConfiguration(configRow, transform)`."
+                    ) from exc
+                if occ is None:
+                    raise CADRuleError(
+                        f"rehydrate_cots_manifest addByInsert(isReferencedComponent=True) returned None for '{occ_name}' "
+                        f"(data_file={df_info.get('name') or df_key!r}). "
+                        "Verify the DataFile is in the same Fusion project as the destination document, "
+                        "or use `occurrences.addFromConfiguration(configRow, transform)` for configured designs."
+                    )
+                add_by_insert_count += 1
+                # Self-assert <= pose_tol_mm & <= pose_tol_deg pose parity!
+                actual_arr = [float(v) for v in occ.transform2.asArray()]
+                t_mm, r_deg = _matrix_pose_delta(target_arr, actual_arr)
+                if t_mm > pose_tol_mm or r_deg > pose_tol_deg:
+                    raise CADRuleError(
+                        f"rehydrate_cots_manifest pose assertion FAILED for '{occ_name}' (-> '{occ.name}'): "
+                        f"delta={t_mm:.4f} mm / {r_deg:.4f} deg exceeds limit ({pose_tol_mm} mm / {pose_tol_deg} deg)."
+                    )
+                if can_instance and df_key and df_key not in first_by_df:
+                    first_by_df[df_key] = (occ, actual_arr)
+
+            hidden_applied = _apply_hidden_child_paths(occ, entry.get("hidden_child_paths") or [])
+            if suppress_viewport and hasattr(occ, "isLightBulbOn") and bool(occ.isLightBulbOn):
+                suppressed_occs.extend(_set_light_bulb_batch(design, [occ], False))
+            inserted.append({
+                "index": idx,
+                "baseline_occurrence": occ_name,
+                "occurrence": occ,
+                "occurrence_name": occ.name,
+                "pose_err_mm": round(t_mm, 5),
+                "pose_err_deg": round(r_deg, 5),
+                "override_applied": ov is not None,
+                "instanced": via_instance,
+                "hidden_children_applied": hidden_applied,
+            })
+    finally:
+        if suppressed_occs:
+            _set_light_bulb_batch(design, suppressed_occs, True)
 
     if unresolved_linked:
         raise CADRuleError(
@@ -1193,10 +2098,17 @@ def rehydrate_cots_manifest(
 
     return {
         "inserted_count": len(inserted),
+        "add_by_insert_count": add_by_insert_count,
+        "instanced_count": instanced_count,
+        "already_present_count": len(already_present),
+        "remaining_count": len(remaining_indices),
+        "completed": len(remaining_indices) == 0,
         "unlinked_local_count": len(unlinked_local_cots),
         "skipped_count": len(skipped),
         "inserted": inserted,
         "occurrences": [item["occurrence"] for item in inserted],
+        "already_present": already_present,
+        "remaining_indices": remaining_indices,
         "unlinked_local_cots": unlinked_local_cots,
         "skipped": skipped,
     }
@@ -1245,12 +2157,17 @@ def measure_cylinder_diameters(occ: adsk.fusion.Occurrence, min_mm: float = 0.5,
 
 def has_internal_joints(occ: adsk.fusion.Occurrence) -> bool:
     """True if an occurrence (or descendant) owns Joints, AsBuiltJoints, or RigidGroups."""
-    comp = occ.component
-    if comp.joints.count > 0 or comp.asBuiltJoints.count > 0 or comp.rigidGroups.count > 0:
-        return True
-    for i in range(occ.childOccurrences.count):
-        if has_internal_joints(occ.childOccurrences.item(i)):
-            return True
+    comp = getattr(occ, "component", None)
+    if comp is not None:
+        for attr in ("joints", "asBuiltJoints", "rigidGroups"):
+            coll = getattr(comp, attr, None)
+            if coll is not None and int(getattr(coll, "count", 0) or 0) > 0:
+                return True
+    ch = getattr(occ, "childOccurrences", None)
+    if ch is not None:
+        for i in range(int(getattr(ch, "count", 0) or 0)):
+            if has_internal_joints(ch.item(i)):
+                return True
     return False
 
 
@@ -1387,6 +2304,24 @@ def add_hole_points(
             s2d._dim_point_to_origin(sketch, sp, x_val, y_val, xm, ym)
             created.append(sp)
     return created
+
+
+def add_hole_points_3d(
+    sketch: adsk.fusion.Sketch,
+    points_3d_mm: Sequence[tuple],
+    design: Optional[adsk.fusion.Design] = None,
+) -> list:
+    """Project 3D model-space `(x_mm, y_mm, z_mm)` points into `sketch` via `modelToSketchSpace` and constrain them."""
+    s2d = _get_shape2d()
+    des = design or sketch.parentComponent.parentDesign
+    projected_xy = []
+    for x_val, y_val, z_val in points_3d_mm:
+        xm = s2d.eval_mm(x_val, design=des)
+        ym = s2d.eval_mm(y_val, design=des)
+        zm = s2d.eval_mm(z_val, design=des)
+        p_sk = sketch.modelToSketchSpace(adsk.core.Point3D.create(xm * MM, ym * MM, zm * MM))
+        projected_xy.append((round(p_sk.x / MM, 6), round(p_sk.y / MM, 6)))
+    return add_hole_points(sketch, projected_xy, design=des)
 
 
 def add_center_rect(
@@ -2170,7 +3105,7 @@ def find_face_loop_edges(
         lp_edges = lp.edges
         for ei in range(lp_edges.count):
             e = lp_edges.item(ei)
-            tok = getattr(e, "entityToken", id(e))
+            tok = _entity_identity_key(e)
             if tok in seen:
                 continue
             if need_conv:
@@ -2189,36 +3124,6 @@ def find_face_loop_edges(
             "matched 0 edges on face."
         )
     return col
-
-
-def find_nearest_face(
-    body: adsk.fusion.BRepBody,
-    pt_mm: Sequence[float],
-    surface_type: Optional[str] = None,
-) -> adsk.fusion.BRepFace:
-    """Pick the BRepFace on `body` closest to `pt_mm` (optional `surface_type`: 'plane'|'cylinder'|'cone'|'torus'|'nurbs')."""
-    type_map = {
-        "plane": adsk.core.SurfaceTypes.PlaneSurfaceType,
-        "cylinder": adsk.core.SurfaceTypes.CylinderSurfaceType,
-        "cone": adsk.core.SurfaceTypes.ConeSurfaceType,
-        "torus": adsk.core.SurfaceTypes.TorusSurfaceType,
-        "nurbs": adsk.core.SurfaceTypes.NurbsSurfaceType,
-    }
-    want_type = type_map.get(surface_type) if surface_type else None
-    target = adsk.core.Point3D.create(pt_mm[0] * MM, pt_mm[1] * MM, pt_mm[2] * MM)
-    best = None
-    best_d = 1e9
-    for i in range(body.faces.count):
-        f = body.faces.item(i)
-        if want_type is not None and f.geometry.surfaceType != want_type:
-            continue
-        d_mm = f.centroid.distanceTo(target) / MM
-        if d_mm < best_d:
-            best_d = d_mm
-            best = f
-    if best is None:
-        raise CADRuleError(f"No face found on '{body.name}' matching surface_type={surface_type!r} near {pt_mm}.")
-    return best
 
 
 def _brep_entity_type(kind: str):
@@ -2330,31 +3235,6 @@ def project_and_offset(
     return offset_curves
 
 
-def select_profiles_bounded_by(sketch: adsk.fusion.Sketch, curves) -> adsk.core.ObjectCollection:
-    """Return every profile whose loops are made exclusively of `curves`."""
-    tokens = {c.entityToken for c in curves}
-    col = adsk.core.ObjectCollection.create()
-    for i in range(sketch.profiles.count):
-        pr = sketch.profiles.item(i)
-        owned = True
-        for li in range(pr.profileLoops.count):
-            loop = pr.profileLoops.item(li)
-            for ci in range(loop.profileCurves.count):
-                if loop.profileCurves.item(ci).sketchEntity.entityToken not in tokens:
-                    owned = False
-                    break
-            if not owned:
-                break
-        if owned:
-            col.add(pr)
-    if col.count == 0:
-        raise CADRuleError(
-            f"No closed profile on '{sketch.name}' is bounded only by the supplied curves. "
-            "Check that endpoints are Coincident and curves form a closed loop."
-        )
-    return col
-
-
 def select_profile_by_centroid(
     sketch: adsk.fusion.Sketch,
     target_model_mm,
@@ -2378,19 +3258,6 @@ def select_profile_by_centroid(
             f"(closest={best_d_cm / MM:.2f} mm)."
         )
     return best_prof
-
-
-def select_profile_by_area(sketch: adsk.fusion.Sketch, mode: str = "largest") -> adsk.fusion.Profile:
-    """Select a profile by area (only safe on sketches without auto-projected face edges)."""
-    profiles = sketch.profiles
-    if profiles.count == 0:
-        raise CADRuleError(f"Sketch '{sketch.name}' has no closed profiles.")
-    profs = []
-    for i in range(profiles.count):
-        pr = profiles.item(i)
-        profs.append((pr, pr.areaProperties().area))
-    profs.sort(key=lambda x: x[1], reverse=(mode == "largest"))
-    return profs[0][0]
 
 
 # Solid modeling verbs (Extrude, Revolve, Mirror, Split, Lip, Holes)
@@ -2500,6 +3367,28 @@ def _auto_cut_direction(profile, operation, participant_bodies, sketch_occ=None)
     return adsk.fusion.ExtentDirections.PositiveExtentDirection
 
 
+def _resolve_extent_direction(
+    direction,
+    profile,
+    op,
+    participant_bodies=None,
+    sketch_occ: Optional[adsk.fusion.Occurrence] = None,
+):
+    """Convert `'pos'|'positive'|'+'` or `'neg'|'negative'|'-'` (or None -> auto) to an `ExtentDirections` enum."""
+    if direction is None:
+        return _auto_cut_direction(profile, op, participant_bodies, sketch_occ)
+    if isinstance(direction, str):
+        d = direction.strip().lower()
+        if d in ("pos", "positive", "+"):
+            return adsk.fusion.ExtentDirections.PositiveExtentDirection
+        if d in ("neg", "negative", "-"):
+            return adsk.fusion.ExtentDirections.NegativeExtentDirection
+        raise CADRuleError(
+            f"Invalid extrude direction={direction!r}; expected 'pos'/'positive', 'neg'/'negative', or ExtentDirections enum."
+        )
+    return direction
+
+
 def extrude_to_face(
     comp: adsk.fusion.Component,
     profile,
@@ -2514,9 +3403,10 @@ def extrude_to_face(
     """Extrude associatively up to a mating BRepFace (`ToEntityExtentDefinition`, `is_chained=False` by default so extrudes never stop early on chained pocket floors)."""
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.JoinFeatureOperation)
     ext_in = comp.features.extrudeFeatures.createInput(profile, op)
+    ext_dir = _resolve_extent_direction(direction, profile, op, participant_bodies, sketch_occ)
     ext_in.setOneSideExtent(
         adsk.fusion.ToEntityExtentDefinition.create(target_face, bool(is_chained)),
-        direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ),
+        ext_dir,
     )
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
@@ -2538,9 +3428,10 @@ def extrude_through_all(
     """ThroughAll extrude scoped to `participant_bodies` (accepts 'cut'/'join'/'new' or FeatureOperations enum)."""
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.CutFeatureOperation)
     ext_in = comp.features.extrudeFeatures.createInput(profile, op)
+    ext_dir = _resolve_extent_direction(direction, profile, op, participant_bodies, sketch_occ)
     ext_in.setOneSideExtent(
         adsk.fusion.ThroughAllExtentDefinition.create(),
-        direction if direction is not None else _auto_cut_direction(profile, op, participant_bodies, sketch_occ),
+        ext_dir,
     )
     if participant_bodies:
         ext_in.participantBodies = list(participant_bodies)
@@ -2564,7 +3455,7 @@ def extrude_distance(
     symmetric: bool = False,
     full_length: bool = False,
 ) -> adsk.fusion.ExtrudeFeature:
-    """Extrude by an fx expression (accepts 'new'/'join'/'cut'/'intersect' or enum; direction='positive'|'negative'|'symmetric'|enum; optional taper_angle_expr) and assert health."""
+    """Extrude by an fx expression (accepts 'new'/'join'/'cut'/'intersect' or enum; direction='pos'|'positive'|'neg'|'negative'|'symmetric'|enum; optional taper_angle_expr) and assert health."""
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     ext_in = comp.features.extrudeFeatures.createInput(profile, op)
     if start_offset_expr:
@@ -2583,14 +3474,7 @@ def extrude_distance(
         else:
             ext_in.setSymmetricExtent(adsk.core.ValueInput.createByString(expr), bool(full_length))
     else:
-        if dir_str == "positive":
-            ext_dir = adsk.fusion.ExtentDirections.PositiveExtentDirection
-        elif dir_str == "negative":
-            ext_dir = adsk.fusion.ExtentDirections.NegativeExtentDirection
-        elif direction is not None:
-            ext_dir = direction
-        else:
-            ext_dir = _auto_cut_direction(profile, op, participant_bodies, sketch_occ)
+        ext_dir = _resolve_extent_direction(direction, profile, op, participant_bodies, sketch_occ)
         dist_def = adsk.fusion.DistanceExtentDefinition.create(adsk.core.ValueInput.createByString(expr))
         if taper_angle_expr:
             ext_in.setOneSideExtent(dist_def, ext_dir, adsk.core.ValueInput.createByString(str(taper_angle_expr)))
@@ -2616,7 +3500,7 @@ def revolve_profile(
     """Create a parametric RevolveFeature (shafts, pulleys, bearing housings, bushings)."""
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     rev_in = comp.features.revolveFeatures.createInput(profile, axis, op)
-    rev_in.setAngleExtent(False, adsk.core.ValueInput.createByString(angle_expr))
+    rev_in.setAngleExtent(False, adsk.core.ValueInput.createByString(str(angle_expr)))
     if participant_bodies:
         rev_in.participantBodies = list(participant_bodies)
     feat = comp.features.revolveFeatures.add(rev_in)
@@ -2694,6 +3578,41 @@ def cut_constant_wall_pocket(
     return sk, cut_feat, floor_face
 
 
+def _unwrap_loft_profiles(profiles) -> list:
+    """Flatten ObjectCollection / duck-typed collections / sequences into individual Profile/section entities."""
+    out: list = []
+    oc_cls = getattr(getattr(adsk, "core", None), "ObjectCollection", None)
+
+    def _visit(item) -> None:
+        if item is None:
+            return
+        if isinstance(item, (list, tuple)):
+            for sub in item:
+                _visit(sub)
+            return
+        if oc_cls is not None and isinstance(item, oc_cls):
+            for i in range(int(item.count)):
+                _visit(item.item(i))
+            return
+        otype = str(getattr(item, "objectType", "") or "")
+        is_fusion_section = any(
+            tok in otype for tok in ("Profile", "BRepFace", "Path", "SketchPoint", "ConstructionPoint")
+        )
+        if not is_fusion_section and hasattr(item, "count") and callable(getattr(item, "item", None)):
+            if not (hasattr(item, "profileLoops") or hasattr(item, "areaProperties") or hasattr(item, "geometry")):
+                for i in range(int(item.count)):
+                    _visit(item.item(i))
+                return
+        out.append(item)
+
+    if isinstance(profiles, (list, tuple)):
+        for p in profiles:
+            _visit(p)
+    else:
+        _visit(profiles)
+    return out
+
+
 def loft_profiles(
     comp: adsk.fusion.Component,
     profiles: Sequence,
@@ -2703,13 +3622,14 @@ def loft_profiles(
     centerline=None,
     name: Optional[str] = None,
 ) -> adsk.fusion.LoftFeature:
-    """Create a guarded LoftFeature across 2+ profiles (with optional guide rails / centerline)."""
-    if len(profiles) < 2:
-        raise CADRuleError("loft_profiles requires at least 2 profiles.")
+    """Create a guarded LoftFeature across 2+ profiles (unwrapping ObjectCollections/sequences cleanly)."""
+    flat_profiles = _unwrap_loft_profiles(profiles)
+    if len(flat_profiles) < 2:
+        raise CADRuleError(f"loft_profiles requires at least 2 profiles; got {len(flat_profiles)}.")
     op = _resolve_operation(operation, adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
     loft_in = comp.features.loftFeatures.createInput(op)
     loft_in.isSolid = bool(is_solid)
-    for p in profiles:
+    for p in flat_profiles:
         loft_in.loftSections.add(p)
     if guide_rails:
         for rail in guide_rails:
@@ -2807,6 +3727,64 @@ def circular_pattern_features(
     return assert_healthy(feat, name)
 
 
+def _occ_identity_key(occ) -> tuple:
+    return _entity_identity_key(occ)
+
+
+def _iter_occ_collection(coll):
+    if coll is None:
+        return
+    if hasattr(coll, "count") and hasattr(coll, "item"):
+        for i in range(int(coll.count)):
+            yield coll.item(i)
+    elif isinstance(coll, (list, tuple, set)):
+        for item in coll:
+            yield item
+
+
+def _is_cots_occurrence_entity(ent) -> bool:
+    """Return True when `ent` is an Occurrence whose component is referenced or tagged `local_cots_fallback`."""
+    if ent is None:
+        return False
+    if getattr(ent, "component", None) is None and not hasattr(ent, "isReferencedComponent"):
+        return False
+    return bool(_is_cots_occ(ent))
+
+
+def _find_new_mirrored_occurrences(parent_comp, feat, before_keys: set) -> list:
+    new_occs = []
+    seen = set(before_keys)
+    for src in (
+        getattr(parent_comp, "occurrences", None),
+        getattr(feat, "resultOccurrences", None),
+        getattr(feat, "occurrences", None),
+    ):
+        for o in _iter_occ_collection(src):
+            k = _occ_identity_key(o)
+            if k not in seen:
+                seen.add(k)
+                new_occs.append(o)
+    return new_occs
+
+
+def _tag_occ_tree_local_cots(occ, reason: str, _seen_comps: Optional[set] = None) -> List[str]:
+    """Recursively tag every component in `occ`'s occurrence subtree with `local_cots_fallback`."""
+    if _seen_comps is None:
+        _seen_comps = set()
+    tagged: List[str] = []
+    comp = getattr(occ, "component", None)
+    if comp is not None:
+        ckey = _entity_identity_key(comp)
+        if ckey not in _seen_comps:
+            _seen_comps.add(ckey)
+            if getattr(comp, "attributes", None) is not None:
+                tag_component(comp, "local_cots_fallback", reason)
+                tagged.append(str(getattr(comp, "name", "")))
+    for child in _iter_occ_collection(getattr(occ, "childOccurrences", None)):
+        tagged.extend(_tag_occ_tree_local_cots(child, reason, _seen_comps))
+    return tagged
+
+
 def mirror_features(
     comp: adsk.fusion.Component,
     entities: Sequence,
@@ -2814,9 +3792,16 @@ def mirror_features(
     name: Optional[str] = None,
     combine_bodies: bool = True,
 ) -> adsk.fusion.MirrorFeature:
-    """Atomically mirror bodies OR a feature group (e.g., pocket + its Tier-2 fillets/chamfers)."""
+    """Atomically mirror bodies, occurrences, or a feature group (auto-tagging mirrored COTS copies with `local_cots_fallback`)."""
+    ent_list = list(entities)
+    has_cots_occ = any(_is_cots_occurrence_entity(ent) for ent in ent_list)
+    before_keys = (
+        {_occ_identity_key(o) for o in _iter_occ_collection(getattr(comp, "occurrences", None))}
+        if has_cots_occ
+        else set()
+    )
     col = adsk.core.ObjectCollection.create()
-    for ent in entities:
+    for ent in ent_list:
         col.add(ent)
     m_in = comp.features.mirrorFeatures.createInput(col, mirror_plane)
     try:
@@ -2826,7 +3811,35 @@ def mirror_features(
     feat = comp.features.mirrorFeatures.add(m_in)
     if name:
         feat.name = name
-    return assert_healthy(feat, name)
+    feat = assert_healthy(feat, name)
+    if has_cots_occ:
+        reason = f"Mirrored COTS via {name or getattr(feat, 'name', 'MirrorFeature')}"
+        seen_comps: set = set()
+        for new_occ in _find_new_mirrored_occurrences(comp, feat, before_keys):
+            _tag_occ_tree_local_cots(new_occ, reason, seen_comps)
+    return feat
+
+
+def mirror_cots_occurrence(
+    parent_comp: adsk.fusion.Component,
+    occ: adsk.fusion.Occurrence,
+    mirror_plane,
+    name: Optional[str] = None,
+    reason: str = "Mirrored COTS sub-assembly",
+) -> adsk.fusion.MirrorFeature:
+    """Mirror a COTS occurrence and recursively tag every newly created mirrored component with `local_cots_fallback`."""
+    before_keys = {_occ_identity_key(o) for o in _iter_occ_collection(getattr(parent_comp, "occurrences", None))}
+    col = adsk.core.ObjectCollection.create()
+    col.add(occ)
+    m_in = parent_comp.features.mirrorFeatures.createInput(col, mirror_plane)
+    feat = parent_comp.features.mirrorFeatures.add(m_in)
+    if name:
+        feat.name = name
+    feat = assert_healthy(feat, name)
+    seen_comps: set = set()
+    for new_occ in _find_new_mirrored_occurrences(parent_comp, feat, before_keys):
+        _tag_occ_tree_local_cots(new_occ, reason, seen_comps)
+    return feat
 
 
 def split_body(
@@ -2868,15 +3881,42 @@ def _check_fillet_dfm(comp: adsk.fusion.Component, edge_list: list, radius_expr:
     design = comp.parentDesign
     body = edge_list[0].body
     brief = load_brief(design) or {}
-    overrides = brief.get("strict_1to1_overrides") or {}
-    if isinstance(overrides, dict) and (comp.name in overrides or body.name in overrides):
-        return
-    if isinstance(overrides, list) and (comp.name in overrides or body.name in overrides):
-        return
+
+    def _norm_tokens(*vals):
+        out = set()
+        for v in vals:
+            if not v:
+                continue
+            s = str(v).strip().lower()
+            if s:
+                out.add(s)
+                head = s.split(":", 1)[0].strip()
+                if head:
+                    out.add(head)
+        return out
+
+    targets = _norm_tokens(getattr(comp, "name", None), getattr(body, "name", None))
+    overrides = brief.get("strict_1to1_overrides")
+    if isinstance(overrides, dict):
+        for k in overrides.keys():
+            if _norm_tokens(k) & targets:
+                return
+    elif isinstance(overrides, (list, tuple, set)):
+        for ov in overrides:
+            if isinstance(ov, str):
+                s = ov.strip().lower()
+                head = s.split(":", 1)[0].strip()
+                if s in targets or head in targets:
+                    return
+            elif isinstance(ov, dict):
+                if _norm_tokens(ov.get("part"), ov.get("name"), ov.get("component")) & targets:
+                    return
     spec = _part_spec(design, body) or _part_spec(design, comp)
     if not spec:
         return
     proc = spec.get("process")
+    if proc == "fdm" and bool(spec.get("waive_fdm_overhangs", False)):
+        return
     ax_raw = spec.get("primary_axis")
     if not ax_raw:
         return
@@ -2922,103 +3962,39 @@ def _check_fillet_dfm(comp: adsk.fusion.Component, edge_list: list, radius_expr:
                 )
 
 
-def apply_fillet(
-    comp: adsk.fusion.Component,
-    edges,
-    radius_expr: str,
-    name: Optional[str] = None,
-    tangent_chain: bool = True,
-    allow_override: bool = False,
-) -> adsk.fusion.FilletFeature:
-    """Process-aware FilletFeature wrapper (checks FDM Print-Z & CNC tool-R rules before adding)."""
-    edge_list = _iter_collection(edges)
-    if not edge_list:
-        raise CADRuleError(f"apply_fillet called with empty edge set.{_format_last_find_edges_diag()}")
-    if not allow_override:
-        _check_fillet_dfm(comp, edge_list, radius_expr)
-    fl_in = comp.features.filletFeatures.createInput()
-    fl_in.addConstantRadiusEdgeSet(
-        _as_collection(edge_list),
-        adsk.core.ValueInput.createByString(radius_expr),
-        tangent_chain,
-    )
-    feat = comp.features.filletFeatures.add(fl_in)
-    if name:
-        feat.name = name
-    return assert_healthy(feat, name)
 
-
-def apply_rule_fillet(
-    comp: adsk.fusion.Component,
-    targets,
-    radius_expr: str,
-    between_targets=None,
-    topology: str = "all",
-    name: Optional[str] = None,
-) -> adsk.fusion.FilletFeature:
-    """Apply a native Fusion Rule Fillet targeting Features or Faces (`topology`: `'all'|'rounds'|'fillets'`)."""
-    topo_map = {
-        "all": adsk.fusion.RuleFilletTopologyTypes.RoundsAndFilletsRuleFilletTopologyType,
-        "rounds": adsk.fusion.RuleFilletTopologyTypes.RoundsOnlyRuleFilletTopologyType,
-        "fillets": adsk.fusion.RuleFilletTopologyTypes.FilletsOnlyRuleFilletTopologyType,
-    }
-    if topology not in topo_map:
-        raise CADRuleError(f"Invalid topology={topology!r}. Use 'all', 'rounds', or 'fillets'.")
-    rf_in = comp.features.filletFeatures.createRuleFilletInput()
-    r_val = adsk.core.ValueInput.createByString(radius_expr)
-    rf_in.radius = r_val
-    rf_in.topologyType = topo_map[topology]
-    if between_targets is not None:
-        rf_in.setByBetweenFacesOrFeatures(list(targets), list(between_targets))
-    else:
-        rf_in.setByAllEdges(list(targets))
-    feat = comp.features.filletFeatures.addRuleFillet(rf_in)
-    if name:
-        feat.name = name
-    return assert_healthy(feat, name)
-
-
-def apply_chamfer(
-    comp: adsk.fusion.Component,
-    edges,
-    dist_expr: str,
-    name: Optional[str] = None,
-    tangent_chain: bool = False,
-    dist2_expr: Optional[str] = None,
-    angle_expr: Optional[str] = None,
-    is_flipped: bool = False,
-) -> adsk.fusion.ChamferFeature:
-    """Expression-driven equal, two-distance, or distance-and-angle ChamferFeature wrapper."""
-    col = _as_collection(_iter_collection(edges))
-    if col.count == 0:
-        raise CADRuleError(f"apply_chamfer called with empty edge set.{_format_last_find_edges_diag()}")
-    ch_in = comp.features.chamferFeatures.createInput2()
-    if angle_expr:
-        ch_in.chamferEdgeSets.addDistanceAndAngleChamferEdgeSet(
-            col,
-            adsk.core.ValueInput.createByString(dist_expr),
-            adsk.core.ValueInput.createByString(angle_expr),
-            bool(is_flipped),
-            tangent_chain,
-        )
-    elif dist2_expr:
-        ch_in.chamferEdgeSets.addTwoDistancesChamferEdgeSet(
-            col,
-            adsk.core.ValueInput.createByString(dist_expr),
-            adsk.core.ValueInput.createByString(dist2_expr),
-            bool(is_flipped),
-            tangent_chain,
-        )
-    else:
-        ch_in.chamferEdgeSets.addEqualDistanceChamferEdgeSet(
-            col,
-            adsk.core.ValueInput.createByString(dist_expr),
-            tangent_chain,
-        )
-    feat = comp.features.chamferFeatures.add(ch_in)
-    if name:
-        feat.name = name
-    return assert_healthy(feat, name)
+from _sdk_blends import (
+    _BLEND_DIAG_MAX_TRIALS,
+    _BLEND_DIAG_MAX_WALL_S,
+    _BLEND_DIAG_SIZE_ITERS,
+    _BLEND_DIAG_FLOOR_MM,
+    _SIZE_LITERAL_RE,
+    _UNIT_TO_MM,
+    _SURFACE_TYPE_NAMES_DEFAULT,
+    _BlendRollbackError,
+    _BlendDiagBudget,
+    _comp_timeline,
+    _timeline_count_safe,
+    _is_direct_modeling_design,
+    _delete_trial_feature,
+    _run_blend_trial,
+    _doc_default_length_unit,
+    _eval_size_expr_mm,
+    _surface_type_name,
+    _describe_edge_for_diag,
+    _bisect_failing_edges,
+    _binary_search_max_size_mm,
+    _build_enriched_exception,
+    _diagnose_blend_failure,
+    _validate_fillet_radius_expr,
+    apply_fillet,
+    apply_rule_fillet,
+    _resolve_chamfer_corner_type,
+    _edge_needs_chamfer_flip,
+    _normalize_ref_normal,
+    _validate_chamfer_expr,
+    apply_chamfer,
+)
 
 
 def add_web(
@@ -3218,13 +4194,13 @@ def add_interlocking_lip(
 ) -> tuple:
     """Carve an interlocking alignment lip via Combine Cut + fx-bound `OffsetFaces` clearance."""
     faces_before = female_body.faces
-    before_tokens = {faces_before.item(i).entityToken for i in range(faces_before.count)}
+    before_tokens = {_entity_identity_key(faces_before.item(i)) for i in range(faces_before.count)}
     cb = combine_cut_keep_tools(comp, female_body, [male_body], name=f"CB_{name_prefix}_Cut")
     faces_after = female_body.faces
     new_faces = []
     for i in range(faces_after.count):
         f = faces_after.item(i)
-        if f.entityToken not in before_tokens:
+        if _entity_identity_key(f) not in before_tokens:
             new_faces.append(f)
     if not new_faces:
         raise CADRuleError(
@@ -3259,6 +4235,55 @@ def _verify_hole_cut(feat: adsk.fusion.HoleFeature, bodies, before_vol: float, n
     return feat
 
 
+def _is_flat_tip_angle_expr(expr: str) -> bool:
+    s = str(expr).strip().lower().replace("°", " deg")
+    return bool(re.fullmatch(r"180(?:\.0+)?\s*(?:deg)?", s))
+
+
+def _apply_hole_tip_angle(h_in, tip_angle_expr: Optional[str] = None, flat_bottom: bool = False) -> None:
+    is_flat_req = bool(flat_bottom and not tip_angle_expr) or (
+        tip_angle_expr is not None and _is_flat_tip_angle_expr(str(tip_angle_expr))
+    )
+    eff_tip = "180 deg" if (flat_bottom and not tip_angle_expr) else tip_angle_expr
+    if eff_tip is None:
+        return
+    try:
+        h_in.tipAngle = adsk.core.ValueInput.createByString(str(eff_tip))
+    except Exception as exc:
+        if not is_flat_req:
+            raise
+        try:
+            h_in.tipAngle = adsk.core.ValueInput.createByString("179.9 deg")
+        except Exception as fb_exc:
+            warnings.warn(
+                f"HoleFeatureInput.tipAngle rejected flat-bottom '{eff_tip}' ({exc}) and fallback '179.9 deg' ({fb_exc}); "
+                "leaving default drill tip angle.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+
+def _apply_hole_extent(
+    h_in,
+    *,
+    depth_expr: Optional[str] = None,
+    to_face=None,
+    match_shape: bool = True,
+    drill_dir_xyz=None,
+) -> None:
+    if to_face is not None:
+        if drill_dir_xyz is not None:
+            dh = adsk.core.Vector3D.create(*[float(v) for v in drill_dir_xyz])
+            dh.normalize()
+            h_in.setOneSideToExtent(to_face, bool(match_shape), dh)
+        else:
+            h_in.setOneSideToExtent(to_face, bool(match_shape))
+    elif depth_expr:
+        h_in.setDistanceExtent(adsk.core.ValueInput.createByString(depth_expr))
+    else:
+        h_in.setAllExtent(adsk.fusion.ExtentDirections.PositiveExtentDirection)
+
+
 def add_simple_holes(
     comp: adsk.fusion.Component,
     sketch_points: Sequence[adsk.fusion.SketchPoint],
@@ -3267,6 +4292,10 @@ def add_simple_holes(
     name: Optional[str] = None,
     participant_bodies=None,
     drill_dir_xyz=None,
+    tip_angle_expr: Optional[str] = None,
+    flat_bottom: bool = False,
+    to_face=None,
+    match_shape: bool = True,
 ) -> adsk.fusion.HoleFeature:
     """Create a native simple HoleFeature and verify it actually removes material."""
     pts = _as_collection(sketch_points)
@@ -3274,11 +4303,15 @@ def add_simple_holes(
     before_vol = sum(b.volume for b in bodies)
     h_in = comp.features.holeFeatures.createSimpleInput(adsk.core.ValueInput.createByString(hole_dia_expr))
     h_in.setPositionBySketchPoints(pts)
-    if depth_expr:
-        h_in.setDistanceExtent(adsk.core.ValueInput.createByString(depth_expr))
-    else:
-        h_in.setAllExtent(adsk.fusion.ExtentDirections.PositiveExtentDirection)
-    if drill_dir_xyz is not None and sketch_points:
+    _apply_hole_extent(
+        h_in,
+        depth_expr=depth_expr,
+        to_face=to_face,
+        match_shape=match_shape,
+        drill_dir_xyz=drill_dir_xyz,
+    )
+    _apply_hole_tip_angle(h_in, tip_angle_expr=tip_angle_expr, flat_bottom=flat_bottom)
+    if drill_dir_xyz is not None and sketch_points and to_face is None:
         _align_hole_direction(h_in, sketch_points[0].parentSketch, drill_dir_xyz)
     if bodies:
         h_in.participantBodies = bodies
@@ -3299,6 +4332,10 @@ def add_counterbored_holes(
     participant_bodies=None,
     drill_dir_xyz=None,
     screw_head_od_mm: Optional[float] = None,
+    tip_angle_expr: Optional[str] = None,
+    flat_bottom: bool = False,
+    to_face=None,
+    match_shape: bool = True,
 ) -> adsk.fusion.HoleFeature:
     """Create a native counterbored `HoleFeature`, verifying material removal and FDM head clearance."""
     design = comp.parentDesign
@@ -3321,11 +4358,15 @@ def add_counterbored_holes(
         adsk.core.ValueInput.createByString(cb_depth_expr),
     )
     h_in.setPositionBySketchPoints(pts)
-    if depth_expr:
-        h_in.setDistanceExtent(adsk.core.ValueInput.createByString(depth_expr))
-    else:
-        h_in.setAllExtent(adsk.fusion.ExtentDirections.PositiveExtentDirection)
-    if drill_dir_xyz is not None and sketch_points:
+    _apply_hole_extent(
+        h_in,
+        depth_expr=depth_expr,
+        to_face=to_face,
+        match_shape=match_shape,
+        drill_dir_xyz=drill_dir_xyz,
+    )
+    _apply_hole_tip_angle(h_in, tip_angle_expr=tip_angle_expr, flat_bottom=flat_bottom)
+    if drill_dir_xyz is not None and sketch_points and to_face is None:
         _align_hole_direction(h_in, sketch_points[0].parentSketch, drill_dir_xyz)
     if bodies:
         h_in.participantBodies = bodies
@@ -3408,6 +4449,10 @@ def add_tapped_holes(
     participant_bodies=None,
     drill_dir_xyz=None,
     name: Optional[str] = None,
+    tip_angle_expr: Optional[str] = None,
+    flat_bottom: bool = False,
+    to_face=None,
+    match_shape: bool = True,
 ) -> Tuple[adsk.fusion.HoleFeature, adsk.fusion.ThreadFeature]:
     """Drill ISO tap-drill holes at `sketch_points` and apply native `ThreadFeature`; returns `(hole_feat, thread_feat)`."""
     _, desig, tap_dia_expr = _parse_iso_metric_designation(designation)
@@ -3420,6 +4465,10 @@ def add_tapped_holes(
         name=h_name,
         participant_bodies=participant_bodies,
         drill_dir_xyz=drill_dir_xyz,
+        tip_angle_expr=tip_angle_expr,
+        flat_bottom=flat_bottom,
+        to_face=to_face,
+        match_shape=match_shape,
     )
     cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
     cyl_faces = []
@@ -3464,11 +4513,13 @@ def purge_part(
     part_name: str,
     *,
     group_name: Optional[str] = None,
+    parent_comp: Optional[Any] = None,
 ) -> dict:
-    """Idempotently remove a custom part's TimelineGroup, component timeline orphans, dangling joints, and root Occurrence(s)."""
+    """Idempotently remove a custom part's TimelineGroup, component timeline orphans, dangling joints, and Occurrence(s)."""
     import re
     root = design.rootComponent
     tl = design.timeline
+    target_parent = parent_comp if parent_comp is not None else root
     grp_names = {str(part_name)}
     if group_name:
         grp_names.add(str(group_name))
@@ -3476,17 +4527,30 @@ def purge_part(
     # Separator-aware regex (space is PART of Fusion component names like "Handle Bar"!) so purging "Handle" never deletes "Handle Bar".
     name_pat = re.compile(r"(?:^|[_:/])" + re.escape(str(part_name)) + r"(?:$|[_:/])")
 
-    # Count total occurrences referencing each component so shared components aren't stripped out from sibling instances.
+    # Count total occurrences across the ENTIRE assembly (including sub-assemblies via allOccurrences)
+    # so shared components instanced inside sub-assemblies aren't stripped when purging a single occurrence!
     comp_total_refs: Dict[str, int] = {}
+    all_occs_coll = getattr(root, "allOccurrences", None)
+    if all_occs_coll is not None and hasattr(all_occs_coll, "count"):
+        for oi in range(all_occs_coll.count):
+            oc_all = all_occs_coll.item(oi)
+            ctok = _safe_entity_token(getattr(oc_all, "component", None))
+            if ctok:
+                comp_total_refs[ctok] = comp_total_refs.get(ctok, 0) + 1
+    else:
+        for oi in range(target_parent.occurrences.count):
+            oc_all = target_parent.occurrences.item(oi)
+            ctok = _safe_entity_token(getattr(oc_all, "component", None))
+            if ctok:
+                comp_total_refs[ctok] = comp_total_refs.get(ctok, 0) + 1
+
     comp_target_refs: Dict[str, int] = {}
     target_occ_tokens = set()
-    for oi in range(root.occurrences.count):
-        oc = root.occurrences.item(oi)
-        ctok = getattr(getattr(oc, "component", None), "entityToken", None)
-        if ctok:
-            comp_total_refs[ctok] = comp_total_refs.get(ctok, 0) + 1
+    for oi in range(target_parent.occurrences.count):
+        oc = target_parent.occurrences.item(oi)
+        ctok = _safe_entity_token(getattr(oc, "component", None))
         if getattr(oc.component, "name", None) == part_name or getattr(oc, "name", "").split(":")[0] == part_name:
-            otok = getattr(oc, "entityToken", None)
+            otok = _safe_entity_token(oc)
             if otok:
                 target_occ_tokens.add(otok)
             if ctok:
@@ -3517,26 +4581,56 @@ def purge_part(
                 except Exception as exc:
                     errors.append(f"group:{gname}: {exc}")
 
-    # Clean up dangling root Joints / AsBuiltJoints referencing any purged occurrence.
+    # Clean up dangling Joints / AsBuiltJoints across root, parent_comp, and sub-assemblies referencing any purged occurrence.
     deleted_joints = []
     if target_occ_tokens:
-        for jattr in ("joints", "asBuiltJoints"):
-            jcoll = getattr(root, jattr, None)
-            if jcoll is None:
-                continue
-            for ji in range(jcoll.count - 1, -1, -1):
-                jt = jcoll.item(ji)
-                try:
-                    o1 = getattr(jt, "occurrenceOne", None)
-                    o2 = getattr(jt, "occurrenceTwo", None)
-                    t1 = getattr(o1, "entityToken", None) if o1 is not None else None
-                    t2 = getattr(o2, "entityToken", None) if o2 is not None else None
-                    if (t1 in target_occ_tokens) or (t2 in target_occ_tokens):
-                        jname = str(getattr(jt, "name", ""))
-                        jt.deleteMe()
-                        deleted_joints.append(jname)
-                except Exception as exc:
-                    errors.append(f"joint:{getattr(jt, 'name', '')}: {exc}")
+        joint_owner_comps = []
+        seen_owner_keys = set()
+
+        def _add_owner_comp(c):
+            if c is None:
+                return
+            ck = _safe_entity_token(c) or id(c)
+            if ck not in seen_owner_keys:
+                seen_owner_keys.add(ck)
+                joint_owner_comps.append(c)
+
+        _add_owner_comp(root)
+        _add_owner_comp(target_parent)
+        all_comps = getattr(design, "allComponents", None)
+        if all_comps is not None and hasattr(all_comps, "count"):
+            for ci in range(all_comps.count):
+                _add_owner_comp(all_comps.item(ci))
+        seen_deleted_joint_keys = set()
+        for owner_comp in joint_owner_comps:
+            for jattr in ("joints", "asBuiltJoints"):
+                jcoll = getattr(owner_comp, jattr, None)
+                if jcoll is None or not hasattr(jcoll, "count"):
+                    continue
+                for ji in range(jcoll.count - 1, -1, -1):
+                    jt = jcoll.item(ji)
+                    try:
+                        o1 = getattr(jt, "occurrenceOne", None)
+                        o2 = getattr(jt, "occurrenceTwo", None)
+                        t1 = _safe_entity_token(o1)
+                        t2 = _safe_entity_token(o2)
+                        n1 = _safe_entity_token(getattr(o1, "nativeObject", None)) if o1 is not None else None
+                        n2 = _safe_entity_token(getattr(o2, "nativeObject", None)) if o2 is not None else None
+                        if (
+                            (t1 in target_occ_tokens)
+                            or (t2 in target_occ_tokens)
+                            or (n1 in target_occ_tokens)
+                            or (n2 in target_occ_tokens)
+                        ):
+                            jk = _safe_entity_token(jt) or id(jt)
+                            if jk in seen_deleted_joint_keys:
+                                continue
+                            seen_deleted_joint_keys.add(jk)
+                            jname = str(getattr(jt, "name", ""))
+                            jt.deleteMe()
+                            deleted_joints.append(jname)
+                    except Exception as exc:
+                        errors.append(f"joint:{getattr(jt, 'name', '')}: {exc}")
 
     deleted_orphans = []
     for ti in range(tl.count - 1, -1, -1):
@@ -3552,7 +4646,7 @@ def purge_part(
         belongs_other_comp = False
         if ent is not None:
             pcomp = getattr(ent, "parentComponent", None) or getattr(ent, "component", None)
-            ptok = getattr(pcomp, "entityToken", None) if pcomp is not None else None
+            ptok = _safe_entity_token(pcomp)
             if ptok and ptok in target_comp_tokens:
                 belongs = True
             elif ptok and ptok not in target_comp_tokens:
@@ -3577,8 +4671,8 @@ def purge_part(
                 errors.append(f"orphan:{iname}: {exc}")
 
     deleted_occs = []
-    for oi in range(root.occurrences.count - 1, -1, -1):
-        oc = root.occurrences.item(oi)
+    for oi in range(target_parent.occurrences.count - 1, -1, -1):
+        oc = target_parent.occurrences.item(oi)
         if getattr(oc.component, "name", None) == part_name or getattr(oc, "name", "").split(":")[0] == part_name:
             oname = str(getattr(oc, "name", ""))
             try:
@@ -3697,6 +4791,350 @@ def safe_group_timeline(
     return g
 
 
+def ensure_proxy(ent: Any, occ: Optional[adsk.fusion.Occurrence]) -> Any:
+    """Return `ent` in the assembly context of `occ` (unchanged if `occ` is None or already matching).
+
+    Raises `CADRuleError` if `ent` already belongs to a different assembly context or cannot be proxied.
+    """
+    if occ is None:
+        return ent
+    if ent is None:
+        raise CADRuleError("ensure_proxy requires a non-None entity when occurrence is provided.")
+    cur_ctx = _safe_assembly_context(ent)
+    if cur_ctx is not None:
+        if _same_entity(cur_ctx, occ):
+            return ent
+        raise CADRuleError(
+            f"ensure_proxy: entity '{_safe_entity_label(ent)}' already belongs to assemblyContext "
+            f"'{_safe_entity_label(cur_ctx)}', which differs from target occurrence '{_safe_entity_label(occ)}'. "
+            "Pass the native entity or the matching occurrence."
+        )
+    create_fn = getattr(ent, "createForAssemblyContext", None)
+    if not callable(create_fn):
+        raise CADRuleError(
+            f"ensure_proxy: entity '{_safe_entity_label(ent)}' does not support createForAssemblyContext(occ)."
+        )
+    try:
+        proxy = create_fn(occ)
+    except Exception as exc:
+        raise CADRuleError(
+            f"ensure_proxy: createForAssemblyContext('{_safe_entity_label(occ)}') failed for "
+            f"'{_safe_entity_label(ent)}': {exc}"
+        ) from exc
+    if proxy is None:
+        raise CADRuleError(
+            f"ensure_proxy: createForAssemblyContext('{_safe_entity_label(occ)}') returned None for "
+            f"'{_safe_entity_label(ent)}' (entity may belong to a different component)."
+        )
+    return proxy
+
+
+def _is_nested_occurrence(occ: Any) -> bool:
+    """Return True if `occ` is a nested occurrence rather than a direct child of rootComponent."""
+    if _safe_assembly_context(occ) is not None:
+        return True
+    try:
+        fp = getattr(occ, "fullPathName", None)
+        if isinstance(fp, str) and "+" in fp:
+            return True
+    except Exception:
+        pass
+    try:
+        src = getattr(occ, "sourceComponent", None)
+        if src is not None:
+            des = getattr(src, "parentDesign", None)
+            root = getattr(des, "rootComponent", None) if des is not None else None
+            if root is not None and not _same_entity(src, root):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def set_grounded(occ: adsk.fusion.Occurrence, grounded: bool = True) -> str:
+    """Ground or unground `occ` (`isGrounded` for top-level occurrences, `isGroundToParent` for nested ones).
+
+    Returns the property name that was set (`'isGrounded'` or `'isGroundToParent'`).
+    """
+    if occ is None:
+        raise CADRuleError("set_grounded requires a non-None occurrence.")
+    val = bool(grounded)
+    if _is_nested_occurrence(occ):
+        occ.isGroundToParent = val
+        return "isGroundToParent"
+    occ.isGrounded = val
+    return "isGrounded"
+
+
+def _entity_parent_component(ent: Any) -> Any:
+    for attr in ("body", "parentSketch"):
+        try:
+            owner = getattr(ent, attr, None)
+            if owner is not None:
+                pc = getattr(owner, "parentComponent", None)
+                if pc is not None:
+                    return pc
+        except Exception:
+            pass
+    for attr in ("parentComponent", "component"):
+        try:
+            pc = getattr(ent, attr, None)
+            if pc is not None:
+                return pc
+        except Exception:
+            pass
+    return None
+
+
+def _normalize_entity_proxy_if_applicable(ent: Any, occ: Optional[adsk.fusion.Occurrence]) -> Any:
+    if ent is None or occ is None:
+        return ent
+    if _safe_assembly_context(ent) is not None or callable(getattr(ent, "createForAssemblyContext", None)):
+        return ensure_proxy(ent, occ)
+    return ent
+
+
+def _normalize_pivot_for_occs(
+    ent: Any,
+    occ1: Optional[adsk.fusion.Occurrence],
+    occ2: Optional[adsk.fusion.Occurrence],
+    root: Any = None,
+) -> Any:
+    if ent is None:
+        return None
+    cur_ctx = _safe_assembly_context(ent)
+    if cur_ctx is not None:
+        if occ1 is not None and _same_entity(cur_ctx, occ1):
+            return ensure_proxy(ent, occ1)
+        if occ2 is not None and _same_entity(cur_ctx, occ2):
+            return ensure_proxy(ent, occ2)
+        raise CADRuleError(
+            f"Pivot geometry '{_safe_entity_label(ent)}' belongs to assemblyContext "
+            f"'{_safe_entity_label(cur_ctx)}', which matches neither '{_safe_entity_label(occ1)}' "
+            f"nor '{_safe_entity_label(occ2)}'."
+        )
+    if not callable(getattr(ent, "createForAssemblyContext", None)):
+        return ent
+    ent_comp = _entity_parent_component(ent)
+    if ent_comp is not None:
+        if root is not None and _same_entity(ent_comp, root):
+            return ent
+        c1 = getattr(occ1, "component", None) if occ1 is not None else None
+        if c1 is not None and _same_entity(ent_comp, c1):
+            return ensure_proxy(ent, occ1)
+        c2 = getattr(occ2, "component", None) if occ2 is not None else None
+        if c2 is not None and _same_entity(ent_comp, c2):
+            return ensure_proxy(ent, occ2)
+    for cand in (occ1, occ2):
+        if cand is None:
+            continue
+        try:
+            return ensure_proxy(ent, cand)
+        except CADRuleError:
+            continue
+    return ent
+
+
+def _joint_geom_entity(jg: Any) -> Any:
+    """Resolve the underlying BRep/Sketch entity from a `JointGeometry` or `JointOrigin`."""
+    if jg is None:
+        return None
+    cur = jg
+    for _ in range(2):
+        for attr in ("entityOne", "curve"):
+            try:
+                val = getattr(cur, attr, None)
+                if val is not None:
+                    return val
+            except Exception:
+                pass
+        try:
+            inner = getattr(cur, "geometry", None)
+        except Exception:
+            inner = None
+        if inner is None or inner is cur:
+            return None
+        cur = inner
+    return None
+
+
+_MOTION_TYPE_SUFFIX = {
+    "rigid": "RigidJointMotion",
+    "revolute": "RevoluteJointMotion",
+    "cylindrical": "CylindricalJointMotion",
+    "slider": "SliderJointMotion",
+}
+
+
+def _joint_motion_matches(joint: Any, motion: str) -> bool:
+    """Fail-closed check that `joint.jointMotion.objectType` matches `motion`."""
+    want = _MOTION_TYPE_SUFFIX.get(motion)
+    if not want:
+        return False
+    try:
+        jm = getattr(joint, "jointMotion", None)
+    except Exception:
+        return False
+    if jm is None:
+        return False
+    try:
+        ot = str(getattr(jm, "objectType", "") or "")
+    except Exception:
+        return False
+    if not ot:
+        return False
+    return ot.endswith(want)
+
+
+def _is_joint_reusable(obj: Any) -> bool:
+    if obj is None:
+        return False
+    try:
+        if bool(getattr(obj, "isSuppressed", False)):
+            return False
+        if not bool(getattr(obj, "isValid", True)):
+            return False
+        holder = obj if hasattr(obj, "healthState") else getattr(obj, "timelineObject", None)
+        if holder is not None:
+            healthy = getattr(
+                getattr(getattr(adsk, "fusion", None), "FeatureHealthStates", None),
+                "HealthyFeatureHealthState",
+                0,
+            )
+            if getattr(holder, "healthState", healthy) != healthy:
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _find_existing_joint(
+    parent_comp: Any,
+    occ_a: Any,
+    occ_b: Any,
+    geom_a: Any,
+    geom_b: Any,
+    *,
+    motion: str = "rigid",
+) -> Any:
+    jcoll = getattr(parent_comp, "joints", None)
+    if jcoll is None:
+        return None
+    target_pair = (
+        frozenset((_entity_identity_key(occ_a), _entity_identity_key(occ_b)))
+        if (occ_a is not None and occ_b is not None)
+        else None
+    )
+    for j in _iter_occ_collection(jcoll):
+        if not _is_joint_reusable(j):
+            continue
+        if not _joint_motion_matches(j, motion):
+            continue
+        e1 = _joint_geom_entity(getattr(j, "geometryOrOriginOne", None))
+        e2 = _joint_geom_entity(getattr(j, "geometryOrOriginTwo", None))
+        jo1 = getattr(j, "occurrenceOne", None) or _safe_assembly_context(e1)
+        jo2 = getattr(j, "occurrenceTwo", None) or _safe_assembly_context(e2)
+        if target_pair is not None:
+            if jo1 is None or jo2 is None:
+                continue
+            if frozenset((_entity_identity_key(jo1), _entity_identity_key(jo2))) != target_pair:
+                continue
+        if geom_a is not None or geom_b is not None:
+            if geom_a is None or geom_b is None or e1 is None or e2 is None:
+                continue
+            if (
+                (_same_geometry_entity(e1, geom_a) and _same_geometry_entity(e2, geom_b))
+                or (_same_geometry_entity(e1, geom_b) and _same_geometry_entity(e2, geom_a))
+            ):
+                return j
+            continue
+        if target_pair is not None and jo1 is not None and jo2 is not None:
+            return j
+    return None
+
+
+def _find_existing_as_built_joint(
+    root: Any,
+    occ1: Any,
+    occ2: Any,
+    motion: str,
+    pivot_edge: Any = None,
+) -> Any:
+    ab_coll = getattr(root, "asBuiltJoints", None)
+    if ab_coll is None or occ1 is None or occ2 is None:
+        return None
+    target_pair = frozenset((_entity_identity_key(occ1), _entity_identity_key(occ2)))
+    for j in _iter_occ_collection(ab_coll):
+        if not _is_joint_reusable(j):
+            continue
+        if not _joint_motion_matches(j, motion):
+            continue
+        jo1 = getattr(j, "occurrenceOne", None)
+        jo2 = getattr(j, "occurrenceTwo", None)
+        if jo1 is None or jo2 is None:
+            continue
+        if frozenset((_entity_identity_key(jo1), _entity_identity_key(jo2))) != target_pair:
+            continue
+        if pivot_edge is not None:
+            existing_ent = _joint_geom_entity(getattr(j, "geometry", None))
+            if existing_ent is None or not _same_geometry_entity(existing_ent, pivot_edge):
+                continue
+        return j
+    return None
+
+
+def _apply_joint_rotation_limits(
+    joint: Any,
+    motion: str,
+    min_deg: Optional[float],
+    max_deg: Optional[float],
+) -> bool:
+    if motion not in ("revolute", "cylindrical") or (min_deg is None and max_deg is None):
+        return True
+    fusion_mod = getattr(adsk, "fusion", None) if adsk is not None else None
+    jm_cls = (
+        getattr(fusion_mod, "RevoluteJointMotion", None)
+        if motion == "revolute"
+        else getattr(fusion_mod, "CylindricalJointMotion", None)
+    )
+    jm = getattr(joint, "jointMotion", None)
+    rm = jm_cls.cast(jm) if (jm_cls is not None and hasattr(jm_cls, "cast")) else jm
+    if rm is None:
+        return False
+    rl = getattr(rm, "rotationLimits", None)
+    if rl is None:
+        return False
+    if min_deg is not None:
+        want_min = math.radians(min_deg)
+        rl.isMinimumValueEnabled = True
+        rl.minimumValue = want_min
+        if not bool(rl.isMinimumValueEnabled) or abs(float(rl.minimumValue) - want_min) > 1e-6:
+            return False
+    if max_deg is not None:
+        want_max = math.radians(max_deg)
+        rl.isMaximumValueEnabled = True
+        rl.maximumValue = want_max
+        if not bool(rl.isMaximumValueEnabled) or abs(float(rl.maximumValue) - want_max) > 1e-6:
+            return False
+    return True
+
+
+def _find_existing_rigid_group(root: Any, unique_occs: Sequence[Any]) -> Any:
+    rg_coll = getattr(root, "rigidGroups", None)
+    if rg_coll is None:
+        return None
+    target_keys = frozenset(_entity_identity_key(o) for o in unique_occs)
+    for rg in _iter_occ_collection(rg_coll):
+        if not _is_joint_reusable(rg):
+            continue
+        rg_occs = [o for o in _iter_occ_collection(getattr(rg, "occurrences", None)) if o is not None]
+        if not rg_occs:
+            continue
+        if frozenset(_entity_identity_key(o) for o in rg_occs) == target_keys:
+            return rg
+    return None
+
+
 def mate_coaxial_rigid(
     parent_comp: adsk.fusion.Component,
     moving_occ: adsk.fusion.Occurrence,
@@ -3706,8 +5144,19 @@ def mate_coaxial_rigid(
     axis_vec,
     expect_centroid_sign: Optional[int] = None,
     anchor_pt_mm=None,
+    *,
+    target_occ: Optional[adsk.fusion.Occurrence] = None,
 ) -> adsk.fusion.Joint:
     """Create a coaxial Rigid Joint between circular edges, auto-flipping once if `expect_centroid_sign` is inverted."""
+    moving_circle_edge = _normalize_entity_proxy_if_applicable(moving_circle_edge, moving_occ)
+    target_circle_edge = _normalize_entity_proxy_if_applicable(target_circle_edge, target_occ)
+    eff_target_occ = target_occ if target_occ is not None else _safe_assembly_context(target_circle_edge)
+    existing = _find_existing_joint(
+        parent_comp, moving_occ, eff_target_occ, moving_circle_edge, target_circle_edge, motion="rigid"
+    )
+    if existing is not None:
+        return existing
+
     jg1 = adsk.fusion.JointGeometry.createByCurve(moving_circle_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
     jg2 = adsk.fusion.JointGeometry.createByCurve(target_circle_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
     ji = parent_comp.joints.createInput(jg1, jg2)
@@ -3768,6 +5217,17 @@ def add_as_built_joint(
     max_deg: Optional[float] = None,
 ) -> adsk.fusion.AsBuiltJoint:
     """Create a zero-Snapshot `AsBuiltJoint` (`'rigid'|'revolute'|'cylindrical'|'slider'`) using `pivot_edge`."""
+    if motion not in ("rigid", "revolute", "cylindrical", "slider"):
+        raise ValueError(f"Unsupported motion={motion!r}. Use 'rigid', 'revolute', 'cylindrical', or 'slider'.")
+    if pivot_edge is not None:
+        pivot_edge = _normalize_pivot_for_occs(pivot_edge, occ1, occ2, root=root)
+    existing = _find_existing_as_built_joint(root, occ1, occ2, motion, pivot_edge)
+    if existing is not None:
+        try:
+            if _apply_joint_rotation_limits(existing, motion, min_deg, max_deg):
+                return existing
+        except Exception:
+            pass
     geom = (
         adsk.fusion.JointGeometry.createByCurve(pivot_edge, adsk.fusion.JointKeyPointTypes.CenterKeyPoint)
         if pivot_edge is not None
@@ -3788,24 +5248,151 @@ def add_as_built_joint(
         if geom is None:
             raise CADRuleError(f"Slider AsBuiltJoint '{name}' requires pivot_edge.")
         ab_in.setAsSliderJointMotion(adsk.fusion.JointDirections.ZAxisJointDirection)
-    else:
-        raise ValueError(f"Unsupported motion={motion!r}. Use 'rigid', 'revolute', 'cylindrical', or 'slider'.")
     j = root.asBuiltJoints.add(ab_in)
     j.name = name
     if motion in ("revolute", "cylindrical") and (min_deg is not None or max_deg is not None):
-        rm = (
-            adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
-            if motion == "revolute"
-            else adsk.fusion.CylindricalJointMotion.cast(j.jointMotion)
-        )
-        if rm:
-            if min_deg is not None:
-                rm.rotationLimits.isMinimumValueEnabled = True
-                rm.rotationLimits.minimumValue = math.radians(min_deg)
-            if max_deg is not None:
-                rm.rotationLimits.isMaximumValueEnabled = True
-                rm.rotationLimits.maximumValue = math.radians(max_deg)
+        _apply_joint_rotation_limits(j, motion, min_deg, max_deg)
     return assert_healthy(j, name)
+
+
+_PIN_TIMELINE_RE = re.compile(r"^(?:Pin|Unpin)\d+$")
+_NON_PIN_ENTITY_TOKENS = ("Feature", "Sketch", "Joint", "Component")
+
+
+def _is_pin_timeline_item(it: Any) -> bool:
+    """Return True iff `it` is an ungrouped Fusion auto-generated `Pin<N>`/`Unpin<N>` ground-state marker."""
+    if getattr(it, "isGroup", False):
+        return False
+    if getattr(it, "parentGroup", None) is not None:
+        return False
+    iname = str(getattr(it, "name", "") or "")
+    if not _PIN_TIMELINE_RE.match(iname):
+        return False
+    ent = None
+    try:
+        ent = getattr(it, "entity", None)
+    except Exception:
+        ent = None
+    if ent is not None:
+        ent_type = str(getattr(ent, "objectType", "") or "")
+        if ent_type:
+            if any(tok in ent_type for tok in _NON_PIN_ENTITY_TOKENS):
+                return False
+            if not (
+                ent_type == "adsk::fusion::Occurrence"
+                or ent_type.endswith("::Occurrence")
+                or ent_type == "Pin"
+                or ent_type.endswith("::Pin")
+            ):
+                return False
+        ent_name = str(getattr(ent, "name", "") or "")
+        if ent_name and (
+            ent_name == iname
+            or ent_name.startswith(iname + ":")
+            or ent_name.startswith(iname + " ")
+        ):
+            return False
+        comp = getattr(ent, "component", None)
+        comp_name = str(getattr(comp, "name", "") or "") if comp is not None else ""
+        if comp_name and (
+            comp_name == iname
+            or comp_name.startswith(iname + ":")
+            or comp_name.startswith(iname + " ")
+        ):
+            return False
+    return True
+
+
+def cleanup_transient_pin_items(
+    design: adsk.fusion.Design,
+    *,
+    keep_active_pins: bool = True,
+) -> List[str]:
+    """Delete stale ungrouped Fusion `Pin<N>`/`Unpin<N>` timeline items created by prior ground/unground teardown."""
+    tl = getattr(design, "timeline", None)
+    if tl is None:
+        return []
+    removed: List[str] = []
+    seen_active_occ_keys = set()
+    for ti in range(int(tl.count) - 1, -1, -1):
+        it = tl.item(ti)
+        if not _is_pin_timeline_item(it):
+            continue
+        iname = str(getattr(it, "name", "") or "")
+        ent = None
+        try:
+            ent = getattr(it, "entity", None)
+        except Exception:
+            ent = None
+        is_unpin = iname.startswith("Unpin")
+        if not is_unpin and keep_active_pins and ent is not None and bool(getattr(ent, "isGrounded", False)):
+            ekey = _entity_identity_key(ent)
+            if ekey not in seen_active_occ_keys:
+                seen_active_occ_keys.add(ekey)
+                continue
+        if not bool(getattr(it, "isDeletable", True)):
+            continue
+        deleted_ok = False
+        tried_delete_obj = False
+        if hasattr(it, "deleteObject"):
+            try:
+                res = it.deleteObject()
+                tried_delete_obj = True
+                deleted_ok = True if res is None else bool(res)
+            except (AttributeError, NotImplementedError):
+                tried_delete_obj = False
+            except Exception:
+                tried_delete_obj = True
+                deleted_ok = False
+        if not deleted_ok and not tried_delete_obj and hasattr(it, "deleteMe"):
+            try:
+                res = it.deleteMe()
+                deleted_ok = True if res is None else bool(res)
+            except Exception:
+                deleted_ok = False
+        if deleted_ok:
+            removed.append(iname)
+    return removed
+
+
+def add_rigid_group(
+    root: adsk.fusion.Component,
+    occurrences: Sequence[adsk.fusion.Occurrence],
+    *,
+    name: Optional[str] = None,
+    include_children: bool = False,
+) -> adsk.fusion.RigidGroup:
+    """Lock 2+ rigidly-attached occurrences into one `RigidGroup` (`include_children=False` preserves internal subassembly joints)."""
+    unique_occs = []
+    seen_keys = set()
+    for o in occurrences:
+        if o is None:
+            continue
+        okey = _entity_identity_key(o)
+        if okey in seen_keys:
+            continue
+        seen_keys.add(okey)
+        unique_occs.append(o)
+    if len(unique_occs) < 2:
+        raise CADRuleError(f"add_rigid_group requires at least 2 unique occurrences; got {len(unique_occs)}.")
+    existing = _find_existing_rigid_group(root, unique_occs)
+    if existing is not None:
+        return existing
+    if include_children:
+        for o in unique_occs:
+            if has_internal_joints(o):
+                raise CADRuleError(
+                    f"add_rigid_group(include_children=True) refused on '{getattr(o, 'name', o)}' "
+                    "because it owns internal joints; use include_children=False or add_as_built_joint()."
+                )
+    col = _as_collection(unique_occs)
+    rg = root.rigidGroups.add(col, bool(include_children))
+    if name:
+        try:
+            rg.name = name
+        except Exception:
+            pass
+    return assert_healthy(rg, name or "RigidGroup")
 
 
 def rig_planar_loop(
@@ -3816,7 +5403,7 @@ def rig_planar_loop(
     """Rig a closed planar linkage: grounds `frame_occ`, wires N-1 Revolute pivots + 1 closing Cylindrical pivot."""
     if len(pivot_specs) < 3:
         raise CADRuleError("rig_planar_loop requires at least 3 pivots.")
-    frame_occ.isGrounded = True
+    set_grounded(frame_occ, True)
     joints = []
     for idx, spec in enumerate(pivot_specs):
         occ1, occ2, bore_edge, name = spec[:4]
@@ -3852,15 +5439,6 @@ def sweep_joint_and_check(
         if refresh_ui:
             adsk.doEvents()
     return checked
-
-
-def _component_body_counts(design: adsk.fusion.Design) -> dict:
-    comps = design.allComponents
-    out = {}
-    for i in range(comps.count):
-        c = comps.item(i)
-        out[c.name] = c.bRepBodies.count
-    return out
 
 
 def _is_local_cots_comp(comp) -> bool:
@@ -3952,12 +5530,6 @@ def _custom_geometry_snapshot(design: adsk.fusion.Design, *, include_com: bool =
     if mn[0] == float("inf"):
         return custom_counts, (0.0, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), ()), body_refs
     return custom_counts, (total_vol, tuple(mn + mx), tuple(body_sigs)), body_refs
-
-
-def _custom_geometry_signature(design: adsk.fusion.Design) -> tuple:
-    """Recursively compute `(total_custom_vol_mm3, union_bbox_mm, per_body_sigs)` across visible custom solid bodies."""
-    _, sig, _ = _custom_geometry_snapshot(design, include_com=True)
-    return sig
 
 
 def _signature_delta_exceeds(
@@ -4063,17 +5635,99 @@ def stress_test_param(
             )
 
 
+def _total_body_area_mm2(body_refs: Sequence[Tuple[str, Any]]) -> float:
+    total = 0.0
+    for _k, b in body_refs:
+        a = getattr(b, "area", None)
+        if a is not None:
+            try:
+                total += float(a) * 100.0  # cm^2 -> mm^2
+            except Exception:
+                pass
+    return total
+
+
+def _bbox_for_intent(sig: tuple, body_refs: Sequence[Tuple[str, Any]], body_filter: Optional[str] = None) -> tuple:
+    if not body_filter:
+        return sig[1]
+    flt = str(body_filter).strip().lower()
+    mn = [float("inf")] * 3
+    mx = [float("-inf")] * 3
+    matched = False
+    for bkey, body in body_refs:
+        if flt in bkey.lower() or flt in str(getattr(body, "name", "")).lower():
+            bb = body.boundingBox
+            p0, p1 = bb.minPoint, bb.maxPoint
+            coords = (p0.x * 10.0, p0.y * 10.0, p0.z * 10.0, p1.x * 10.0, p1.y * 10.0, p1.z * 10.0)
+            for k in range(3):
+                mn[k] = min(mn[k], coords[k])
+                mx[k] = max(mx[k], coords[k + 3])
+            matched = True
+    return tuple(mn + mx) if matched else sig[1]
+
+
+def _evaluate_intent_check(
+    param_name: str,
+    check_spec: dict,
+    before_bb: tuple,
+    after_bb: tuple,
+) -> Optional[str]:
+    axis_raw = str(check_spec.get("bbox_axis") or "").strip().lower()
+    axis_map = {"x": 0, "y": 1, "z": 2}
+    if axis_raw not in axis_map:
+        return f"param '{param_name}' intent_check has invalid bbox_axis={axis_raw!r} (expected 'x', 'y', or 'z')"
+    ax = axis_map[axis_raw]
+    expected_sign = float(check_spec.get("expected_sign", 1))
+    if expected_sign == 0:
+        return f"param '{param_name}' intent_check expected_sign must be non-zero (+1 or -1)"
+    sign_dir = 1.0 if expected_sign > 0 else -1.0
+    min_delta_mm = float(check_spec.get("min_delta_mm", 1e-4))
+    bound = str(check_spec.get("bound") or check_spec.get("edge") or "").strip().lower()
+
+    if bound == "max":
+        delta_mm = after_bb[ax + 3] - before_bb[ax + 3]
+    elif bound == "min":
+        delta_mm = after_bb[ax] - before_bb[ax]
+    elif bound == "center":
+        delta_mm = 0.5 * ((after_bb[ax] + after_bb[ax + 3]) - (before_bb[ax] + before_bb[ax + 3]))
+    elif bound in ("span", "extent"):
+        delta_mm = (after_bb[ax + 3] - after_bb[ax]) - (before_bb[ax + 3] - before_bb[ax])
+    else:
+        span_delta = (after_bb[ax + 3] - after_bb[ax]) - (before_bb[ax + 3] - before_bb[ax])
+        if abs(span_delta) > 1e-6:
+            delta_mm = span_delta
+        else:
+            delta_mm = 0.5 * ((after_bb[ax] + after_bb[ax + 3]) - (before_bb[ax] + before_bb[ax + 3]))
+
+    if delta_mm * sign_dir < min_delta_mm - 1e-9:
+        return (
+            f"param '{param_name}' bbox_{axis_raw} delta={delta_mm:+.4f} mm failed intent "
+            f"(expected_sign={int(sign_dir):+d}, min_delta_mm={min_delta_mm:.4f} mm)"
+        )
+    return None
+
+
 def stress_test_params_batch(
     design: adsk.fusion.Design,
     deltas_by_name: dict,
     checks: Optional[Callable[[], None]] = None,
     refresh_ui: bool = False,
     require_sensitivity: bool = True,
+    per_param_sensitivity: bool = True,
+    intent_checks: Optional[Dict[str, dict]] = None,
 ) -> None:
-    """Atomic multi-parameter stress test via `Design.modifyParameters`, checking all 5 invariants and restoring."""
+    """Atomic multi-parameter stress test via `Design.modifyParameters`, plus per-param sensitivity and directional intent checks."""
     root = design.rootComponent
     has_joints = root.joints.count > 0 or root.asBuiltJoints.count > 0
+    intent_map = dict(intent_checks or {})
+    unknown_intent = [k for k in intent_map if k not in deltas_by_name]
+    if unknown_intent:
+        raise CADRuleError(
+            f"INTENT_CHECK_FAILURE: intent_checks references parameter(s) not in deltas_by_name: {unknown_intent}."
+        )
+
     params, bumped_vals, orig_vals = [], [], []
+    entries = []
     has_dimensional = False
     dead_params = []
     for name, delta_expr in deltas_by_name.items():
@@ -4088,9 +5742,12 @@ def stress_test_params_batch(
             deps = getattr(p, "dependentParameters", None)
             if require_sensitivity and deps is not None and deps.count == 0:
                 dead_params.append(name)
+        orig_vi = adsk.core.ValueInput.createByString(p.expression)
+        bumped_vi = adsk.core.ValueInput.createByString(f"({p.expression}) + ({delta_expr})")
         params.append(p)
-        orig_vals.append(adsk.core.ValueInput.createByString(p.expression))
-        bumped_vals.append(adsk.core.ValueInput.createByString(f"({p.expression}) + ({delta_expr})"))
+        orig_vals.append(orig_vi)
+        bumped_vals.append(bumped_vi)
+        entries.append((name, delta_expr, p, orig_vi, bumped_vi, is_dim))
 
     if dead_params:
         raise CADRuleError(
@@ -4098,10 +5755,23 @@ def stress_test_params_batch(
             "Wire every promoted fx knob to its driving sketch/feature or remove dead parameters."
         )
 
-    before_counts, sig_before, _ = _custom_geometry_snapshot(design, include_com=False)
+    before_counts, sig_before, before_refs = _custom_geometry_snapshot(design, include_com=False)
+    area_before = _total_body_area_mm2(before_refs)
     check_sens = bool(require_sensitivity) and has_dimensional
     com_after_map: Optional[Dict[str, tuple]] = None
     sig_after_vol = sig_before[0]
+    batch_after_area = area_before
+    single_intent_err: Optional[str] = None
+
+    def _geometry_moved(after_sig: tuple, after_area: float) -> bool:
+        if abs(after_sig[0] - sig_before[0]) > 1e-4:
+            return True
+        if abs(after_area - area_before) > 1e-4:
+            return True
+        if max(abs(a - b) for a, b in zip(sig_before[1], after_sig[1])) > 1e-4:
+            return True
+        return _signature_delta_exceeds(sig_before, after_sig, vol_tol_mm3=1e-4, bb_tol_mm=1e-4)
+
     try:
         ok = design.modifyParameters(params, bumped_vals)
         if refresh_ui:
@@ -4114,9 +5784,20 @@ def stress_test_params_batch(
         after_counts, sig_after, after_refs = _custom_geometry_snapshot(design, include_com=False)
         if after_counts != before_counts:
             raise CADRuleError(f"Batch stress test changed body counts: before={before_counts}, after={after_counts}")
+        batch_after_area = _total_body_area_mm2(after_refs)
         sig_after_vol = sig_after[0]
-        if check_sens and sig_before[0] > 0.0 and not _signature_delta_exceeds(sig_before, sig_after):
-            # Lazy CoM fallback: only evaluate getPhysicalProperties(LowCalculationAccuracy) if vol & bbox are unchanged!
+        if len(entries) == 1 and entries[0][0] in intent_map:
+            iname = entries[0][0]
+            ic = intent_map[iname]
+            bf = ic.get("body") or ic.get("component")
+            single_intent_err = _evaluate_intent_check(
+                iname,
+                ic,
+                _bbox_for_intent(sig_before, before_refs, bf),
+                _bbox_for_intent(sig_after, after_refs, bf),
+            )
+        if check_sens and sig_before[0] > 0.0 and not _geometry_moved(sig_after, batch_after_area):
+            # Lazy CoM fallback: only evaluate getPhysicalProperties(LowCalculationAccuracy) if vol, area, & bbox are unchanged!
             com_after_map = {k: _body_centroid_mm(b) for k, b in after_refs}
         if checks:
             checks()
@@ -4129,1330 +5810,115 @@ def stress_test_params_batch(
     remaining = unhealthy_timeline_items(design)
     if remaining:
         raise CADRuleError(f"Timeline unhealthy after restoring batch {list(deltas_by_name.keys())}: {remaining}")
+
+    nom_com_map: Optional[Dict[str, tuple]] = None
     if com_after_map is not None:
         _, _, nom_refs = _custom_geometry_snapshot(design, include_com=False)
-        com_nom_map = {k: _body_centroid_mm(b) for k, b in nom_refs}
-        if not _com_maps_differ(com_nom_map, com_after_map):
+        nom_com_map = {k: _body_centroid_mm(b) for k, b in nom_refs}
+        if not _com_maps_differ(nom_com_map, com_after_map, com_tol_mm=1e-4):
+            if len(entries) == 1:
+                raise CADRuleError(
+                    f"DEAD_PARAMETER_FAILURE: Insensitive parameter(s) produced zero custom geometry change: {[entries[0][0]]} "
+                    f"(vol_before={sig_before[0]:.3f} mm³, vol_after={sig_after_vol:.3f} mm³)."
+                )
             raise CADRuleError(
                 f"DEAD_PARAMETER_FAILURE: Batch bump {deltas_by_name} produced zero custom geometry change "
                 f"(vol_before={sig_before[0]:.3f} mm³, vol_after={sig_after_vol:.3f} mm³)."
             )
 
+    if len(entries) == 1:
+        if single_intent_err is not None:
+            raise CADRuleError(f"INTENT_CHECK_FAILURE: {single_intent_err}")
+        return
 
-def capture_section_view(
-    design: adsk.fusion.Design,
-    cut_plane,
-    path: str,
-    offset_mm: float = 0.0,
-    flip: bool = False,
-    width: int = 640,
-    height: int = 640,
-    anti_aliased: bool = True,
-) -> str:
-    """Create a temporary hatched `SectionAnalysis`, save fitted viewport image, and clean up in `finally`."""
-    app = adsk.core.Application.get()
-    vp = app.activeViewport
-    orig_cam = vp.camera
-    orig_cam.isSmoothTransition = False
-    sa_in = design.analyses.sectionAnalyses.createInput(cut_plane, offset_mm * MM)
-    sa_in.isHatchShown = True
-    if flip:
-        sa_in.flip()
-    sa = design.analyses.sectionAnalyses.add(sa_in)
-    try:
-        cam = vp.camera
-        cam.isSmoothTransition = False
-        cam.isFitView = True
-        vp.camera = cam
-        opts = adsk.core.SaveImageFileOptions.create(path)
-        opts.width = width
-        opts.height = height
-        opts.isAntiAliased = anti_aliased
-        vp.saveAsImageFileWithOptions(opts)
-    finally:
-        try:
-            sa.deleteMe()
-        except Exception:
-            pass
-        vp.camera = orig_cam
-    return path
+    # Per-parameter isolation pass: prove each dimensional knob individually moves geometry and meets directional intent
+    need_per_param = (check_sens and bool(per_param_sensitivity)) or bool(intent_map)
+    if not need_per_param:
+        return
 
-
-def _ensure_root_active(design) -> None:
-    """Activate root component only when a non-root component is active."""
-    try:
-        active = getattr(design, "activeComponent", None)
-        root = getattr(design, "rootComponent", None)
-        if active is root:
-            return
-        if active is not None and root is not None:
-            a_tok = getattr(active, "entityToken", None)
-            r_tok = getattr(root, "entityToken", None)
-            if a_tok and r_tok and a_tok == r_tok:
-                return
-        design.activateRootComponent()
-    except Exception:
-        pass
-
-
-def _build_view_basis(up_axis):
-    """Build orthonormal `(up, h1, h2, make_dir)` camera basis from `up_axis`."""
-    ux, uy, uz = up_axis
-    up = adsk.core.Vector3D.create(ux, uy, uz)
-    ref = adsk.core.Vector3D.create(1.0, 0.0, 0.0) if abs(ux) < 0.9 else adsk.core.Vector3D.create(0.0, 0.0, 1.0)
-    h1 = up.crossProduct(ref)
-    h1.normalize()
-    h2 = up.crossProduct(h1)
-    h2.normalize()
-
-    def _dir(a: float, b: float, c: float):
-        v = adsk.core.Vector3D.create(
-            h1.x * a + h2.x * b + up.x * c,
-            h1.y * a + h2.y * b + up.y * c,
-            h1.z * a + h2.z * b + up.z * c,
-        )
-        v.normalize()
-        return v
-
-    return up, h1, h2, _dir
-
-
-def _snap_viewport(
-    vp,
-    d_vec,
-    up,
-    h2,
-    origin_pt,
-    path: str,
-    width: int,
-    height: int,
-    anti_aliased: bool = True,
-) -> str:
-    """Orient `vp.camera` along `d_vec`, fit view, and save viewport image to `path`."""
-    cam = vp.camera
-    cam.isSmoothTransition = False
-    cam.target = origin_pt
-    cam.eye = adsk.core.Point3D.create(d_vec.x * 100.0, d_vec.y * 100.0, d_vec.z * 100.0)
-    cam.upVector = h2 if abs(d_vec.dotProduct(up)) > 0.99 else up
-    cam.isFitView = True
-    vp.camera = cam
-    opts = adsk.core.SaveImageFileOptions.create(path)
-    opts.width = width
-    opts.height = height
-    opts.isAntiAliased = anti_aliased
-    if not vp.saveAsImageFileWithOptions(opts):
-        raise CADRuleError(f"Failed to save viewport image '{path}'.")
-    return path
-
-
-def set_clean_viewport_state(design: adsk.fusion.Design) -> dict:
-    """Persistently hide UI glyph folders on Clean doc and ensure root component is active."""
-    _ensure_root_active(design)
-    hidden = _suppress_ui_glyphs(design) or []
-    return {
-        "hidden_count": len(hidden),
-        "glyph_free": True,
-        "toggled": [(getattr(c, "name", "comp"), attr) for c, attr, _ in hidden[:20]],
-    }
-
-
-def capture_views(
-    path_prefix: str,
-    up_axis=(0.0, 1.0, 0.0),
-    width: int = 640,
-    height: int = 640,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
-    views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
-    fmt: str = "jpg",
-    anti_aliased: bool = True,
-    disable_sections: bool = False,
-    hide_ui_glyphs: bool = True,
-) -> list:
-    """Save fitted viewport captures (default 640x640 JPEG), restoring camera, visibility, glyphs, and sections."""
-    app = adsk.core.Application.get()
-    vp = app.activeViewport
-    orig_cam = vp.camera
-    orig_cam.isSmoothTransition = False
-    des = adsk.fusion.Design.cast(app.activeProduct)
-
-    saved_vis = []
-    saved_secs = []
-    saved_glyphs = []
-    try:
-        if hide_occs:
-            for o in hide_occs:
-                saved_vis.append((o, o.isLightBulbOn))
-                o.isLightBulbOn = False
-
-        if disable_sections and des is not None:
-            for sa in des.analyses.sectionAnalyses:
-                saved_secs.append((sa, sa.isLightBulbOn))
-                sa.isLightBulbOn = False
-
-        if hide_ui_glyphs and des is not None:
-            saved_glyphs = _suppress_ui_glyphs(des)
-
-        up, _h1, h2, _dir = _build_view_basis(up_axis)
-        all_dirs = {
-            "iso": _dir(1, 1, 1),
-            "iso_rear_bottom": _dir(-1, -1, -1),
-            "front": _dir(0, 1, 0),
-            "back": _dir(0, -1, 0),
-            "side": _dir(1, 0, 0),
-            "right": _dir(1, 0, 0),
-            "left": _dir(-1, 0, 0),
-            "top": _dir(0, 0, 1),
-            "bottom": _dir(0, 0, -1),
-        }
-        ext = fmt.lstrip(".").lower()
-        origin_pt = adsk.core.Point3D.create(0, 0, 0)
-        paths = []
-        for label in views:
-            if label not in all_dirs:
-                raise ValueError(f"Unknown view '{label}'. Valid: {sorted(all_dirs.keys())}")
-            path = f"{path_prefix}_{label}.{ext}"
-            paths.append(_snap_viewport(vp, all_dirs[label], up, h2, origin_pt, path, width, height, anti_aliased))
-    finally:
-        _restore_ui_glyphs(saved_glyphs)
-        for o, was_on in saved_vis:
-            o.isLightBulbOn = was_on
-        for sa, was_on in saved_secs:
-            sa.isLightBulbOn = was_on
-        vp.camera = orig_cam
-    return paths
-
-
-def capture_contact_sheet(
-    out_path,
-    *pos_args,
-    up_axis=(0.0, 1.0, 0.0),
-    views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
-    tile_size: int = 384,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
-    anti_aliased: bool = True,
-    disable_sections: bool = False,
-    jpeg_quality: int = 82,
-    keep_tiles: bool = False,
-) -> str:
-    """Capture 2 or 4 fitted square views and stitch into one compact JPEG contact sheet."""
-    _extra = list(pos_args)
-    if not isinstance(out_path, str):
-        _des = out_path
-        if not _extra or not isinstance(_extra[0], str):
-            raise TypeError("capture_contact_sheet(design, out_path, ...) requires a string out_path.")
-        out_path = _extra.pop(0)
-        _ensure_root_active(_des)
-    else:
-        try:
-            _des = adsk.fusion.Design.cast(adsk.core.Application.get().activeProduct)
-            if _des is not None:
-                _ensure_root_active(_des)
-        except Exception:
-            pass
-    if _extra:
-        up_axis = _extra.pop(0)
-    if _extra:
-        views = _extra.pop(0)
-    if _extra:
-        tile_size = _extra.pop(0)
-    base, ext = os.path.splitext(out_path)
-    if not ext:
-        out_path = base + ".jpg"
-    tile_prefix = f"{base}__tile"
-    tile_paths = capture_views(
-        tile_prefix,
-        up_axis=up_axis,
-        width=tile_size,
-        height=tile_size,
-        hide_occs=hide_occs,
-        views=views,
-        fmt="jpg",
-        anti_aliased=anti_aliased,
-        disable_sections=disable_sections,
-    )
-    return _stitch_tiles(
-        tile_paths,
-        out_path,
-        cols=2,
-        tile_size=tile_size,
-        jpeg_quality=jpeg_quality,
-        keep_tiles=keep_tiles,
-    )
-
-
-def capture_composite_sheet(
-    design: adsk.fusion.Design,
-    out_path: str,
-    up_axis=(0.0, 1.0, 0.0),
-    tile_size: int = 384,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
-    section_plane=None,
-    section_offset_mm: float = 0.0,
-    section_flip: bool = False,
-    anti_aliased: bool = True,
-    jpeg_quality: int = 82,
-    keep_tiles: bool = False,
-    hide_ui_glyphs: bool = True,
-    layout: str = "2x2",
-) -> str:
-    """Capture a 2x2 or 1x2 composite JPEG (views + optional internal/section), restoring viewport state."""
-    _ensure_root_active(design)
-    base, ext = os.path.splitext(out_path)
-    if not ext:
-        out_path = base + ".jpg"
-    tile_prefix = f"{base}__comp"
-
-    app = adsk.core.Application.get()
-    vp = app.activeViewport
-    orig_cam = vp.camera
-    orig_cam.isSmoothTransition = False
-
-    up, _h1, h2, _dir = _build_view_basis(up_axis)
-    origin_pt = adsk.core.Point3D.create(0, 0, 0)
-
-    def _snap(d_vec, fname: str) -> str:
-        return _snap_viewport(vp, d_vec, up, h2, origin_pt, fname, tile_size, tile_size, anti_aliased)
-
-    is_strip = str(layout).strip().lower() == "1x2"
-    saved_vis = []
-    saved_glyphs = _suppress_ui_glyphs(design) if hide_ui_glyphs else []
-    sa = None
-    tile_paths = []
-    try:
-        if not is_strip:
-            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_0_iso.jpg"))
-            tile_paths.append(_snap(_dir(-1, -1, -1), f"{tile_prefix}_1_rear.jpg"))
-
-        if hide_occs:
-            for o in hide_occs:
-                saved_vis.append((o, o.isLightBulbOn))
-                o.isLightBulbOn = False
-            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_2_internal.jpg"))
-            for o, was_on in saved_vis:
-                o.isLightBulbOn = was_on
-            saved_vis.clear()
-        elif is_strip:
-            tile_paths.append(_snap(_dir(1, 0, 0), f"{tile_prefix}_2_side.jpg"))
-        else:
-            tile_paths.append(_snap(_dir(0, 0, 1), f"{tile_prefix}_2_top.jpg"))
-
-        if section_plane is not None:
-            sa_in = design.analyses.sectionAnalyses.createInput(section_plane, section_offset_mm * MM)
-            sa_in.isHatchShown = True
-            if section_flip:
-                sa_in.flip()
-            sa = design.analyses.sectionAnalyses.add(sa_in)
-            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_3_section.jpg"))
-        elif is_strip:
-            tile_paths.append(_snap(_dir(-1, 0, 0) if not hide_occs else _dir(1, 0, 0), f"{tile_prefix}_3_side_alt.jpg"))
-        else:
-            tile_paths.append(_snap(_dir(0, 1, 0), f"{tile_prefix}_3_front.jpg"))
-    finally:
-        _restore_ui_glyphs(saved_glyphs)
-        if sa is not None:
-            try:
-                sa.deleteMe()
-            except Exception:
-                pass
-        for o, was_on in saved_vis:
-            o.isLightBulbOn = was_on
-        vp.camera = orig_cam
-
-    return _stitch_tiles(
-        tile_paths,
-        out_path,
-        cols=2,
-        tile_size=tile_size,
-        jpeg_quality=jpeg_quality,
-        keep_tiles=keep_tiles,
-    )
-
-
-def auto_section_plane(design: adsk.fusion.Design, up_axis: Optional[Sequence[float]] = None):
-    """Pick a principal construction plane containing `up_axis` (YZ for Y-up, XZ for Z-up) for section views."""
-    root = design.rootComponent
-    if up_axis is not None and abs(float(up_axis[2])) > 0.7:
-        return root.xZConstructionPlane
-    return root.yZConstructionPlane
-
-
-def run_kinematic_sweep(
-    design: adsk.fusion.Design,
-    joint=None,
-    deltas_deg: Optional[Sequence[float]] = None,
-    *,
-    check_fn: Optional[Callable[[float], None]] = None,
-    refresh_ui: bool = False,
-) -> dict:
-    """Non-aborting moving-only 5-pose kinematic sweep with auto-discovered driver joint and nominal pose restore."""
-    import audit_design as _audit_mod
-    import cad_compiler as _cc
-
-    root = design.rootComponent
-    brief = load_brief(design)
-
-    # Auto-discover non-rigid driver joint if omitted
-    non_rigid_joints = []
-    rigid_edges = []
-    non_rigid_edges = []
-    occ_names = [root.occurrences.item(i).name for i in range(root.occurrences.count)]
-    grounded_names = [root.occurrences.item(i).name for i in range(root.occurrences.count) if root.occurrences.item(i).isGrounded]
-
-    def _top_name(occ):
-        if occ is None:
-            return None
-        cur = occ
-        while getattr(cur, "assemblyContext", None) is not None:
-            cur = cur.assemblyContext
-        return cur.name
-
-    for coll in (root.joints, root.asBuiltJoints):
-        for ji in range(coll.count):
-            j = coll.item(ji)
-            if getattr(j, "isSuppressed", False):
-                continue
-            jm = getattr(j, "jointMotion", None)
-            mtype = jm.objectType.split("::")[-1] if jm else "Unknown"
-            o1 = _top_name(getattr(j, "occurrenceOne", None))
-            o2 = _top_name(getattr(j, "occurrenceTwo", None))
-            if "Rigid" in mtype:
-                if o1 and o2:
-                    rigid_edges.append((o1, o2))
-                elif o1 and not o2 and o1 not in grounded_names:
-                    grounded_names.append(o1)
-                elif o2 and not o1 and o2 not in grounded_names:
-                    grounded_names.append(o2)
-            else:
-                non_rigid_joints.append(j)
-                if o1 and o2:
-                    non_rigid_edges.append((o1, o2))
-    for rgi in range(root.rigidGroups.count):
-        rg = root.rigidGroups.item(rgi)
-        if getattr(rg, "isSuppressed", False):
+    insensitive_params: List[str] = []
+    intent_failures: List[str] = []
+    for name, delta_expr, p, orig_vi, bumped_vi, is_dim in entries:
+        check_this_sens = check_sens and bool(per_param_sensitivity) and is_dim and sig_before[0] > 0.0
+        check_this_intent = name in intent_map
+        if not check_this_sens and not check_this_intent:
             continue
-        members = [_top_name(rg.occurrences.item(k)) for k in range(rg.occurrences.count)]
-        for k in range(len(members) - 1):
-            if members[k] and members[k + 1]:
-                rigid_edges.append((members[k], members[k + 1]))
-
-    if joint is None:
-        if not non_rigid_joints:
-            return {"status": "SKIPPED", "reason": "no_moving_joints", "poses": []}
-        # Prefer a Revolute joint with both limits enabled, else any Revolute joint
-        for j in non_rigid_joints:
-            rm_cand = adsk.fusion.RevoluteJointMotion.cast(j.jointMotion)
-            if rm_cand is not None and rm_cand.rotationLimits.isMinimumValueEnabled and rm_cand.rotationLimits.isMaximumValueEnabled:
-                joint = j
-                break
-        if joint is None:
-            for j in non_rigid_joints:
-                if adsk.fusion.RevoluteJointMotion.cast(j.jointMotion) is not None:
-                    joint = j
-                    break
-        if joint is None:
-            joint = non_rigid_joints[0]
-
-    rm = adsk.fusion.RevoluteJointMotion.cast(joint.jointMotion)
-    if rm is None:
-        return {
-            "status": "FAIL",
-            "joint": getattr(joint, "name", "joint"),
-            "reason": "UNSUPPORTED_MOVING_JOINT_DRIVER: moving non-revolute joint requires explicit kinematic verification.",
-            "poses": [],
-        }
-
-    if deltas_deg is None:
-        if rm.rotationLimits.isMinimumValueEnabled and rm.rotationLimits.isMaximumValueEnabled:
-            nom_deg = math.degrees(rm.rotationValue)
-            lo_deg = math.degrees(rm.rotationLimits.minimumValue) - nom_deg
-            hi_deg = math.degrees(rm.rotationLimits.maximumValue) - nom_deg
-            deltas_deg = [round(lo_deg + (hi_deg - lo_deg) * (k / 4.0), 3) for k in range(5)]
-        elif not rm.rotationLimits.isMinimumValueEnabled and not rm.rotationLimits.isMaximumValueEnabled:
-            # Continuous 360-degree revolute joint (fan impeller, motor rotor, wheel, gear): 5-pose full sweep
-            deltas_deg = [0.0, 72.0, 144.0, 216.0, 288.0]
-        else:
-            return {
-                "status": "FAIL",
-                "joint": getattr(joint, "name", "joint"),
-                "reason": "MISSING_KINEMATIC_SWEEP_RANGE: driver joint has partial rotationLimits and no deltas_deg provided.",
-                "poses": [],
-            }
-
-    _, moving_tops = _cc.partition_moving_occurrences(occ_names, grounded_names, rigid_edges, non_rigid_edges)
-    focus_tops = moving_tops if moving_tops else None
-    moving_base_names = {str(n).split(":")[0] for n in moving_tops}
-
-    # Pre-collect body_records ONCE before pose loop; refresh ONLY moving bboxes per pose!
-    body_records = None
-    if hasattr(root, "bRepBodies"):
+        p_com_after: Optional[Dict[str, tuple]] = None
         try:
-            sliver_dummy = {"sliver_or_surface_bodies": [], "hidden_custom_bodies": []}
-            body_records = _audit_mod._collect_all_solids(root, sliver_dummy)
-            for rec in body_records:
-                top = str(rec.get("top") or "")
-                comp = str(rec.get("comp") or top.split(":")[0])
-                rec["_is_moving"] = (
-                    (not focus_tops)
-                    or (top in focus_tops)
-                    or (top.split(":")[0] in moving_base_names)
-                    or (comp in moving_base_names)
-                )
-        except Exception:
-            body_records = None
-
-    # Pre-resolve clearance specs & partition static<->static pairs so static clearances run ONCE (pose 0)!
-    clr_specs = list(brief.get("clearances", [])) if (brief and brief.get("clearances")) else []
-    eval_clr_sig_params = set()
-    try:
-        eval_clr_sig_params = set(inspect.signature(_audit_mod._evaluate_brief_clearances).parameters.keys())
-    except (ValueError, TypeError):
-        eval_clr_sig_params = set()
-    supports_resolved_pairs = "resolved_pairs" in eval_clr_sig_params
-
-    def _is_clr_entity_moving(ent_name: str, ent_obj=None) -> bool:
-        if not moving_tops:
-            return True
-        s = str(ent_name or "").strip()
-        head = s.split("/")[0]
-        if (
-            s in moving_tops
-            or s.split(":")[0] in moving_base_names
-            or head in moving_tops
-            or head.split(":")[0] in moving_base_names
-        ):
-            return True
-        if ent_obj is not None:
-            top_n = _top_name(getattr(ent_obj, "assemblyContext", None) or (ent_obj if hasattr(ent_obj, "isGrounded") else None))
-            if top_n and (top_n in moving_tops or top_n.split(":")[0] in moving_base_names):
-                return True
-        return False
-
-    static_clr_specs: List[dict] = []
-    moving_clr_specs: List[dict] = []
-    static_resolved: List[tuple] = []
-    moving_resolved: List[tuple] = []
-    resolve_ent_fn = getattr(_audit_mod, "_resolve_entity_by_name", None)
-    for spec in clr_specs:
-        if not isinstance(spec, dict):
-            continue
-        ea = eb = None
-        if callable(resolve_ent_fn) and adsk is not None:
-            try:
-                ea = resolve_ent_fn(root, spec.get("a", ""))
-                eb = resolve_ent_fn(root, spec.get("b", ""))
-            except Exception:
-                ea = eb = None
-        is_mov = _is_clr_entity_moving(spec.get("a", ""), ea) or _is_clr_entity_moving(spec.get("b", ""), eb)
-        if is_mov:
-            moving_clr_specs.append(spec)
-            moving_resolved.append((spec, ea, eb))
-        else:
-            static_clr_specs.append(spec)
-            static_resolved.append((spec, ea, eb))
-
-    cached_static_checks: List[dict] = []
-    cached_static_viols: List[dict] = []
-    static_evaluated = False
-
-    def _eval_clrs(specs_list, resolved_list):
-        if not specs_list:
-            return [], []
-        sub_brief = {"clearances": specs_list}
-        if supports_resolved_pairs:
-            return _audit_mod._evaluate_brief_clearances(root, sub_brief, resolved_pairs=resolved_list)
-        return _audit_mod._evaluate_brief_clearances(root, sub_brief)
-
-    nominal = rm.rotationValue
-    pose_rows = []
-    worst_clearance_mm = None
-    any_fail = False
-    try:
-        for d_deg in deltas_deg:
-            rm.rotationValue = nominal + math.radians(float(d_deg))
+            p_ok = bool(design.modifyParameters([p], [bumped_vi]))
             if refresh_ui:
                 adsk.doEvents()
-            bad_tl = unhealthy_timeline_items(design)
+            if not p_ok:
+                raise CADRuleError(f"Design.modifyParameters returned False during isolated stress test for '{name}'.")
+            p_bad = unhealthy_timeline_items(design)
+            if p_bad:
+                raise CADRuleError(f"Isolated stress test '{name} + {delta_expr}' broke timeline: {p_bad}")
+            p_counts, p_sig, p_refs = _custom_geometry_snapshot(design, include_com=False)
+            if p_counts != before_counts:
+                raise CADRuleError(
+                    f"Isolated stress test '{name} + {delta_expr}' changed body counts: before={before_counts}, after={p_counts}"
+                )
+            p_area = _total_body_area_mm2(p_refs)
+            if check_this_sens and not _geometry_moved(p_sig, p_area):
+                p_com_after = {k: _body_centroid_mm(b) for k, b in p_refs}
+            if check_this_intent:
+                ic = intent_map[name]
+                bf = ic.get("body") or ic.get("component")
+                err = _evaluate_intent_check(
+                    name,
+                    ic,
+                    _bbox_for_intent(sig_before, before_refs, bf),
+                    _bbox_for_intent(p_sig, p_refs, bf),
+                )
+                if err is not None:
+                    intent_failures.append(err)
+        finally:
+            p_restore_ok = bool(design.modifyParameters([p], [orig_vi]))
+            if refresh_ui:
+                adsk.doEvents()
+        if not p_restore_ok:
+            raise CADRuleError(f"Failed to restore original value of '{name}' after isolated stress test.")
+        p_rem = unhealthy_timeline_items(design)
+        if p_rem:
+            raise CADRuleError(f"Timeline unhealthy after restoring '{name}': {p_rem}")
+        if p_com_after is not None:
+            if nom_com_map is None:
+                _, _, nom_refs = _custom_geometry_snapshot(design, include_com=False)
+                nom_com_map = {k: _body_centroid_mm(b) for k, b in nom_refs}
+            if not _com_maps_differ(nom_com_map, p_com_after, com_tol_mm=1e-4):
+                insensitive_params.append(name)
 
-            if clr_specs:
-                if not static_evaluated:
-                    cached_static_checks, cached_static_viols = _eval_clrs(static_clr_specs, static_resolved)
-                    static_evaluated = True
-                mov_checks, mov_viols = _eval_clrs(moving_clr_specs, moving_resolved)
-                clr_checks = list(cached_static_checks) + list(mov_checks)
-                clr_viols = list(cached_static_viols) + list(mov_viols)
-            else:
-                clr_checks, clr_viols = [], []
-
-            if body_records is not None:
-                for rec in body_records:
-                    if rec.get("_is_moving"):
-                        rec["bbox"] = _audit_mod._bbox_tuple(rec["body"].boundingBox)
-                inter = _audit_mod.check_interferences(design, focus_tops=focus_tops, body_records=body_records)
-            else:
-                inter = _audit_mod.check_interferences(design, focus_tops=focus_tops)
-            cols = inter.get("interferences", []) + inter.get("fastener_crash_interferences", [])
-            custom_err = None
-            if check_fn is not None:
-                try:
-                    check_fn(float(d_deg))
-                except Exception as exc:
-                    custom_err = str(exc)
-
-            pose_min_clr = None
-            for cc in clr_checks:
-                mv = cc.get("measured_mm")
-                if isinstance(mv, (int, float)):
-                    if pose_min_clr is None or mv < pose_min_clr:
-                        pose_min_clr = float(mv)
-                    if worst_clearance_mm is None or mv < worst_clearance_mm:
-                        worst_clearance_mm = float(mv)
-
-            pose_ok = (not bad_tl) and (not clr_viols) and (not cols) and (custom_err is None)
-            if not pose_ok:
-                any_fail = True
-            pose_rows.append({
-                "delta_deg": round(float(d_deg), 3),
-                "ok": pose_ok,
-                "unhealthy_count": len(bad_tl),
-                "collision_count": len(cols),
-                "collisions_sample": cols[:3],
-                "clearance_violations": clr_viols[:3],
-                "min_clearance_mm": round(pose_min_clr, 3) if pose_min_clr is not None else None,
-                "custom_error": custom_err,
-            })
-    finally:
-        rm.rotationValue = nominal
-        if refresh_ui:
-            adsk.doEvents()
-
-    return {
-        "status": "PASS" if not any_fail else "FAIL",
-        "joint": getattr(joint, "name", "joint"),
-        "moving_occurrences": sorted(moving_tops),
-        "poses_deg": [r["delta_deg"] for r in pose_rows],
-        "worst_clearance_mm": round(worst_clearance_mm, 3) if worst_clearance_mm is not None else None,
-        "poses": pose_rows,
-    }
-
-
-def verify_and_capture(
-    design: adsk.fusion.Design,
-    out_path: str,
-    up_axis=None,
-    stress_deltas: Optional[dict] = None,
-    sweep_spec: Optional[dict] = None,
-    section_plane=None,
-    section_offset_mm: float = 0.0,
-    section_flip: bool = False,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
-    tile_size: int = 384,
-    detailed: bool = False,
-) -> dict:
-    """One-call Stage-5 verification bundle: stress test, kinematic sweep, audit, and 2x2 composite JPEG."""
-    import audit_design as _audit_mod
-
-    brief = load_brief(design)
-    if up_axis is None:
-        up_axis = tuple(brief["up_axis"]) if (brief and brief.get("up_axis")) else (0.0, 1.0, 0.0)
-
-    stress_result = {"status": "SKIPPED"}
-    if stress_deltas:
-        stress_test_params_batch(design, stress_deltas)
-        stress_result = {"status": "PASS", "tested_deltas": dict(stress_deltas)}
-
-    sweep_result = {"status": "SKIPPED"}
-    if sweep_spec:
-        sweep_result = run_kinematic_sweep(
-            design,
-            joint=sweep_spec.get("joint"),
-            deltas_deg=sweep_spec.get("deltas_deg"),
-            check_fn=sweep_spec.get("check_fn"),
+    if insensitive_params:
+        raise CADRuleError(
+            f"DEAD_PARAMETER_FAILURE: Insensitive parameter(s) produced zero custom geometry change: {insensitive_params}. "
+            "Every promoted dimensional knob must visibly move custom geometry (|Δvol|, |Δarea|, |Δbbox|, or |ΔCoM| > 1e-4)."
         )
-        if sweep_result.get("status") == "FAIL":
-            raise CADRuleError(f"Kinematic sweep failed: {sweep_result}")
-
-    audit_report = _audit_mod.audit(design, detailed=detailed)
-    sheet_path = capture_composite_sheet(
-        design,
-        out_path,
-        up_axis=up_axis,
-        tile_size=tile_size,
-        hide_occs=hide_occs,
-        section_plane=section_plane,
-        section_offset_mm=section_offset_mm,
-        section_flip=section_flip,
-    )
-    return {
-        "verdict": audit_report.get("verdict", "FAIL"),
-        "sheet_path": sheet_path,
-        "tiles": [
-            "iso",
-            "iso_rear_bottom",
-            "internal_hidden" if hide_occs else "top",
-            "hatched_section" if section_plane is not None else "front",
-        ],
-        "stress_test": stress_result,
-        "kinematic_sweep": sweep_result,
-        "audit": audit_report,
-    }
+    if intent_failures:
+        raise CADRuleError(f"INTENT_CHECK_FAILURE: {'; '.join(intent_failures)}")
 
 
-def verify_part_gate(
-    design: adsk.fusion.Design,
-    part_names,
-    packet_or_path=None,
-    *,
-    baseline_keys=None,
-    smt_indices=None,
-    waived_regions: Optional[Sequence[dict]] = None,
-    t_global: Optional[Sequence[float]] = None,
-    hausdorff_tol_mm: float = 0.05,
-    allow_same_document: bool = False,
-    require_fully_constrained_sketches: bool = True,
-    check_material: bool = True,
-    check_threads: bool = True,
-    check_neighbors: bool = True,
-    check_dfm: bool = True,
-    check_coaxial: bool = True,
-    check_hygiene: bool = True,
-    approved_material_changes: Optional[Sequence[str]] = None,
-) -> dict:
-    """Per-part shift-left quality gate: delegates to `cad_parity.verify_part_parity()` in cleanup mode or runs greenfield checks."""
-    if packet_or_path is not None:
-        import cad_parity as _cp
-        return _cp.verify_part_parity(
-            design,
-            part_names,
-            packet_or_path,
-            baseline_keys=baseline_keys,
-            smt_indices=smt_indices,
-            waived_regions=waived_regions,
-            t_global=t_global,
-            hausdorff_tol_mm=hausdorff_tol_mm,
-            allow_same_document=allow_same_document,
-            require_fully_constrained_sketches=require_fully_constrained_sketches,
-            check_material=check_material,
-            check_threads=check_threads,
-            check_neighbors=check_neighbors,
-            check_dfm=check_dfm,
-            check_coaxial=check_coaxial,
-            check_hygiene=check_hygiene,
-            approved_material_changes=approved_material_changes,
-        )
 
-    import time as _time
-    import audit_design as _ad
-
-    t0 = _time.perf_counter()
-    names = [part_names] if isinstance(part_names, str) else list(part_names)
-    target_set = set(names)
-    root = design.rootComponent
-    brief = load_brief(design) or {}
-    reasons = []
-    unconstrained = []
-    unhealthy = []
-    material_mismatches = []
-    focus_bboxes_cm: List[Tuple[float, float, float, float, float, float]] = []
-
-    for pname in names:
-        occ = find_occ(root, pname)
-        if occ is None:
-            reasons.append(f"Part occurrence '{pname}' not found.")
-            continue
-        comp = occ.component
-        target_set.add(comp.name)
-        target_set.add(occ.name)
-        try:
-            bb = getattr(occ, "boundingBox", None)
-            if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
-                focus_bboxes_cm.append((
-                    float(bb.minPoint.x), float(bb.minPoint.y), float(bb.minPoint.z),
-                    float(bb.maxPoint.x), float(bb.maxPoint.y), float(bb.maxPoint.z),
-                ))
-        except Exception:
-            pass
-        if require_fully_constrained_sketches:
-            for si in range(comp.sketches.count):
-                sk = comp.sketches.item(si)
-                if not sk.isFullyConstrained:
-                    exempt = (sk.sketchCurves.sketchFittedSplines.count > 0 or sk.sketchTexts.count > 0)
-                    if not exempt:
-                        unconstrained.append(f"{comp.name}::{sk.name}")
-        healthy_states = {
-            adsk.fusion.FeatureHealthStates.HealthyFeatureHealthState,
-            getattr(adsk.fusion.FeatureHealthStates, "SuppressedFeatureHealthState", 3),
-        }
-        for fi in range(comp.features.count):
-            ft = comp.features.item(fi)
-            if ft.healthState not in healthy_states:
-                unhealthy.append({"name": f"{comp.name}::{ft.name}", "msg": ft.errorOrWarningMessage})
-        if check_material and brief.get("parts"):
-            pspec = brief["parts"].get(comp.name) or brief["parts"].get(pname)
-            if pspec and pspec.get("material"):
-                exp_m = str(pspec["material"]).strip()
-                act_m = (comp.material.name if comp.material else "None").strip()
-                if act_m.lower() != exp_m.lower() and exp_m.lower() not in act_m.lower():
-                    material_mismatches.append({"component": comp.name, "expected": exp_m, "actual": act_m})
-
-    if unconstrained:
-        reasons.append(f"{len(unconstrained)} unconstrained sketch(es): {unconstrained[:5]}")
-    if unhealthy:
-        reasons.append(f"{len(unhealthy)} unhealthy feature(s)")
-    if material_mismatches:
-        reasons.append(f"Material mismatch: {material_mismatches}")
-
-    neighbor_interferences = []
-    if check_neighbors:
-        inter = _ad.check_interferences(design, focus_tops=target_set)
-        neighbor_interferences = inter.get("interferences", []) + inter.get("fastener_crash_interferences", [])
-        if neighbor_interferences:
-            reasons.append(f"{len(neighbor_interferences)} local neighbor interference(s)")
-
-    dfm_findings = []
-    if check_dfm and brief:
-        dfm_findings = _ad._static_dfm_scan(root, brief, focus_part_names=target_set)
-        hard_dfm = [f for f in dfm_findings if f.get("severity") == "FAIL"]
-        if hard_dfm:
-            reasons.append(f"{len(hard_dfm)} hard FDM/DFM failure(s): {[f.get('kind') for f in hard_dfm[:3]]}")
-
-    coaxial_misalignments = []
-    if check_coaxial:
-        try:
-            c_cyls, hw_cyls = _call_with_supported_kwargs(
-                _ad._collect_live_cylinders_for_coaxial,
-                root,
-                focus_bboxes_cm=focus_bboxes_cm or None,
-                focus_parts=target_set,
-            )
-            coax = _call_with_supported_kwargs(
-                _ad.build_coaxial_alignment_matrix,
-                c_cyls,
-                cots_cylinders=hw_cyls,
-                focus_parts=target_set,
-            )
-            coaxial_misalignments = [
-                p for p in coax.get("misaligned_pairs", [])
-                if p.get("part_a") in target_set or p.get("part_b") in target_set
-            ]
-            if coaxial_misalignments:
-                reasons.append(f"{len(coaxial_misalignments)} local coaxial hole misalignment(s)")
-        except Exception:
-            pass
-
-    timeline_hygiene = None
-    if check_hygiene:
-        try:
-            hyg_full = _ad.audit_timeline_hygiene(design, part_names=names, check_global=True)
-            if hyg_full.get("verdict") != "PASS":
-                reasons.extend(hyg_full.get("reasons", []))
-                timeline_hygiene = hyg_full
-            else:
-                timeline_hygiene = {"verdict": "PASS"}
-        except Exception as exc:
-            reasons.append(f"TIMELINE_HYGIENE_ERROR: {exc}")
-            timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
-
-    return {
-        "verdict": "PASS" if not reasons else "FAIL",
-        "mode": "greenfield",
-        "elapsed_s": round(_time.perf_counter() - t0, 3),
-        "part_names": names,
-        "unconstrained_sketches": unconstrained,
-        "unhealthy_features": unhealthy,
-        "material_mismatches": material_mismatches,
-        "neighbor_interferences": neighbor_interferences[:10],
-        "dfm_findings": dfm_findings[:10],
-        "coaxial_misalignments": coaxial_misalignments[:10],
-        "timeline_hygiene": timeline_hygiene,
-        "reasons": reasons,
-    }
-
-
-def _precollect_signoff_solids(design: adsk.fusion.Design, *, include_parity: bool = False) -> Optional[dict]:
-    """Single-pass assembly solid traversal shared by `audit_design.audit()` and `cad_parity.verify_cad_parity()`."""
-    root = getattr(design, "rootComponent", None)
-    if root is None or not hasattr(root, "occurrences") or not hasattr(root, "bRepBodies"):
-        return None
-
-    import audit_design as _ad
-
-    _cp = None
-    if include_parity:
-        import cad_parity as _cp_mod
-        _cp = _cp_mod
-
-    body_records: List[dict] = []
-    hidden_custom_bodies: List[str] = []
-    sliver_or_surface_bodies: List[dict] = []
-
-    custom_visible = []
-    custom_hidden_ref = []
-    custom_hidden_orphan = []
-    cots_manifest = []
-
-    doc_refs: Dict[str, dict] = {}
-    if include_parity:
-        try:
-            refs = design.parentDocument.documentReferences
-            for i in range(refs.count):
-                dr = refs.item(i)
-                df = getattr(dr, "referencedDocument", None)
-                dfile = getattr(dr, "dataFile", None)
-                if dfile is not None:
-                    doc_refs[dfile.name] = {
-                        "data_file_id": dfile.id,
-                        "version": getattr(dfile, "versionNumber", None),
-                        "name": dfile.name,
-                    }
-                if df is not None and getattr(df, "dataFile", None) is not None:
-                    doc_refs[df.name] = {
-                        "data_file_id": df.dataFile.id,
-                        "version": getattr(df.dataFile, "versionNumber", None),
-                        "name": df.dataFile.name,
-                    }
-        except Exception:
-            pass
-
-    def _add_audit_body(b, top_name: str, comp_path: str, is_custom_comp: bool) -> None:
-        if not b.isSolid:
-            if is_custom_comp and not _ad.REF_PREFIX_RE.match(b.name):
-                sliver_or_surface_bodies.append({
-                    "body": f"{comp_path}/{b.name}",
-                    "kind": "open_surface",
-                })
-            return
-        if not b.isVisible:
-            if is_custom_comp and not _ad.REF_PREFIX_RE.match(b.name):
-                hidden_custom_bodies.append(f"{comp_path}/{b.name}")
-            return
-        vol_mm3 = None
-        if is_custom_comp:
-            vol_mm3 = round(b.volume * 1000.0, 3)
-            if 0.0 < vol_mm3 < 10.0 and not _ad.REF_PREFIX_RE.match(b.name):
-                sliver_or_surface_bodies.append({
-                    "body": f"{comp_path}/{b.name}",
-                    "kind": "micro_sliver",
-                    "volume_mm3": vol_mm3,
-                })
-        is_hw = _ad._is_hardware_leaf(comp_path, b.name, top_name)
-        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split(":")[0]
-        body_records.append({
-            "body": b,
-            "top": top_name,
-            "comp": comp_leaf,
-            "path": f"{comp_path}/{b.name}",
-            "bbox": _ad._bbox_tuple(b.boundingBox),
-            "vol_mm3": vol_mm3,
-            "is_hw_leaf": is_hw,
-            "is_custom": is_custom_comp,
-        })
-
-    # Root bodies (single pass for both audit and parity)
-    root_bodies = root.bRepBodies
-    for bi in range(root_bodies.count):
-        b = root_bodies.item(bi)
-        _add_audit_body(b, "Root", root.name, True)
-        if include_parity and _cp is not None and b.isSolid:
-            is_ref = bool(_cp.REF_PREFIX_RE.match(b.name or ""))
-            rec = _cp._extract_live_body_record(b, root.name, "Root", b.isVisible, is_ref)
-            if b.isVisible:
-                custom_visible.append((b, rec))
-            elif is_ref:
-                custom_hidden_ref.append((b, rec))
-            else:
-                custom_hidden_orphan.append({
-                    "key": rec["key"],
-                    "volume_mm3": rec["volume_mm3"],
-                    "bbox_mm": rec["bbox_mm"],
-                    "reason": "hidden_non_ref_root_body",
-                })
-
-    def _walk_hidden_cots_children(parent_occ, hidden_out: List[str], rel_prefix: str = "") -> None:
-        try:
-            ch = parent_occ.childOccurrences
-            for ci in range(ch.count):
-                c_occ = ch.item(ci)
-                rel = f"{rel_prefix}/{c_occ.name}" if rel_prefix else c_occ.name
-                if not c_occ.isLightBulbOn:
-                    hidden_out.append(rel)
-                else:
-                    _walk_hidden_cots_children(c_occ, hidden_out, rel)
-        except Exception:
-            pass
-
-    def _walk(occ, top_name: str, parent_is_cots: bool = False, parent_visible: bool = True) -> None:
-        occ_vis = parent_visible and bool(occ.isLightBulbOn and occ.isVisible)
-        comp = occ.component
-        is_local_cots = _ad._has_comp_tag(comp, "local_cots_fallback")
-        is_cots_here = bool(occ.isReferencedComponent) or is_local_cots
-        is_cots = parent_is_cots or is_cots_here
-
-        # Parity COTS manifest entry (topmost COTS occurrence only, matching _collect_live_custom_and_cots)
-        if include_parity and is_cots_here and not parent_is_cots:
-            mat = occ.transform2.asArray()
-            df_info = doc_refs.get(comp.name) or doc_refs.get(occ.name.split(":")[0])
-            try:
-                if df_info is None and occ.isReferencedComponent:
-                    dfile = getattr(comp.parentDesign.parentDocument, "dataFile", None)
-                    if dfile is not None:
-                        df_info = {
-                            "data_file_id": dfile.id,
-                            "version": getattr(dfile, "versionNumber", None),
-                            "name": dfile.name,
-                        }
-            except Exception:
-                pass
-            bb_mm = None
-            try:
-                bb = occ.boundingBox
-                bb_mm = [
-                    round(bb.minPoint.x * 10.0, 3), round(bb.minPoint.y * 10.0, 3), round(bb.minPoint.z * 10.0, 3),
-                    round(bb.maxPoint.x * 10.0, 3), round(bb.maxPoint.y * 10.0, 3), round(bb.maxPoint.z * 10.0, 3),
-                ]
-            except Exception:
-                pass
-            hidden_child_paths: List[str] = []
-            _walk_hidden_cots_children(occ, hidden_child_paths)
-            cots_manifest.append({
-                "occurrence": occ.name,
-                "full_path": getattr(occ, "fullPathName", occ.name),
-                "component": comp.name,
-                "is_linked": bool(occ.isReferencedComponent),
-                "is_local_fallback": bool(is_local_cots),
-                "is_visible": bool(occ.isVisible and occ.isLightBulbOn),
-                "hidden_child_paths": sorted(hidden_child_paths),
-                "data_file": df_info,
-                "transform2_cm": [float(v) for v in mat],
-                "bbox_mm": bb_mm,
-            })
-
-        cname = getattr(occ, "fullPathName", None) or comp.name
-        bodies = occ.bRepBodies
-        is_custom = not is_cots
-        for bi in range(bodies.count):
-            b = bodies.item(bi)
-            if occ_vis:
-                _add_audit_body(b, top_name, cname, is_custom)
-            if include_parity and _cp is not None and is_custom and b.isSolid:
-                is_ref = bool(_cp.REF_PREFIX_RE.match(b.name or "")) or bool(_cp.REF_PREFIX_RE.match(comp.name or ""))
-                vis = occ_vis and bool(b.isVisible)
-                rec = _cp._extract_live_body_record(b, comp.name, getattr(occ, "fullPathName", cname), vis, is_ref)
-                if vis:
-                    custom_visible.append((b, rec))
-                elif is_ref:
-                    custom_hidden_ref.append((b, rec))
-                else:
-                    custom_hidden_orphan.append({
-                        "key": rec["key"],
-                        "volume_mm3": rec["volume_mm3"],
-                        "bbox_mm": rec["bbox_mm"],
-                        "reason": "hidden_occurrence" if not occ_vis else "hidden_non_ref_body",
-                    })
-
-        # Recurse: COTS only needs visible children for audit interference; custom walks hidden too for parity
-        if (is_cots and occ_vis) or (not is_cots and (occ_vis or include_parity)):
-            children = occ.childOccurrences
-            for ci in range(children.count):
-                _walk(children.item(ci), top_name, is_cots, occ_vis)
-
-    root_occs = root.occurrences
-    for oi in range(root_occs.count):
-        occ = root_occs.item(oi)
-        _walk(occ, occ.name, False, True)
-
-    return {
-        "body_records": body_records,
-        "hidden_custom_bodies": hidden_custom_bodies,
-        "sliver_or_surface_bodies": sliver_or_surface_bodies,
-        "live_parity_tuple": (custom_visible, custom_hidden_ref, custom_hidden_orphan, cots_manifest) if include_parity else None,
-    }
-
-
-def _unlink_locked_tiles(triptych_path: str) -> None:
-    """Remove temporary `clean_locked_*.png` tiles alongside a stitched triptych."""
-    trip_dir = os.path.dirname(os.path.abspath(triptych_path))
-    for tmp_png in glob.glob(os.path.join(trip_dir, "clean_locked_*.png")):
-        try:
-            os.unlink(tmp_png)
-        except OSError:
-            pass
-
-
-def _write_signoff_json(path: str, payload: dict) -> None:
-    """Write compact sign-off bundle JSON to `path`."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, separators=(",", ":"))
-
-
-def full_signoff_bundle(
-    design: adsk.fusion.Design,
-    *,
-    sheet_path: str = "/tmp/clean_sheet.jpg",
-    json_path: str = "/tmp/signoff_bundle.json",
-    parity_packet_path: Optional[str] = None,
-    triptych_path: Optional[str] = None,
-    up_axis=None,
-    stress_deltas: Optional[dict] = None,
-    sweep_spec: Optional[dict] = None,
-    auto_sweep: bool = True,
-    section_plane=None,
-    section_offset_mm: float = 0.0,
-    section_flip: bool = False,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
-    waived_regions: Optional[Sequence[dict]] = None,
-    approved_dropped_orphans: Optional[Sequence[str]] = None,
-    approved_material_changes: Optional[Sequence[str]] = None,
-    allow_same_document: bool = False,
-    tile_size: int = 384,
-) -> dict:
-    """Unified Stage-5 sign-off bundle: viewport clean, stress test, sweep, audit, parity, composite sheet, and JSON cache."""
-    from concurrent.futures import ThreadPoolExecutor
-    import time as _time
-    import audit_design as _audit_mod
-
-    t0 = _time.perf_counter()
-    brief = load_brief(design)
-    if up_axis is None:
-        up_axis = tuple(brief["up_axis"]) if (brief and brief.get("up_axis")) else (0.0, 1.0, 0.0)
-
-    viewport_state = set_clean_viewport_state(design)
-
-    stress_result = {"status": "SKIPPED"}
-    if stress_deltas:
-        try:
-            stress_test_params_batch(design, stress_deltas, require_sensitivity=True)
-            stress_result = {"status": "PASS", "tested_deltas": dict(stress_deltas)}
-        except Exception as exc:
-            stress_result = {"status": "FAIL", "tested_deltas": dict(stress_deltas), "error": str(exc)}
-
-    if sweep_spec:
-        sweep_result = run_kinematic_sweep(
-            design,
-            joint=sweep_spec.get("joint"),
-            deltas_deg=sweep_spec.get("deltas_deg"),
-            check_fn=sweep_spec.get("check_fn"),
-        )
-    elif auto_sweep:
-        sweep_result = run_kinematic_sweep(design)
-    else:
-        sweep_result = {"status": "SKIPPED", "poses": []}
-
-    precollected = _precollect_signoff_solids(design, include_parity=bool(parity_packet_path))
-    _signoff_packet = None
-    if parity_packet_path and os.path.exists(str(parity_packet_path)):
-        try:
-            with open(str(parity_packet_path), "r", encoding="utf-8") as _pf:
-                _signoff_packet = json.load(_pf)
-        except Exception:
-            _signoff_packet = None
-    audit_full = _call_with_supported_kwargs(
-        _audit_mod.audit, design, detailed=True, precollected=precollected, packet=_signoff_packet
-    )
-    if (
-        isinstance(audit_full, dict)
-        and audit_full.get("response_format") != "concise"
-        and "top_level_occurrences" in audit_full
-    ):
-        audit_report = _audit_mod.build_concise_report(audit_full)
-        if "cleanup_triage" in audit_full:
-            audit_report["cleanup_triage"] = audit_full["cleanup_triage"]
-    else:
-        audit_report = audit_full
-
-    parity_report = None
-    if parity_packet_path:
-        import cad_parity as _cp
-        if triptych_path is None:
-            triptych_path = os.path.join(os.path.dirname(os.path.abspath(parity_packet_path)), "parity_triptych.jpg")
-        parity_report = _call_with_supported_kwargs(
-            _cp.verify_cad_parity,
-            design,
-            parity_packet_path,
-            waived_regions=waived_regions,
-            approved_dropped_orphans=approved_dropped_orphans,
-            approved_material_changes=approved_material_changes,
-            allow_same_document=allow_same_document,
-            build_triptych_path=triptych_path,
-            tile_size=tile_size,
-            precollected=precollected,
-            hide_ui_glyphs=False,
-        )
-
-    resolved_triptych = (
-        (parity_report or {}).get("triptych_path")
-        or ((parity_report or {}).get("triptych") or {}).get("triptych_path")
-    )
-    if resolved_triptych and not os.path.exists(str(resolved_triptych)):
-        resolved_triptych = None
-
-    if section_plane is False:
-        eff_section = None
-    elif section_plane is not None:
-        eff_section = section_plane
-    else:
-        eff_section = auto_section_plane(design, up_axis=up_axis)
-    sheet_layout = "1x2" if parity_packet_path else "2x2"
-
-    with ThreadPoolExecutor(max_workers=2) as io_pool:
-        unlink_fut = io_pool.submit(_unlink_locked_tiles, str(resolved_triptych)) if resolved_triptych else None
-
-        sheet_out = _call_with_supported_kwargs(
-            capture_composite_sheet,
-            design,
-            sheet_path,
-            up_axis=up_axis,
-            tile_size=tile_size,
-            hide_occs=hide_occs,
-            section_plane=eff_section,
-            section_offset_mm=section_offset_mm,
-            section_flip=section_flip,
-            hide_ui_glyphs=False,
-            layout=sheet_layout,
-        )
-
-        fail_reasons = list(audit_report.get("fail_reasons", []))
-        if stress_result.get("status") == "FAIL":
-            fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
-        if sweep_result.get("status") == "FAIL":
-            fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
-        parity_failed_layers: List[str] = []
-        if parity_report is not None:
-            parity_failed_layers = list(
-                parity_report.get("failed_layers")
-                or [
-                    lname for lname, linfo in (parity_report.get("layers") or {}).items()
-                    if isinstance(linfo, dict) and linfo.get("status") != "PASS"
-                ]
-            )
-            if parity_report.get("verdict") != "PASS":
-                fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
-
-        verdict = "PASS" if not fail_reasons else "FAIL"
-        full_json_written: Optional[str] = json_path
-        full_payload = {
-            "verdict": verdict,
-            "elapsed_s": round(_time.perf_counter() - t0, 3),
-            "clean_fingerprint": audit_report.get("clean_fingerprint"),
-            "viewport_state": viewport_state,
-            "stress_test": stress_result,
-            "kinematic_sweep": sweep_result,
-            "audit": audit_full,
-            "parity": parity_report,
-            "artifacts": {
-                "composite_sheet_path": sheet_out,
-                "triptych_path": resolved_triptych,
-                "full_json_path": full_json_written,
-            },
-            "fail_reasons": fail_reasons,
-        }
-
-        write_fut = io_pool.submit(_write_signoff_json, json_path, full_payload)
-        try:
-            write_fut.result()
-        except Exception as exc:
-            full_json_written = None
-            full_payload["artifacts"]["full_json_path"] = None
-            full_payload.setdefault("warnings", []).append(f"Failed writing signoff JSON '{json_path}': {exc}")
-        if unlink_fut is not None:
-            try:
-                unlink_fut.result()
-            except Exception as exc:
-                full_payload.setdefault("warnings", []).append(f"Failed cleaning temp locked tiles: {exc}")
-
-    parity_layers_compact = None
-    if parity_report is not None:
-        raw_vdiff = parity_report.get("visual_diff") or parity_report.get("triptych")
-        if isinstance(raw_vdiff, dict) and "triptych_path" in raw_vdiff:
-            raw_vdiff = {k: v for k, v in raw_vdiff.items() if k != "triptych_path"}
-        parity_layers_compact = {
-            "verdict": parity_report.get("verdict"),
-            "clean_fingerprint": parity_report.get("clean_fingerprint"),
-            "failed_layers": parity_failed_layers,
-            "layer_statuses": {
-                k: (v.get("status") if isinstance(v, dict) else v)
-                for k, v in (parity_report.get("layers") or {}).items()
-            },
-            "waived_regions_count": len(waived_regions or []),
-            "visual_diff": raw_vdiff,
-        }
-
-    coax_inline = audit_report.get("coaxial_alignment")
-    if (
-        isinstance(coax_inline, dict)
-        and coax_inline.get("misaligned_count", 0) == 0
-        and ("aligned_count" in coax_inline or "misaligned_count" in coax_inline)
-    ):
-        coax_inline = {
-            "aligned_count": coax_inline.get("aligned_count", 0),
-            "misaligned_count": 0,
-        }
-
-    sweep_inline = sweep_result
-    if isinstance(sweep_result, dict) and sweep_result.get("status") == "PASS":
-        sweep_inline = {
-            "status": "PASS",
-            "joint": sweep_result.get("joint"),
-            "poses_deg": sweep_result.get("poses_deg", []),
-            "worst_clearance_mm": sweep_result.get("worst_clearance_mm"),
-        }
-
-    inline = {
-        "verdict": verdict,
-        "elapsed_s": full_payload["elapsed_s"],
-        "clean_fingerprint": full_payload["clean_fingerprint"],
-        "truncated": bool(audit_report.get("truncated", False)),
-        "timeline_hygiene_verdict": (
-            (audit_full.get("timeline_hygiene") or {}).get("verdict")
-            if isinstance(audit_full, dict) else None
-        ),
-        "fail_reasons": fail_reasons,
-        "stress_test": stress_result,
-        "kinematic_sweep": sweep_inline,
-        "audit_counts": audit_report.get("counts"),
-        "verified_hardware_fits_count": audit_report.get("verified_hardware_fits_count", 0),
-        "coaxial_alignment": coax_inline,
-        "custom_materials_mass": audit_report.get("custom_materials_mass", [])[:15],
-        "parity_summary": parity_layers_compact,
-        "artifacts": full_payload["artifacts"],
-    }
-
-    failures_list = audit_report.get("failures", [])
-    if failures_list or verdict != "PASS":
-        inline["failures"] = failures_list[:15]
-        inline["failures_total_count"] = audit_report.get("failures_total_count", len(failures_list))
-
-    clr_list = audit_report.get("clearance_checks", [])
-    if clr_list or verdict != "PASS":
-        inline["clearance_checks"] = clr_list[:20]
-        inline["clearance_checks_total_count"] = audit_report.get("clearance_checks_total_count", len(clr_list))
-
-    dfm_list = audit_report.get("dfm_findings", [])
-    if dfm_list or verdict != "PASS":
-        inline["dfm_findings"] = dfm_list[:10]
-        inline["dfm_findings_total_count"] = audit_report.get("dfm_findings_total_count", len(dfm_list))
-
-    susp_list = audit_report.get("suspicious_fit_candidates", [])
-    if susp_list or verdict != "PASS":
-        inline["suspicious_fit_candidates"] = susp_list[:8]
-
-    mat_mis_list = audit_report.get("brief_material_mismatches", [])
-    if mat_mis_list or verdict != "PASS":
-        inline["brief_material_mismatches"] = mat_mis_list
-
-    return inline
-
-
-def spec_from_digest(
-    digest_or_path,
-    *,
-    name: Optional[str] = None,
-    material: Optional[str] = None,
-    include_holes: bool = True,
-) -> dict:
-    """Build a ready-to-compile `compile_part()` spec skeleton directly from a `digest.json`."""
-    import cad_blueprint as _cb
-    return _cb.spec_from_digest(digest_or_path, name=name, material=material, include_holes=include_holes)
+from _sdk_signoff import (
+    capture_section_view,
+    _ensure_root_active,
+    _build_view_basis,
+    _snap_viewport,
+    set_clean_viewport_state,
+    capture_views,
+    capture_contact_sheet,
+    capture_composite_sheet,
+    auto_section_plane,
+    run_kinematic_sweep,
+    verify_and_capture,
+    verify_part_gate,
+    _precollect_signoff_solids,
+    _unlink_locked_tiles,
+    _write_signoff_json,
+    _build_parity_cache_key,
+    full_signoff_bundle,
+    snapshot_readonly_state,
+    assert_readonly_unchanged,
+)
 
 
 

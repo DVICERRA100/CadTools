@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
 import os
 import re
 import time
 from collections import OrderedDict, defaultdict
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from _cg_render import scan_rgba_diff_heatmap as _scan_rgba_diff_heatmap
 from cad_blueprint import (
     attribute_xor_defects_to_blueprint as _attribute_xor_defects,
-    build_compact_blueprint_digest as _build_compact_blueprint_digest,
     group_coaxial_hole_stacks as _group_coaxial_hole_stacks,
     join_part_interfaces as _join_part_interfaces,
 )
@@ -22,10 +21,14 @@ from _geom_math import (
     compute_clean_fingerprint_from_records as _compute_clean_fingerprint_from_records,
     is_cots_occ as _is_cots_occ,
     is_ref_or_placeholder as _is_ref_or_placeholder,
+    iter_timeline_leaves as _iter_timeline_leaves,
     matrix_pose_delta as _matrix_delta,
     restore_ui_glyphs as _restore_ui_glyphs,
     suppress_ui_glyphs as _suppress_ui_glyphs,
     walk_custom_occs as _walk_custom_occs,
+    v_cross as _v_cross,
+    v_dot as _v_dot,
+    v_norm as _v_norm,
 )
 
 try:
@@ -35,30 +38,6 @@ except Exception:
     adsk = None
 
 REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
-_SLUG_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
-_HAUSDORFF_SHELLS = tuple(
-    (
-        0.0 if r == 0 else (r - 1e-6) ** 2,
-        tuple(
-            (dx, dy, dz)
-            for dx in range(-r, r + 1)
-            for dy in range(-r, r + 1)
-            for dz in range(-r, r + 1)
-            if r == 0 or max(abs(dx), abs(dy), abs(dz)) == r
-        ),
-    )
-    for r in (0, 1, 2)
-)
-SURFACE_TYPE_NAMES = {
-    0: "Plane",
-    1: "Cylinder",
-    2: "Cone",
-    3: "Sphere",
-    4: "Torus",
-    5: "EllipticalCylinder",
-    6: "EllipticalCone",
-    7: "Nurbs",
-}
 
 _SMT_CACHE_MAX = 4
 _SMT_CACHE: "OrderedDict[Tuple[str, int, int], Tuple]" = OrderedDict()
@@ -94,379 +73,50 @@ def _load_smt_bodies_cached(tbm, smt_path: str) -> tuple:
     return bodies
 
 
-def compute_t_eff_mm(vol_mm3: float, area_mm2: float) -> float:
-    """Compute effective hydraulic thickness `2 * V / A` (mm) for an XOR residual lump."""
-    if vol_mm3 <= 0.0 or area_mm2 <= 1e-12:
-        return 0.0
-    return (2.0 * float(vol_mm3)) / float(area_mm2)
 
+from _parity_math import (
+    SURFACE_TYPE_NAMES,
+    _HAUSDORFF_SHELLS,
+    compute_t_eff_mm,
+    classify_xor_lump,
+    pair_shifted_defects,
+    is_defect_waived,
+    _bbox_iou_mm,
+    _bbox_containment_mm,
+    _matmul4,
+    _is_identity_matrix,
+    _apply_matrix_vec,
+    _transform_bbox_mm,
+    _bboxes_within_mm,
+    _apply_matrix_pt_mm,
+    bidirectional_point_hausdorff_mm,
+    _body_bbox_mm,
+    _lump_centroid_mm,
+    _lump_face_types,
+    classify_convergence_hint,
+)
 
-def classify_xor_lump(
-    vol_mm3: float,
-    area_mm2: float,
-    bbox_mm: Sequence[float],
-    kind: str,
-    face_types: Optional[Dict[str, int]] = None,
-) -> dict:
-    """Classify an XOR residual lump (`IGNORE`/`SLIVER_WARN`/`FAIL`) and infer defect category."""
-    dx = max(0.0, float(bbox_mm[3]) - float(bbox_mm[0]))
-    dy = max(0.0, float(bbox_mm[4]) - float(bbox_mm[1]))
-    dz = max(0.0, float(bbox_mm[5]) - float(bbox_mm[2]))
-    spans = sorted([dx, dy, dz])
-    max_span = spans[2]
-    t_eff = compute_t_eff_mm(vol_mm3, area_mm2)
-
-    if vol_mm3 < 1e-4 or (t_eff < 0.005 and max_span < 0.05):
-        severity = "IGNORE"
-    elif (t_eff >= 0.015 and vol_mm3 >= 0.05) or t_eff >= 0.05:
-        severity = "FAIL"
-    else:
-        # Thin sliver or tiny-volume transition band (t_eff < 0.015 or vol < 0.05 mm³)
-        severity = "SLIVER_WARN"
-
-    ft = face_types or {}
-    cyl_cnt = int(ft.get("Cylinder", 0))
-    tor_cnt = int(ft.get("Torus", 0))
-    pln_cnt = int(ft.get("Plane", 0))
-    nurbs_cnt = int(ft.get("Nurbs", 0))
-
-    if severity != "FAIL":
-        category = "sliver_noise"
-    elif (cyl_cnt >= 1 and pln_cnt <= 2 and spans[1] > 0 and (spans[0] / max(spans[1], 1e-6)) > 0.45 and t_eff >= 0.15):
-        category = "missing_hole_or_cutout" if kind == "EXTRA" else "extra_hole_or_missing_boss"
-    elif (cyl_cnt >= 1 or tor_cnt >= 1 or nurbs_cnt >= 1) and t_eff < 1.2:
-        category = "missing_or_wrong_fillet"
-    elif pln_cnt >= 3 and cyl_cnt == 0 and t_eff < 1.5 and (max_span > 2.5 * max(spans[0], 1e-6)):
-        category = "missing_or_wrong_chamfer"
-    elif pln_cnt >= 2 and spans[0] < 0.25 * max(max_span, 1e-6):
-        category = "shifted_planar_wall"
-    else:
-        category = "missing_material" if kind == "MISSING" else "extra_material"
-
-    return {
-        "kind": kind,
-        "severity": severity,
-        "category": category,
-        "volume_mm3": round(float(vol_mm3), 5),
-        "area_mm2": round(float(area_mm2), 4),
-        "t_eff_mm": round(t_eff, 5),
-        "spans_mm": [round(dx, 3), round(dy, 3), round(dz, 3)],
-        "bbox_mm": [round(float(v), 3) for v in bbox_mm],
-    }
-
-
-def pair_shifted_defects(defects: List[dict], vol_tol_ratio: float = 0.08) -> List[dict]:
-    """Pair equal-volume MISSING/EXTRA defects indicating a shifted feature and record `shifted_delta_mm`."""
-    missing = [d for d in defects if d.get("kind") == "MISSING" and d.get("severity") == "FAIL"]
-    extra = [d for d in defects if d.get("kind") == "EXTRA" and d.get("severity") == "FAIL"]
-    used_extra = set()
-    pairs = []
-    for m in missing:
-        mv = float(m.get("volume_mm3", 0.0))
-        mc = m.get("center_mm")
-        if mv <= 0.0 or not mc:
-            continue
-        best_j = None
-        best_dist = float("inf")
-        for j, e in enumerate(extra):
-            if j in used_extra:
-                continue
-            ev = float(e.get("volume_mm3", 0.0))
-            ec = e.get("center_mm")
-            if ev <= 0.0 or not ec:
-                continue
-            if abs(mv - ev) / max(mv, ev) > vol_tol_ratio:
-                continue
-            dist = math.sqrt(sum((ec[k] - mc[k]) ** 2 for k in range(3)))
-            if dist < best_dist:
-                best_dist = dist
-                best_j = j
-        if best_j is not None:
-            used_extra.add(best_j)
-            e = extra[best_j]
-            ec = e["center_mm"]
-            delta = [round(ec[k] - mc[k], 3) for k in range(3)]
-            m["paired_shift_delta_mm"] = delta
-            e["paired_shift_delta_mm"] = delta
-            m["category"] = "shifted_feature"
-            e["category"] = "shifted_feature"
-            pairs.append({
-                "from_mm": mc,
-                "to_mm": ec,
-                "delta_mm": delta,
-                "distance_mm": round(best_dist, 3),
-                "volume_mm3": round(0.5 * (mv + float(e["volume_mm3"])), 4),
-            })
-    return pairs
-
-
-def is_defect_waived(center_mm: Sequence[float], waived_regions: Optional[Sequence[dict]]) -> Optional[str]:
-    """Return waiver reason if `center_mm` lies inside a user-approved waiver sphere/box, else None."""
-    if not waived_regions or not center_mm:
-        return None
-    cx, cy, cz = float(center_mm[0]), float(center_mm[1]), float(center_mm[2])
-    for w in waived_regions:
-        if "center_mm" in w and "radius_mm" in w:
-            wc = w["center_mm"]
-            r = float(w["radius_mm"])
-            d = math.sqrt((cx - wc[0]) ** 2 + (cy - wc[1]) ** 2 + (cz - wc[2]) ** 2)
-            if d <= r + 1e-6:
-                return str(w.get("reason") or "approved_waiver")
-        elif "bbox_mm" in w and len(w["bbox_mm"]) == 6:
-            b = w["bbox_mm"]
-            if b[0] <= cx <= b[3] and b[1] <= cy <= b[4] and b[2] <= cz <= b[5]:
-                return str(w.get("reason") or "approved_waiver")
-    return None
-
-
-def _bbox_iou_mm(a: Sequence[float], b: Sequence[float]) -> float:
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    iz0 = max(float(a[2]), float(b[2]))
-    ix1 = min(float(a[3]), float(b[3]))
-    iy1 = min(float(a[4]), float(b[4]))
-    iz1 = min(float(a[5]), float(b[5]))
-    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0) * max(0.0, iz1 - iz0)
-    va = max(0.0, float(a[3]) - float(a[0])) * max(0.0, float(a[4]) - float(a[1])) * max(0.0, float(a[5]) - float(a[2]))
-    vb = max(0.0, float(b[3]) - float(b[0])) * max(0.0, float(b[4]) - float(b[1])) * max(0.0, float(b[5]) - float(b[2]))
-    union = va + vb - inter
-    return inter / union if union > 1e-12 else 0.0
-
-
-def _bbox_containment_mm(a: Sequence[float], b: Sequence[float]) -> float:
-    """Intersection volume divided by min(vol_a, vol_b) — catches small 1:N split tabs/brackets."""
-    ix0 = max(float(a[0]), float(b[0]))
-    iy0 = max(float(a[1]), float(b[1]))
-    iz0 = max(float(a[2]), float(b[2]))
-    ix1 = min(float(a[3]), float(b[3]))
-    iy1 = min(float(a[4]), float(b[4]))
-    iz1 = min(float(a[5]), float(b[5]))
-    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0) * max(0.0, iz1 - iz0)
-    va = max(0.0, float(a[3]) - float(a[0])) * max(0.0, float(a[4]) - float(a[1])) * max(0.0, float(a[5]) - float(a[2]))
-    vb = max(0.0, float(b[3]) - float(b[0])) * max(0.0, float(b[4]) - float(b[1])) * max(0.0, float(b[5]) - float(b[2]))
-    mn = min(va, vb)
-    return inter / mn if mn > 1e-12 else 0.0
-
-
-def _matmul4(a: Sequence[float], b: Sequence[float]) -> List[float]:
-    """Row-major 4x4 matrix multiplication `a @ b`."""
-    out = [0.0] * 16
-    for r in range(4):
-        ra = r * 4
-        for c in range(4):
-            out[ra + c] = (
-                float(a[ra]) * float(b[c])
-                + float(a[ra + 1]) * float(b[4 + c])
-                + float(a[ra + 2]) * float(b[8 + c])
-                + float(a[ra + 3]) * float(b[12 + c])
-            )
-    return out
-
-
-def _is_identity_matrix(mat4x4: Optional[Sequence[float]], tol: float = 1e-6) -> bool:
-    if not mat4x4 or len(mat4x4) != 16:
-        return True
-    ident = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
-    return all(abs(float(a) - float(b)) <= tol for a, b in zip(mat4x4, ident))
-
-
-def _apply_matrix_vec(vec: Sequence[float], mat4x4: Optional[Sequence[float]]) -> List[float]:
-    if not mat4x4 or len(mat4x4) != 16:
-        return [float(vec[0]), float(vec[1]), float(vec[2])]
-    vx, vy, vz = float(vec[0]), float(vec[1]), float(vec[2])
-    m = mat4x4
-    nx = m[0] * vx + m[1] * vy + m[2] * vz
-    ny = m[4] * vx + m[5] * vy + m[6] * vz
-    nz = m[8] * vx + m[9] * vy + m[10] * vz
-    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
-    return [nx / ln, ny / ln, nz / ln] if ln > 1e-12 else [nx, ny, nz]
-
-
-def _transform_bbox_mm(bb_mm: Sequence[float], mat4x4_cm: Optional[Sequence[float]]) -> List[float]:
-    if not mat4x4_cm or len(mat4x4_cm) != 16 or _is_identity_matrix(mat4x4_cm):
-        return [float(v) for v in bb_mm]
-    xs = (float(bb_mm[0]), float(bb_mm[3]))
-    ys = (float(bb_mm[1]), float(bb_mm[4]))
-    zs = (float(bb_mm[2]), float(bb_mm[5]))
-    pts = [_apply_matrix_pt_mm((x, y, z), mat4x4_cm) for x in xs for y in ys for z in zs]
-    return [
-        round(min(p[0] for p in pts), 4), round(min(p[1] for p in pts), 4), round(min(p[2] for p in pts), 4),
-        round(max(p[0] for p in pts), 4), round(max(p[1] for p in pts), 4), round(max(p[2] for p in pts), 4),
-    ]
-
-
-def _bboxes_within_mm(a: Sequence[float], b: Sequence[float], pad_mm: float = 1.0) -> bool:
-    return not (
-        a[3] + pad_mm < b[0] or b[3] + pad_mm < a[0]
-        or a[4] + pad_mm < b[1] or b[4] + pad_mm < a[1]
-        or a[5] + pad_mm < b[2] or b[5] + pad_mm < a[2]
-    )
-
-
-def _apply_matrix_pt_mm(pt_mm: Sequence[float], mat4x4_cm: Optional[Sequence[float]]) -> List[float]:
-    if not mat4x4_cm or len(mat4x4_cm) != 16:
-        return [float(pt_mm[0]), float(pt_mm[1]), float(pt_mm[2])]
-    x, y, z = float(pt_mm[0]) / 10.0, float(pt_mm[1]) / 10.0, float(pt_mm[2]) / 10.0
-    m = mat4x4_cm
-    nx = (m[0] * x + m[1] * y + m[2] * z + m[3]) * 10.0
-    ny = (m[4] * x + m[5] * y + m[6] * z + m[7]) * 10.0
-    nz = (m[8] * x + m[9] * y + m[10] * z + m[11]) * 10.0
-    return [nx, ny, nz]
-
-
-def bidirectional_point_hausdorff_mm(pts_a: Sequence[Sequence[float]], pts_b: Sequence[Sequence[float]]) -> float:
-    """Exact bidirectional Hausdorff distance (mm) between two 3D point sets."""
-    if not pts_a and not pts_b:
-        return 0.0
-    if not pts_a or not pts_b:
-        return float("inf")
-
-    floor = math.floor
-    shells = _HAUSDORFF_SHELLS
-    r2_unit_sq = shells[-1][0]
-
-    def _one_way(src, dst) -> float:
-        dst_t = [(q[0], q[1], q[2]) for q in dst]
-        n_dst = len(dst_t)
-        cell = 1.0
-        if n_dst >= 32:
-            xs = [q[0] for q in dst_t]
-            ys = [q[1] for q in dst_t]
-            zs = [q[2] for q in dst_t]
-            vol = max(max(xs) - min(xs), 1.0) * max(max(ys) - min(ys), 1.0) * max(max(zs) - min(zs), 1.0)
-            est = (vol / n_dst) ** (1.0 / 3.0)
-            if est > 1.5:
-                cell = est
-        grid = defaultdict(list)
-        if cell == 1.0:
-            for q in dst_t:
-                grid[(floor(q[0]), floor(q[1]), floor(q[2]))].append(q)
-        else:
-            inv_cell = 1.0 / cell
-            for q in dst_t:
-                grid[(floor(q[0] * inv_cell), floor(q[1] * inv_cell), floor(q[2] * inv_cell))].append(q)
-            if len(grid) * 16 < n_dst:
-                cell = 1.0
-                grid = defaultdict(list)
-                for q in dst_t:
-                    grid[(floor(q[0]), floor(q[1]), floor(q[2]))].append(q)
-
-        inv_cell = 1.0 / cell
-        cell_sq = cell * cell
-        r2_sq = r2_unit_sq * cell_sq
-        grid_get = grid.get
-        worst_sq = 0.0
-        unit_grid = cell == 1.0
-
-        for p in src:
-            p0, p1, p2 = p[0], p[1], p[2]
-            if unit_grid:
-                kx, ky, kz = floor(p0), floor(p1), floor(p2)
-            else:
-                kx, ky, kz = floor(p0 * inv_cell), floor(p1 * inv_cell), floor(p2 * inv_cell)
-            best_sq = float("inf")
-            found = False
-            pruned = False
-            for r_unit_sq, offsets in shells:
-                for dx, dy, dz in offsets:
-                    bucket = grid_get((kx + dx, ky + dy, kz + dz))
-                    if bucket:
-                        found = True
-                        for q0, q1, q2 in bucket:
-                            u = p0 - q0
-                            v = p1 - q1
-                            w = p2 - q2
-                            d2 = u * u + v * v + w * w
-                            if d2 < best_sq:
-                                best_sq = d2
-                                if best_sq <= worst_sq:
-                                    pruned = True
-                                    break
-                        if pruned:
-                            break
-                if pruned or (found and best_sq <= r_unit_sq * cell_sq):
-                    break
-            if pruned:
-                continue
-            if not found or best_sq > r2_sq:
-                for q0, q1, q2 in dst_t:
-                    u = p0 - q0
-                    v = p1 - q1
-                    w = p2 - q2
-                    d2 = u * u + v * v + w * w
-                    if d2 < best_sq:
-                        best_sq = d2
-                        if best_sq <= worst_sq:
-                            pruned = True
-                            break
-            if not pruned and best_sq > worst_sq:
-                worst_sq = best_sq
-        return math.sqrt(worst_sq)
-
-    if len(pts_a) + len(pts_b) >= 400:
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            fa = ex.submit(_one_way, pts_a, pts_b)
-            fb = ex.submit(_one_way, pts_b, pts_a)
-            return max(fa.result(), fb.result())
-    return max(_one_way(pts_a, pts_b), _one_way(pts_b, pts_a))
-
-
-def _body_bbox_mm(body, *, fast: bool = False) -> List[float]:
-    if fast:
-        bb = body.boundingBox
-    else:
-        try:
-            bb = body.preciseBoundingBox
-        except Exception:
-            bb = body.boundingBox
-    return [
-        round(bb.minPoint.x * 10.0, 4),
-        round(bb.minPoint.y * 10.0, 4),
-        round(bb.minPoint.z * 10.0, 4),
-        round(bb.maxPoint.x * 10.0, 4),
-        round(bb.maxPoint.y * 10.0, 4),
-        round(bb.maxPoint.z * 10.0, 4),
-    ]
-
-
-def _lump_centroid_mm(lump) -> List[float]:
-    """Compute area-weighted centroid of a transient XOR lump (NEVER calls getPhysicalProperties!)."""
-    w_sum = 0.0
-    cx = cy = cz = 0.0
-    faces = lump.faces
-    for fi in range(faces.count):
-        f = faces.item(fi)
-        a = float(getattr(f, "area", 0.0) or 0.0)
-        if a <= 1e-12:
-            continue
-        try:
-            c = f.centroid
-            cx += c.x * a
-            cy += c.y * a
-            cz += c.z * a
-            w_sum += a
-        except Exception:
-            pass
-    if w_sum > 1e-12:
-        return [round((cx / w_sum) * 10.0, 3), round((cy / w_sum) * 10.0, 3), round((cz / w_sum) * 10.0, 3)]
-    bb = lump.boundingBox
-    return [
-        round(0.5 * (bb.minPoint.x + bb.maxPoint.x) * 10.0, 3),
-        round(0.5 * (bb.minPoint.y + bb.maxPoint.y) * 10.0, 3),
-        round(0.5 * (bb.minPoint.z + bb.maxPoint.z) * 10.0, 3),
-    ]
-
-
-def _lump_face_types(lump) -> Dict[str, int]:
-    counts = defaultdict(int)
-    faces = lump.faces
-    for fi in range(faces.count):
-        try:
-            st = int(faces.item(fi).geometry.surfaceType)
-            counts[SURFACE_TYPE_NAMES.get(st, str(st))] += 1
-        except Exception:
-            counts["Unknown"] += 1
-    return dict(counts)
+from _parity_triptych import (
+    _SLUG_NON_ALNUM_RE,
+    _ortho_view_basis,
+    compute_shared_bbox_cm,
+    _project_point_to_ortho_tile,
+    compose_parity_triptych,
+    _slugify_part_name,
+    _select_adaptive_slice_coords,
+    _snap_canonical_axis,
+    detect_principal_frame,
+    classify_sloped_plane_angle,
+    _sample_edge_points_mm,
+    _json_compact_bytes,
+    _blueprint_digest_path,
+    _packet_base_dir,
+    _part_blueprint_paths,
+    _sample_endpoints,
+    summarize_part_blueprint,
+    _resolve_blueprint_target,
+    _write_blueprint_and_digest,
+)
 
 
 def _body_tier1_signature(body) -> dict:
@@ -502,6 +152,7 @@ def _body_tier1_signature(body) -> dict:
                     cylinders.append({
                         "diameter_mm": round(cyl.radius * 20.0, 3),
                         "is_hole": is_concave,
+                        "origin_mm": [round(orig.x * 10.0, 3), round(orig.y * 10.0, 3), round(orig.z * 10.0, 3)],
                         "center_mm": [round(c.x * 10.0, 3), round(c.y * 10.0, 3), round(c.z * 10.0, 3)],
                         "axis": [round(ax.x, 4), round(ax.y, 4), round(ax.z, 4)],
                         "area_mm2": round(a_mm2, 3),
@@ -1179,46 +830,6 @@ def _detect_special_features(design) -> dict:
     return out
 
 
-def _ortho_view_basis(view_name: str, up_axis: Sequence[float]) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
-    """Return `(dir_unit, up_unit)` for deterministic orthographic views (`dir_unit`: target -> eye)."""
-    ux, uy, uz = float(up_axis[0]), float(up_axis[1]), float(up_axis[2])
-    y_up = abs(uy) > abs(uz)
-    if y_up:
-        table = {
-            "iso": ((1.0, 0.75, 1.0), (0.0, 1.0, 0.0)),
-            "front": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
-            "top": ((0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
-            "right": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-            "iso_rear_bottom": ((-1.0, -0.65, -1.0), (0.0, 1.0, 0.0)),
-        }
-    else:
-        table = {
-            "iso": ((1.0, -1.0, 0.75), (0.0, 0.0, 1.0)),
-            "front": ((0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
-            "top": ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
-            "right": ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
-            "iso_rear_bottom": ((-1.0, 1.0, -0.65), (0.0, 0.0, 1.0)),
-        }
-    d_raw, u_raw = table.get(view_name, table["iso"])
-    dl = math.sqrt(sum(v * v for v in d_raw))
-    ul = math.sqrt(sum(v * v for v in u_raw))
-    return (tuple(v / dl for v in d_raw), tuple(v / ul for v in u_raw))
-
-
-def compute_shared_bbox_cm(records_or_bboxes_mm: Sequence) -> List[float]:
-    """Compute union bounding box in cm `[minx, miny, minz, maxx, maxy, maxz]` from mm bbox lists or records."""
-    mn = [float("inf")] * 3
-    mx = [float("-inf")] * 3
-    for item in records_or_bboxes_mm:
-        bb = item["bbox_mm"] if isinstance(item, dict) else item
-        if not bb or len(bb) != 6:
-            continue
-        for k in range(3):
-            mn[k] = min(mn[k], float(bb[k]) / 10.0)
-            mx[k] = max(mx[k], float(bb[k + 3]) / 10.0)
-    if mn[0] == float("inf"):
-        return [-5.0, -5.0, -5.0, 5.0, 5.0, 5.0]
-    return [round(v, 6) for v in (mn + mx)]
 
 
 def _inspect_ui_glyph_state(design) -> dict:
@@ -1258,37 +869,23 @@ def _inspect_ui_glyph_state(design) -> dict:
 
     _scan_comp(root)
     seen_comp_ids = {getattr(root, "id", id(root))}
-    if getattr(root, "occurrences", None) is not None:
-        for occ in _walk_custom_occs(root):
-            if not getattr(occ, "isVisible", True):
-                continue
-            comp = occ.component
-            cid = getattr(comp, "id", id(comp))
-            if cid in seen_comp_ids:
-                continue
-            seen_comp_ids.add(cid)
-            _scan_comp(comp)
-    elif getattr(root, "allOccurrences", None) is not None:
-        for i in range(root.allOccurrences.count):
-            occ = root.allOccurrences.item(i)
-            if _is_cots_occ(occ) or not occ.isVisible:
-                continue
-            comp = occ.component
-            cid = getattr(comp, "id", id(comp))
-            if cid in seen_comp_ids:
-                continue
+    occs_iter = _walk_custom_occs(root) if getattr(root, "occurrences", None) is not None else (
+        o for o in _iter_fusion_coll(getattr(root, "allOccurrences", None)) if not _is_cots_occ(o)
+    )
+    for occ in occs_iter:
+        if not getattr(occ, "isVisible", True):
+            continue
+        comp = occ.component
+        cid = getattr(comp, "id", id(comp))
+        if cid not in seen_comp_ids:
             seen_comp_ids.add(cid)
             _scan_comp(comp)
 
     any_glyphs = bool(joints_vis or origin_vis or construction_vis or sketches_vis)
     return {
-        "glyph_free": not any_glyphs,
-        "joints_visible": joints_vis,
-        "origin_visible": origin_vis,
-        "construction_visible": construction_vis,
-        "sketches_visible": sketches_vis,
-        "visible_sketches_sample": visible_sketches,
-        "visible_planes_sample": visible_planes,
+        "glyph_free": not any_glyphs, "joints_visible": joints_vis, "origin_visible": origin_vis,
+        "construction_visible": construction_vis, "sketches_visible": sketches_vis,
+        "visible_sketches_sample": visible_sketches, "visible_planes_sample": visible_planes,
     }
 
 
@@ -1320,13 +917,13 @@ def capture_locked_ortho_views(
     dist = max(diag * 2.5, 10.0)
     extents = max(diag * 1.15, 2.0)
 
-    restore_glyphs = _try_temporarily_hide_ui_glyphs(design) if hide_ui_glyphs else None
-    if glyph_report is not None:
-        glyph_report.update(_inspect_ui_glyph_state(design))
-        glyph_report["temporarily_hidden"] = restore_glyphs is not None
-
+    restore_glyphs = None
     out_paths = []
     try:
+        restore_glyphs = _try_temporarily_hide_ui_glyphs(design) if hide_ui_glyphs else None
+        if glyph_report is not None:
+            glyph_report.update(_inspect_ui_glyph_state(design))
+            glyph_report["temporarily_hidden"] = restore_glyphs is not None
         for vname in views:
             d_vec, u_vec = _ortho_view_basis(vname, up_axis)
             cam = vp.camera
@@ -1347,546 +944,17 @@ def capture_locked_ortho_views(
             vp.saveAsImageFileWithOptions(opts)
             out_paths.append(p)
     finally:
-        vp.camera = orig_cam
-        if restore_glyphs:
-            for obj, attr, prev in reversed(restore_glyphs):
-                try:
-                    setattr(obj, attr, prev)
-                except Exception:
-                    pass
+        try:
+            vp.camera = orig_cam
+        except Exception:
+            pass
+        try:
+            _restore_ui_glyphs(restore_glyphs)
+        except Exception:
+            pass
     return out_paths
 
 
-def _project_point_to_ortho_tile(
-    pt_mm: Sequence[float],
-    shared_bbox_cm: Sequence[float],
-    view_name: str,
-    up_axis: Sequence[float],
-    tile_size: int,
-) -> Optional[Tuple[float, float]]:
-    """Project a 3D world point (mm) into `(px, py)` pixel coordinates inside a locked orthographic tile."""
-    b = [float(v) for v in shared_bbox_cm]
-    cx, cy, cz = 0.5 * (b[0] + b[3]), 0.5 * (b[1] + b[4]), 0.5 * (b[2] + b[5])
-    dx, dy, dz = max(1e-3, b[3] - b[0]), max(1e-3, b[4] - b[1]), max(1e-3, b[5] - b[2])
-    extents = max(math.sqrt(dx * dx + dy * dy + dz * dz) * 1.15, 2.0)
-
-    d_vec, u_raw = _ortho_view_basis(view_name, up_axis)
-    # Right vector = cross(up, dir) -> normalized; true_up = cross(dir, right)
-    rx = u_raw[1] * d_vec[2] - u_raw[2] * d_vec[1]
-    ry = u_raw[2] * d_vec[0] - u_raw[0] * d_vec[2]
-    rz = u_raw[0] * d_vec[1] - u_raw[1] * d_vec[0]
-    rl = math.sqrt(rx * rx + ry * ry + rz * rz)
-    if rl < 1e-9:
-        return None
-    rx, ry, rz = rx / rl, ry / rl, rz / rl
-    ux = d_vec[1] * rz - d_vec[2] * ry
-    uy = d_vec[2] * rx - d_vec[0] * rz
-    uz = d_vec[0] * ry - d_vec[1] * rx
-
-    px_cm, py_cm, pz_cm = float(pt_mm[0]) / 10.0 - cx, float(pt_mm[1]) / 10.0 - cy, float(pt_mm[2]) / 10.0 - cz
-    u_cam = px_cm * rx + py_cm * ry + pz_cm * rz
-    v_cam = px_cm * ux + py_cm * uy + pz_cm * uz
-
-    # CoreGraphics bitmap y=0 is bottom; Fusion ortho viewExtents spans full height/width for square tiles
-    half = 0.5 * extents
-    x_px = (0.5 + u_cam / (2.0 * half)) * tile_size
-    y_px = (0.5 + v_cam / (2.0 * half)) * tile_size
-    if -20 <= x_px <= tile_size + 20 and -20 <= y_px <= tile_size + 20:
-        return (x_px, y_px)
-    return None
-
-
-def compose_parity_triptych(
-    dirty_tiles: Sequence[str],
-    clean_tiles: Sequence[str],
-    out_path: str,
-    xor_defects_mm: Optional[Sequence[dict]] = None,
-    shared_bbox_cm: Optional[Sequence[float]] = None,
-    up_axis: Sequence[float] = (0.0, 1.0, 0.0),
-    views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
-    diff_threshold: int = 24,
-    gain: float = 8.0,
-    tile_size: Optional[int] = None,
-) -> dict:
-    """Compose macOS CoreGraphics 3xN Dirty/Clean/Diff-Heatmap parity triptych with optional XOR crosshairs."""
-    import cad_sdk as _sdk
-
-    t0 = time.perf_counter()
-    cg_pack = _sdk._load_macos_cg()
-    if not cg_pack:
-        return {"triptych_path": None, "error": "macOS CoreGraphics unavailable", "views": []}
-
-    ctypes, cf, cg, iio, CGPoint, CGSize, CGRect, uti_jpg, uti_png, qual_key, key_cbs, val_cbs = cg_pack
-    n = min(len(dirty_tiles), len(clean_tiles))
-    if n == 0:
-        return {"triptych_path": None, "error": "no tiles provided", "views": []}
-
-    def _load_cgimage(path: str):
-        pb = os.fsencode(path)
-        url = cf.CFURLCreateFromFileSystemRepresentation(None, pb, len(pb), False)
-        if not url:
-            return None
-        try:
-            src = iio.CGImageSourceCreateWithURL(url, None)
-            if not src:
-                return None
-            try:
-                return iio.CGImageSourceCreateImageAtIndex(src, 0, None)
-            finally:
-                cf.CFRelease(src)
-        finally:
-            cf.CFRelease(url)
-
-    d_imgs = [_load_cgimage(p) for p in dirty_tiles[:n]]
-    c_imgs = [_load_cgimage(p) for p in clean_tiles[:n]]
-    if any(x is None for x in d_imgs) or any(x is None for x in c_imgs):
-        for x in d_imgs + c_imgs:
-            if x:
-                cg.CGImageRelease(x)
-        return {"triptych_path": None, "error": "failed to load one or more PNG tiles", "views": []}
-
-    if tile_size is not None:
-        tile_w = int(tile_size)
-        tile_h = int(tile_size)
-    else:
-        tile_w = min(int(cg.CGImageGetWidth(d_imgs[0])), int(cg.CGImageGetWidth(c_imgs[0])))
-        tile_h = min(int(cg.CGImageGetHeight(d_imgs[0])), int(cg.CGImageGetHeight(c_imgs[0])))
-    pad = 4
-    total_w = n * tile_w + (n + 1) * pad
-    total_h = 3 * tile_h + 4 * pad
-    cs = cg.CGColorSpaceCreateDeviceRGB()
-    kCGImageAlphaPremultipliedLast = 1
-    kCGBlendModeNormal = 0
-    kCGBlendModeDifference = 10
-
-    view_metrics = []
-    out_img = None
-    ctx = None
-    diff_ctx = None
-    out_url = None
-    dest = None
-    props = None
-    q_num = None
-    try:
-        if not cs:
-            return {"triptych_path": None, "error": "CGColorSpaceCreateDeviceRGB returned NULL", "views": []}
-        ctx = cg.CGBitmapContextCreate(None, total_w, total_h, 8, total_w * 4, cs, kCGImageAlphaPremultipliedLast)
-        if not ctx:
-            return {"triptych_path": None, "error": "CGBitmapContextCreate(master) returned NULL", "views": []}
-        cg.CGContextSetRGBFillColor(ctx, 0.10, 0.11, 0.13, 1.0)
-        cg.CGContextFillRect(ctx, CGRect(CGPoint(0, 0), CGSize(total_w, total_h)))
-
-        diff_stride = tile_w * 4
-        diff_bytes = tile_h * diff_stride
-        diff_ctx = cg.CGBitmapContextCreate(None, tile_w, tile_h, 8, diff_stride, cs, kCGImageAlphaPremultipliedLast)
-        if not diff_ctx:
-            return {"triptych_path": None, "error": "CGBitmapContextCreate(scratch) returned NULL", "views": []}
-
-        # Phase A (main thread, CoreGraphics): draw Dirty & Clean tiles and compute raw difference buffers
-        tile_rect = CGRect(CGPoint(0, 0), CGSize(tile_w, tile_h))
-        y_dirty = total_h - pad - tile_h
-        y_clean = total_h - 2 * pad - 2 * tile_h
-        y_diff = pad
-        raw_list = []
-        heat_bufs = [(ctypes.c_ubyte * diff_bytes)() for _ in range(n)]
-        for col in range(n):
-            x0 = pad + col * (tile_w + pad)
-            cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_dirty), CGSize(tile_w, tile_h)), d_imgs[col])
-            cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_clean), CGSize(tile_w, tile_h)), c_imgs[col])
-
-            cg.CGContextSetBlendMode(diff_ctx, kCGBlendModeNormal)
-            cg.CGContextSetRGBFillColor(diff_ctx, 0.0, 0.0, 0.0, 1.0)
-            cg.CGContextFillRect(diff_ctx, tile_rect)
-            cg.CGContextDrawImage(diff_ctx, tile_rect, d_imgs[col])
-            cg.CGContextSetBlendMode(diff_ctx, kCGBlendModeDifference)
-            cg.CGContextDrawImage(diff_ctx, tile_rect, c_imgs[col])
-
-            raw_ptr = cg.CGBitmapContextGetData(diff_ctx)
-            if not raw_ptr:
-                return {"triptych_path": None, "error": "CGBitmapContextGetData returned NULL", "views": []}
-            raw_list.append(ctypes.string_at(raw_ptr, diff_bytes))
-
-        # Phase B (parallel when n > 1): scan raw difference buffers into per-tile heatmaps
-        def _scan_tile(col_idx: int):
-            _, r_px, c_px, m_ch = _scan_rgba_diff_heatmap(
-                raw_list[col_idx], tile_w, tile_h, diff_threshold=diff_threshold, gain=gain, out_buf=heat_bufs[col_idx]
-            )
-            return (r_px, c_px, m_ch)
-
-        if n > 1:
-            with ThreadPoolExecutor(max_workers=min(4, n)) as ex:
-                scan_results = list(ex.map(_scan_tile, range(n)))
-        else:
-            scan_results = [_scan_tile(0)]
-
-        # Phase C (main thread, CoreGraphics): draw heatmaps, project red XOR crosshairs, and encode output
-        n_px = tile_w * tile_h
-        for col in range(n):
-            x0 = pad + col * (tile_w + pad)
-            raw_diff_px, cluster_diff_px, max_ch = scan_results[col]
-            h_ctx = cg.CGBitmapContextCreate(heat_bufs[col], tile_w, tile_h, 8, diff_stride, cs, kCGImageAlphaPremultipliedLast)
-            if not h_ctx:
-                return {"triptych_path": None, "error": "CGBitmapContextCreate(scratch) returned NULL", "views": []}
-            h_img = None
-            try:
-                h_img = cg.CGBitmapContextCreateImage(h_ctx)
-                if not h_img:
-                    return {"triptych_path": None, "error": "CGBitmapContextCreateImage(heat) returned NULL", "views": []}
-                cg.CGContextDrawImage(ctx, CGRect(CGPoint(x0, y_diff), CGSize(tile_w, tile_h)), h_img)
-            finally:
-                if h_img:
-                    cg.CGImageRelease(h_img)
-                cg.CGContextRelease(h_ctx)
-
-            vname = views[col] if col < len(views) else f"view_{col}"
-            if xor_defects_mm and shared_bbox_cm:
-                cg.CGContextSetRGBStrokeColor(ctx, 1.0, 0.15, 0.15, 1.0)
-                cg.CGContextSetLineWidth(ctx, 2.0)
-                for df in xor_defects_mm:
-                    if df.get("severity") != "FAIL" or df.get("waived"):
-                        continue
-                    ctr = df.get("center_mm")
-                    if not ctr:
-                        continue
-                    proj = _project_point_to_ortho_tile(ctr, shared_bbox_cm, vname, up_axis, tile_w)
-                    if proj is not None:
-                        px, py = x0 + proj[0], y_diff + proj[1]
-                        r = 10.0
-                        cg.CGContextStrokeEllipseInRect(ctx, CGRect(CGPoint(px - r, py - r), CGSize(2 * r, 2 * r)))
-                        cg.CGContextMoveToPoint(ctx, px - r - 4, py)
-                        cg.CGContextAddLineToPoint(ctx, px + r + 4, py)
-                        cg.CGContextMoveToPoint(ctx, px, py - r - 4)
-                        cg.CGContextAddLineToPoint(ctx, px, py + r + 4)
-                        cg.CGContextStrokePath(ctx)
-
-            view_metrics.append({
-                "view": vname,
-                "raw_diff_px": raw_diff_px,
-                "cluster_diff_px": cluster_diff_px,
-                "cluster_diff_pct": round((cluster_diff_px / max(1, n_px)) * 100.0, 4),
-                "max_channel_diff": max_ch,
-            })
-
-        out_img = cg.CGBitmapContextCreateImage(ctx)
-        if not out_img:
-            return {"triptych_path": None, "error": "CGBitmapContextCreateImage(out) returned NULL", "views": []}
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        except OSError as exc:
-            return {"triptych_path": None, "error": f"Cannot create output dir: {exc}", "views": []}
-        out_b = os.fsencode(out_path)
-        out_url = cf.CFURLCreateFromFileSystemRepresentation(None, out_b, len(out_b), False)
-        if not out_url:
-            return {"triptych_path": None, "error": "CFURLCreateFromFileSystemRepresentation returned NULL", "views": []}
-        is_png = out_path.lower().endswith(".png")
-        dest = iio.CGImageDestinationCreateWithURL(out_url, uti_png if is_png else uti_jpg, 1, None)
-        if not dest:
-            return {"triptych_path": None, "error": f"CGImageDestinationCreateWithURL failed for '{out_path}'", "views": []}
-        if not is_png:
-            q_val = ctypes.c_double(0.88)
-            q_num = cf.CFNumberCreate(None, 13, ctypes.byref(q_val))
-            if q_num:
-                k_arr = (ctypes.c_void_p * 1)(qual_key)
-                v_arr = (ctypes.c_void_p * 1)(q_num)
-                props = cf.CFDictionaryCreate(None, k_arr, v_arr, 1, key_cbs, val_cbs)
-        iio.CGImageDestinationAddImage(dest, out_img, props)
-        ok_fin = bool(iio.CGImageDestinationFinalize(dest))
-        if not ok_fin:
-            return {"triptych_path": None, "error": f"CGImageDestinationFinalize failed for '{out_path}'", "views": []}
-    finally:
-        if props:
-            cf.CFRelease(props)
-        if q_num:
-            cf.CFRelease(q_num)
-        if dest:
-            cf.CFRelease(dest)
-        if out_url:
-            cf.CFRelease(out_url)
-        if out_img:
-            cg.CGImageRelease(out_img)
-        if diff_ctx:
-            cg.CGContextRelease(diff_ctx)
-        if ctx:
-            cg.CGContextRelease(ctx)
-        if cs:
-            cg.CGColorSpaceRelease(cs)
-        for x in d_imgs + c_imgs:
-            if x:
-                cg.CGImageRelease(x)
-
-    return {
-        "triptych_path": out_path,
-        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-        "views": view_metrics,
-        "total_cluster_diff_px": sum(v["cluster_diff_px"] for v in view_metrics),
-    }
-
-
-def _slugify_part_name(name: str) -> str:
-    slug = _SLUG_NON_ALNUM_RE.sub("_", str(name or "part")).strip("_").lower()
-    return slug[:64] or "part"
-
-
-def _extract_channel_a_recipe(design) -> Dict[str, dict]:
-    """Walk custom components' parametric feature recipes without B-Rep Booleans."""
-    recipes: Dict[str, dict] = {}
-    root = design.rootComponent
-
-    def _walk_comp(comp):
-        cname = comp.name
-        if cname in recipes:
-            return
-        feats = comp.features
-        counts: Dict[str, int] = defaultdict(int)
-        chamfer_mm: List[float] = []
-        fillet_mm: List[float] = []
-        taper_degs: List[float] = []
-        shell_mm: List[float] = []
-        for fi in range(feats.count):
-            ft = feats.item(fi)
-            otype = type(ft).__name__
-            counts[otype] += 1
-            try:
-                if otype == "ChamferFeature" and hasattr(ft, "chamferEdgeSets"):
-                    for si in range(ft.chamferEdgeSets.count):
-                        es = ft.chamferEdgeSets.item(si)
-                        if hasattr(es, "distance") and es.distance:
-                            chamfer_mm.append(round(float(es.distance.value) * 10.0, 3))
-                elif otype == "FilletFeature" and hasattr(ft, "edgeSets"):
-                    for si in range(ft.edgeSets.count):
-                        es = ft.edgeSets.item(si)
-                        if hasattr(es, "radius") and es.radius:
-                            fillet_mm.append(round(float(es.radius.value) * 10.0, 3))
-                elif otype == "ExtrudeFeature" and hasattr(ft, "taperAngleOne") and ft.taperAngleOne:
-                    ang = round(math.degrees(float(ft.taperAngleOne.value)), 2)
-                    if abs(ang) >= 0.1:
-                        taper_degs.append(ang)
-                elif otype == "ShellFeature" and hasattr(ft, "insideThickness") and ft.insideThickness:
-                    th = round(float(ft.insideThickness.value) * 10.0, 3)
-                    if th > 0.0:
-                        shell_mm.append(th)
-            except Exception:
-                pass
-        if counts or comp.sketches.count > 0:
-            recipes[cname] = {
-                "sketch_count": int(comp.sketches.count),
-                "feature_counts": dict(sorted(counts.items())),
-                "chamfer_distances_mm": sorted(set(chamfer_mm))[:12],
-                "fillet_radii_mm": sorted(set(fillet_mm))[:12],
-                "extrude_taper_degs": sorted(set(taper_degs))[:8],
-                "shell_thicknesses_mm": sorted(set(shell_mm))[:6],
-            }
-
-    _walk_comp(root)
-    if getattr(root, "occurrences", None) is not None:
-        for occ in _walk_custom_occs(root):
-            if not getattr(occ, "isVisible", True):
-                continue
-            _walk_comp(occ.component)
-    elif getattr(root, "allOccurrences", None) is not None:
-        for i in range(root.allOccurrences.count):
-            occ = root.allOccurrences.item(i)
-            if _is_cots_occ(occ) or not occ.isVisible:
-                continue
-            _walk_comp(occ.component)
-    return recipes
-
-
-def _select_adaptive_slice_coords(
-    plane_coords_mm: Sequence[float],
-    min_gap_mm: float = 0.4,
-    merge_tol_mm: float = 0.15,
-    max_slices: int = 8,
-) -> List[Tuple[float, float]]:
-    """Merge nearby planar elevations and select up to `max_slices` thickest inter-plane `(coord_mm, gap_mm)` stations."""
-    if not plane_coords_mm:
-        return []
-    vals = sorted(float(v) for v in plane_coords_mm)
-    merged = [vals[0]]
-    for v in vals[1:]:
-        if abs(v - merged[-1]) <= merge_tol_mm:
-            merged[-1] = 0.5 * (merged[-1] + v)
-        else:
-            merged.append(v)
-    slabs = []
-    for i in range(len(merged) - 1):
-        gap = merged[i + 1] - merged[i]
-        if gap >= min_gap_mm:
-            slabs.append((round(gap, 4), round(0.5 * (merged[i] + merged[i + 1]), 3)))
-    if len(slabs) > max_slices:
-        slabs.sort(key=lambda t: -t[0])
-        slabs = slabs[:max_slices]
-    slabs.sort(key=lambda t: t[1])
-    return [(coord, gap) for gap, coord in slabs]
-
-
-def _v_dot(a: Sequence[float], b: Sequence[float]) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _v_cross(a: Sequence[float], b: Sequence[float]) -> Tuple[float, float, float]:
-    return (
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    )
-
-
-def _v_norm(v: Sequence[float]) -> Tuple[float, float, float]:
-    ln = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
-    if ln < 1e-12:
-        return (0.0, 0.0, 1.0)
-    return (v[0] / ln, v[1] / ln, v[2] / ln)
-
-
-def _snap_canonical_axis(v: Sequence[float], tol_deg: float = 0.1) -> Tuple[Tuple[float, float, float], Optional[str]]:
-    """Snap unit vector `v` to canonical X/Y/Z if within `tol_deg` (default 0.1 deg), canonicalizing sign positive."""
-    u = _v_norm(v)
-    # Canonicalize sign so largest magnitude component is positive
-    dom = max(range(3), key=lambda k: abs(u[k]))
-    if u[dom] < 0.0:
-        u = (-u[0], -u[1], -u[2])
-    cos_thr = math.cos(math.radians(tol_deg))
-    canon = (((1.0, 0.0, 0.0), "X"), ((0.0, 1.0, 0.0), "Y"), ((0.0, 0.0, 1.0), "Z"))
-    for cvec, label in canon:
-        if abs(_v_dot(u, cvec)) >= cos_thr:
-            return cvec, label
-    return (round(u[0], 6), round(u[1], 6), round(u[2], 6)), None
-
-
-def detect_principal_frame(
-    weighted_directions: Sequence[Tuple[Sequence[float], float]],
-    bbox_mm: Optional[Sequence[float]] = None,
-    cluster_tol_deg: float = 5.0,
-    snap_tol_deg: float = 0.1,
-) -> dict:
-    """Cluster weighted face normals/axes into a right-handed orthonormal setup frame `(u1, u2, u3)`."""
-    cos_cluster = math.cos(math.radians(cluster_tol_deg))
-    clusters = []  # list of [sum_vec, total_weight, unit_dir]
-
-    for vec, weight in weighted_directions:
-        w = float(weight)
-        if w <= 1e-6:
-            continue
-        u = _v_norm(vec)
-        best_ci = None
-        best_dot = -1.0
-        for ci, (_, _, cu) in enumerate(clusters):
-            d = abs(_v_dot(u, cu))
-            if d >= cos_cluster and d > best_dot:
-                best_dot = d
-                best_ci = ci
-        if best_ci is None:
-            clusters.append([[u[0] * w, u[1] * w, u[2] * w], w, u])
-        else:
-            sv, tw, cu = clusters[best_ci]
-            sign = 1.0 if _v_dot(u, cu) >= 0.0 else -1.0
-            sv[0] += sign * u[0] * w
-            sv[1] += sign * u[1] * w
-            sv[2] += sign * u[2] * w
-            tw += w
-            clusters[best_ci] = [sv, tw, _v_norm(sv)]
-
-    clusters.sort(key=lambda c: -c[1])
-
-    if clusters:
-        u3_raw = clusters[0][2]
-        u3, p_label = _snap_canonical_axis(u3_raw, tol_deg=snap_tol_deg)
-    else:
-        if bbox_mm and len(bbox_mm) == 6:
-            spans = [bbox_mm[3] - bbox_mm[0], bbox_mm[4] - bbox_mm[1], bbox_mm[5] - bbox_mm[2]]
-            ax = min(range(3), key=lambda k: spans[k])
-        else:
-            ax = 1
-        u3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))[ax]
-        p_label = ("X", "Y", "Z")[ax]
-
-    # Secondary axis u1 orthogonal to u3
-    u1 = None
-    s_label = None
-    for _, _, cu in clusters[1:]:
-        dot = _v_dot(cu, u3)
-        proj = (cu[0] - dot * u3[0], cu[1] - dot * u3[1], cu[2] - dot * u3[2])
-        plen = math.sqrt(proj[0] ** 2 + proj[1] ** 2 + proj[2] ** 2)
-        if plen >= 0.25:
-            cand, lbl = _snap_canonical_axis(proj, tol_deg=snap_tol_deg)
-            # Re-orthogonalize after snap if u3 is non-canonical
-            if abs(_v_dot(cand, u3)) < 1e-4:
-                u1, s_label = cand, lbl
-            else:
-                u1 = _v_norm(proj)
-                s_label = None
-            break
-
-    if u1 is None:
-        # Fallback: canonical world axis most orthogonal to u3
-        canon = (((1.0, 0.0, 0.0), "X"), ((0.0, 1.0, 0.0), "Y"), ((0.0, 0.0, 1.0), "Z"))
-        cvec, clbl = min(canon, key=lambda c: abs(_v_dot(c[0], u3)))
-        dot = _v_dot(cvec, u3)
-        proj = (cvec[0] - dot * u3[0], cvec[1] - dot * u3[1], cvec[2] - dot * u3[2])
-        u1, s_label = _snap_canonical_axis(proj, tol_deg=snap_tol_deg)
-        if abs(_v_dot(u1, u3)) >= 1e-4:
-            u1 = _v_norm(proj)
-            s_label = None
-
-    u2 = _v_norm(_v_cross(u3, u1))
-    # Re-project u1 = u2 x u3 so (u1, u2, u3) is strictly right-handed orthonormal
-    u1 = _v_norm(_v_cross(u2, u3))
-    _, s_label = _snap_canonical_axis(u1, tol_deg=snap_tol_deg)
-
-    return {
-        "u1": [round(x, 6) for x in u1],
-        "u2": [round(x, 6) for x in u2],
-        "u3": [round(x, 6) for x in u3],
-        "primary_axis": p_label or "CUSTOM",
-        "secondary_axis": s_label or "CUSTOM",
-        "cluster_count": len(clusters),
-    }
-
-
-def classify_sloped_plane_angle(normal_xyz: Sequence[float], primary_axis_vec: Sequence[float]) -> Optional[dict]:
-    """Classify a sloped plane normal against `primary_axis_vec` into draft_wall, chamfer_or_ramp_45, or angled_plane."""
-    if isinstance(primary_axis_vec, int):
-        pvec = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))[primary_axis_vec]
-    else:
-        pvec = _v_norm(primary_axis_vec)
-    nx, ny, nz = float(normal_xyz[0]), float(normal_xyz[1]), float(normal_xyz[2])
-    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if ln < 1e-9:
-        return None
-    np_abs = abs((nx * pvec[0] + ny * pvec[1] + nz * pvec[2]) / ln)
-    if np_abs >= 0.9995 or np_abs <= 0.005:
-        return None
-    draft_deg = round(math.degrees(math.asin(min(1.0, np_abs))), 2)
-    tilt_deg = round(90.0 - draft_deg, 2)
-    if draft_deg <= 10.0:
-        kind = "draft_wall"
-    elif 40.0 <= draft_deg <= 50.0:
-        kind = "chamfer_or_ramp_45"
-    else:
-        kind = "angled_plane"
-    return {
-        "draft_from_wall_deg": draft_deg,
-        "tilt_from_primary_plane_deg": tilt_deg,
-        "kind": kind,
-    }
-
-
-def _sample_edge_points_mm(edge, n_pts: int = 5, decimals: int = 3) -> List[List[float]]:
-    """Sample `n_pts` evenly along a BRepEdge's CurveEvaluator3D in millimeters."""
-    pts = []
-    try:
-        ev = edge.evaluator
-        ok, t0, t1 = ev.getParameterExtents()
-        if ok and t1 > t0:
-            for k in range(n_pts):
-                t = t0 + (t1 - t0) * (k / max(1, n_pts - 1))
-                ok_p, p = ev.getPointAtParameter(t)
-                if ok_p and p is not None:
-                    pts.append([round(p.x * 10.0, decimals), round(p.y * 10.0, decimals), round(p.z * 10.0, decimals)])
-    except Exception:
-        pass
-    return pts
 
 
 def _dump_face_loops_mm(face, decimals: int = 3) -> List[dict]:
@@ -2035,104 +1103,12 @@ def slice_body_along_axis(
     return slice_body_along_frame(tbm, body, frames[int(axis_idx)], coord_mm, slab_thick_mm=slab_thick_mm, decimals=decimals)
 
 
-def render_slices_svg(
-    slices: Sequence[dict],
-    bbox_mm: Sequence[float],
-    frame_or_axis_idx,
-    out_path: Optional[str] = None,
-    title: str = "Part Cross-Section Slices",
-) -> str:
-    """Render 3D slice edges projected onto `(u1, u2)` as a standalone 2D SVG preview."""
-    if isinstance(frame_or_axis_idx, int):
-        ax_i = int(frame_or_axis_idx)
-        u_idx, v_idx = [ax for ax in range(3) if ax != ax_i]
-        u1 = [1.0 if k == u_idx else 0.0 for k in range(3)]
-        u2 = [1.0 if k == v_idx else 0.0 for k in range(3)]
-        p_lbl = ("X", "Y", "Z")[ax_i]
-        plane_lbl = f"{('X','Y','Z')[u_idx]}-{('X','Y','Z')[v_idx]}"
-    else:
-        u1 = frame_or_axis_idx["u1"]
-        u2 = frame_or_axis_idx["u2"]
-        p_lbl = frame_or_axis_idx.get("primary_axis", "u3")
-        plane_lbl = "u1-u2"
-
-    corners_mm = [
-        (x, y, z)
-        for x in (float(bbox_mm[0]), float(bbox_mm[3]))
-        for y in (float(bbox_mm[1]), float(bbox_mm[4]))
-        for z in (float(bbox_mm[2]), float(bbox_mm[5]))
-    ]
-    us = [_v_dot(p, u1) for p in corners_mm]
-    vs = [_v_dot(p, u2) for p in corners_mm]
-    u_min, u_max = min(us), max(us)
-    v_min, v_max = min(vs), max(vs)
-    du = max(1.0, u_max - u_min)
-    dv = max(1.0, v_max - v_min)
-    pad = 0.08 * max(du, dv)
-    vb_w, vb_h = 640.0, 480.0
-    scale = min((vb_w - 80.0) / (du + 2 * pad), (vb_h - 90.0) / (dv + 2 * pad))
-    ox = 40.0 + ((vb_w - 80.0) - du * scale) * 0.5
-    oy = 50.0 + ((vb_h - 90.0) - dv * scale) * 0.5
-
-    def _px(pt3):
-        pu = _v_dot(pt3, u1)
-        pv = _v_dot(pt3, u2)
-        return ox + (pu - u_min) * scale, oy + (v_max - pv) * scale
-
-    palette = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2", "#ca8a04", "#db2777"]
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {int(vb_w)} {int(vb_h)}" width="{int(vb_w)}" height="{int(vb_h)}">',
-        '<rect width="100%" height="100%" fill="#0f172a"/>',
-        f'<text x="16" y="24" fill="#f8fafc" font-family="monospace" font-size="13">{title} ({plane_lbl} plane, along {p_lbl})</text>',
-    ]
-    for si, sl in enumerate(slices):
-        col = palette[si % len(palette)]
-        coord = sl.get("coord_mm", 0.0)
-        parts.append(f'<g stroke="{col}" stroke-width="1.5" fill="none" opacity="0.9">')
-        for fc in sl.get("faces", []):
-            for lp in fc.get("loops", []):
-                for e in lp.get("edges", []):
-                    t = e.get("t")
-                    if t == "L" and "s" in e and "e" in e:
-                        x1, y1 = _px(e["s"])
-                        x2, y2 = _px(e["e"])
-                        parts.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}"/>')
-                    elif t == "N" and e.get("pts"):
-                        pts_str = " ".join(f"{_px(p)[0]:.1f},{_px(p)[1]:.1f}" for p in e["pts"])
-                        parts.append(f'<polyline points="{pts_str}"/>')
-                    elif t == "C" and "c" in e and "r" in e:
-                        cx, cy = _px(e["c"])
-                        rr = float(e["r"]) * scale
-                        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{rr:.1f}"/>')
-                    elif t == "A" and "s" in e and "e" in e and "c" in e and "r" in e:
-                        x1, y1 = _px(e["s"])
-                        x2, y2 = _px(e["e"])
-                        if "m" in e:
-                            xm, ym = _px(e["m"])
-                            parts.append(f'<polyline points="{x1:.1f},{y1:.1f} {xm:.1f},{ym:.1f} {x2:.1f},{y2:.1f}"/>')
-                        else:
-                            rr = max(0.5, float(e["r"]) * scale)
-                            parts.append(f'<path d="M {x1:.1f} {y1:.1f} A {rr:.1f} {rr:.1f} 0 0 1 {x2:.1f} {y2:.1f}"/>')
-        parts.append("</g>")
-        lx = 16 + (si % 4) * 155
-        ly = int(vb_h) - 24 + (si // 4) * 14
-        parts.append(f'<text x="{lx}" y="{ly}" fill="{col}" font-family="monospace" font-size="11">{p_lbl}={coord:.2f}mm</text>')
-    parts.append("</svg>")
-    svg_text = "\n".join(parts)
-    if out_path:
-        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(svg_text)
-    return svg_text
-
-
 def extract_part_blueprint(
     tbm,
     tb,
     rec: Optional[dict] = None,
     *,
     max_slices: int = 8,
-    emit_svg_path: Optional[str] = None,
 ) -> dict:
     """Extract an orientation-agnostic Part Blueprint (setup frame, levels, holes, slopes, mid-slab slices, revolve)."""
     t0 = time.perf_counter()
@@ -2317,12 +1293,6 @@ def extract_part_blueprint(
         except Exception as exc:
             slice_errors.append({"coord_mm": sc, "error": str(exc)})
 
-    svg_written = None
-    if emit_svg_path and slices:
-        title = rec.get("component") or rec.get("key") or f"SMT[{rec.get('smt_index', '?')}]"
-        render_slices_svg(slices, bb_mm, frame, out_path=emit_svg_path, title=str(title))
-        svg_written = emit_svg_path
-
     # 5. Process & modeling hints
     process_hints = []
     if revolve_profile is not None:
@@ -2369,343 +1339,9 @@ def extract_part_blueprint(
         "primary_cylinders": primary_cyls[:24],
         "slices": slices,
         "slice_errors": slice_errors,
-        "svg_path": svg_written,
     }
 
 
-def _json_compact_bytes(obj) -> int:
-    return len(json.dumps(obj, separators=(",", ":")).encode("utf-8"))
-
-
-def _sample_endpoints(seq: list, k: int) -> list:
-    n = len(seq)
-    if k <= 0 or n == 0:
-        return []
-    if n <= k:
-        return list(seq)
-    if k == 1:
-        return [seq[0]]
-    idxs = [round(i * (n - 1) / (k - 1)) for i in range(k)]
-    out = []
-    seen = set()
-    for idx in idxs:
-        if idx not in seen:
-            seen.add(idx)
-            out.append(seq[idx])
-    return out
-
-
-def summarize_part_blueprint(bp_or_path, max_json_bytes: int = 7800) -> dict:
-    """Build a compact 2D `(u, v)` blueprint digest capped strictly at `max_json_bytes`."""
-    source_path = None
-    if isinstance(bp_or_path, str):
-        source_path = bp_or_path
-        with open(bp_or_path, "r", encoding="utf-8") as fh:
-            bp = json.load(fh)
-    else:
-        bp = bp_or_path
-
-    digest = _build_compact_blueprint_digest(bp)
-    if source_path and not digest.get("blueprint_path"):
-        digest["blueprint_path"] = source_path
-
-    budget = max(256, int(max_json_bytes))
-    if _json_compact_bytes(digest) <= budget:
-        return digest
-
-    # Ensure full blueprint JSON is persisted on disk before trimming any fields
-    if not digest.get("blueprint_path"):
-        try:
-            slug = _slugify_part_name(
-                digest.get("component") or digest.get("key") or f"smt_{digest.get('smt_index', 0)}"
-            )
-            fallback_dir = "/tmp/cad_parity_baseline/part_blueprints"
-            os.makedirs(fallback_dir, exist_ok=True)
-            fallback_path = os.path.join(fallback_dir, f"bp_{slug}.json")
-            with open(fallback_path, "w", encoding="utf-8") as fh:
-                json.dump(bp, fh, separators=(",", ":"))
-            digest["blueprint_path"] = fallback_path
-        except Exception:
-            pass
-
-    digest["truncated"] = True
-
-    def _fits() -> bool:
-        return _json_compact_bytes(digest) <= budget
-
-    # Stage 1: Trim secondary cylinder lists, compile hints, sloped planes, process hints, and interfaces
-    for cyl_key in ("primary_cylinders", "non_primary_cylinders", "extrude_clusters", "hole_ops"):
-        val = digest.get(cyl_key)
-        if isinstance(val, list) and len(val) > 0:
-            orig_len = len(bp.get(cyl_key) or val)
-            for cap in (6, 2, 0):
-                if _fits():
-                    return digest
-                digest[f"{cyl_key}_total_count"] = orig_len
-                digest[cyl_key] = val[:cap]
-
-    if not _fits() and isinstance(digest.get("sloped_planes"), dict):
-        sp = digest["sloped_planes"]
-        for cap in (4, 2):
-            if _fits():
-                return digest
-            digest["sloped_planes"] = {k: (v[:cap] if isinstance(v, list) else v) for k, v in sp.items()}
-        if not _fits():
-            digest["sloped_planes"] = {k: (len(v) if isinstance(v, list) else v) for k, v in sp.items()}
-
-    if not _fits() and isinstance(digest.get("process_hints"), list) and len(digest["process_hints"]) > 4:
-        digest["process_hints"] = digest["process_hints"][:4]
-
-    if not _fits() and isinstance(digest.get("interfaces"), dict):
-        ifaces = digest["interfaces"]
-        for cap in (4, 2):
-            if _fits():
-                return digest
-            trimmed_if = {}
-            for k, v in ifaces.items():
-                if isinstance(v, list):
-                    trimmed_if[k] = v[:cap]
-                    if len(v) > cap:
-                        trimmed_if[f"{k}_total_count"] = len(v)
-                else:
-                    trimmed_if[k] = v
-            digest["interfaces"] = trimmed_if
-
-    if _fits():
-        return digest
-
-    # Stage 2: Sample planar_levels (preserving endpoints)
-    if isinstance(digest.get("planar_levels"), list) and digest["planar_levels"]:
-        orig_levels = list(digest["planar_levels"])
-        orig_lv_total = len(bp.get("planar_levels") or orig_levels)
-        for cap in (10, 6, 4, 2):
-            if _fits():
-                return digest
-            if len(orig_levels) > cap:
-                digest["planar_levels_total_count"] = orig_lv_total
-                digest["planar_levels"] = _sample_endpoints(orig_levels, cap)
-
-    # Stage 3: Trim hole_stacks
-    if isinstance(digest.get("hole_stacks"), list) and digest["hole_stacks"]:
-        orig_holes = list(digest["hole_stacks"])
-        orig_h_total = len(bp.get("hole_stacks") or orig_holes)
-        for cap in (16, 10, 6, 4, 2):
-            if _fits():
-                return digest
-            if len(orig_holes) > cap:
-                digest["hole_stacks_total_count"] = orig_h_total
-                digest["hole_stacks"] = orig_holes[:cap]
-
-    # Stage 4: Progressively thin slice faces, inner loops, segment counts, and slice count
-    if isinstance(digest.get("slices"), list) and digest["slices"]:
-        orig_slices = list(digest["slices"])
-        orig_sl_total = len(bp.get("slices") or orig_slices)
-        digest["slices_total_count"] = orig_sl_total
-
-        def _thin_slices(slices_in: list, max_faces: int, max_loops: int, max_segs: int) -> list:
-            out_sl = []
-            for sl in slices_in:
-                faces_out = []
-                for fc in (sl.get("faces") or [])[:max_faces]:
-                    raw_loops = list(fc.get("loops") or [])
-                    # Preserve outer boundary loops first
-                    raw_loops.sort(key=lambda lp: (0 if lp.get("outer") else 1))
-                    loops_out = []
-                    for lp in raw_loops[:max_loops]:
-                        l2d = []
-                        for chain in (lp.get("loops_2d") or []):
-                            if isinstance(chain, list) and len(chain) > max_segs:
-                                l2d.append(chain[:max_segs] + [["...", len(chain)]])
-                            else:
-                                l2d.append(chain)
-                        loops_out.append({"outer": lp.get("outer"), "loops_2d": l2d})
-                    faces_out.append({"area_mm2": fc.get("area_mm2"), "loops": loops_out})
-                out_sl.append({"coord_mm": sl.get("coord_mm"), "gap_mm": sl.get("gap_mm"), "faces": faces_out})
-            return out_sl
-
-        for max_sl, max_fc, max_lp, max_sg in (
-            (len(orig_slices), 2, 3, 24),
-            (6, 2, 2, 16),
-            (4, 1, 2, 12),
-            (4, 1, 1, 8),
-            (2, 1, 1, 6),
-            (1, 1, 1, 4),
-            (0, 0, 0, 0),
-        ):
-            if _fits():
-                return digest
-            sampled = _sample_endpoints(orig_slices, max_sl)
-            digest["slices"] = _thin_slices(sampled, max_fc, max_lp, max_sg) if max_sl > 0 else []
-
-    # Stage 5: Drop secondary metadata fields
-    for drop_key in (
-        "revolve_profile",
-        "interfaces",
-        "sloped_planes",
-        "primary_cylinders",
-        "non_primary_cylinders",
-        "process_hints",
-        "extrude_clusters",
-        "hole_ops",
-        "svg_path",
-    ):
-        if _fits():
-            return digest
-        digest.pop(drop_key, None)
-
-    # Stage 6: Hard fallback for very tight budgets — preserve critical structural summary
-    for fallback_key in (
-        "slices",
-        "hole_stacks",
-        "planar_levels",
-        "frame",
-        "material_density_g_cm3",
-        "material",
-        "secondary_axis",
-        "primary_cylinders_total_count",
-        "non_primary_cylinders_total_count",
-        "planar_levels_total_count",
-        "hole_stacks_total_count",
-        "slices_total_count",
-    ):
-        if _fits():
-            return digest
-        digest.pop(fallback_key, None)
-
-    return digest
-
-
-def _resolve_blueprint_target(packet: dict, part_selector) -> Tuple[int, dict]:
-    """Resolve `part_selector` (int `smt_index` or component/key string) against `packet['custom_bodies']`."""
-    bodies = packet.get("custom_bodies", [])
-    if isinstance(part_selector, int) and not isinstance(part_selector, bool):
-        idx = int(part_selector)
-        for rec in bodies:
-            if int(rec.get("smt_index", -1)) == idx:
-                return idx, rec
-        return idx, {"smt_index": idx}
-    sel = str(part_selector or "").strip().lower()
-    for rec in bodies:
-        comp = str(rec.get("component") or "").strip().lower()
-        key = str(rec.get("key") or "").strip().lower()
-        bname = str(rec.get("body_name") or "").strip().lower()
-        if sel in (comp, key, bname) or comp.startswith(sel + ":") or key.startswith(sel + "::"):
-            return int(rec["smt_index"]), rec
-    raise KeyError(f"No baseline body matching part_selector={part_selector!r} in spec_packet.")
-
-
-def _blueprint_digest_path(bp_path: str) -> str:
-    stem, _ = os.path.splitext(bp_path)
-    return f"{stem}.digest.json"
-
-
-def _write_blueprint_and_digest(
-    bp: dict,
-    bp_path: str,
-    *,
-    max_json_bytes: int = 7800,
-    write_full: bool = True,
-) -> Tuple[str, dict]:
-    """Persist minified full blueprint JSON and compact 2D `(u, v)` digest JSON."""
-    digest_path = _blueprint_digest_path(bp_path)
-    bp["blueprint_path"] = bp_path
-    bp["digest_path"] = digest_path
-    os.makedirs(os.path.dirname(os.path.abspath(bp_path)), exist_ok=True)
-    if write_full:
-        with open(bp_path, "w", encoding="utf-8") as fh:
-            json.dump(bp, fh, separators=(",", ":"))
-    digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
-    digest["blueprint_path"] = bp_path
-    digest["digest_path"] = digest_path
-    with open(digest_path, "w", encoding="utf-8") as fh:
-        json.dump(digest, fh, separators=(",", ":"))
-    return digest_path, digest
-
-
-def inspect_part_blueprint(
-    packet_or_path,
-    part_selector,
-    *,
-    max_slices: int = 8,
-    emit_svg_path: Optional[str] = None,
-    force_recompute: bool = False,
-    compact: bool = True,
-    max_json_bytes: int = 7800,
-) -> dict:
-    """Lazy cached on-demand part blueprint inspector returning compact digest (or full blueprint when `compact=False`)."""
-    cache_path = None
-    packet = {}
-    if isinstance(packet_or_path, str) and packet_or_path.lower().endswith(".smt"):
-        smt_path = packet_or_path
-        smt_idx = int(part_selector)
-        rec = {"smt_index": smt_idx}
-        cache_dir = os.path.join(os.path.dirname(os.path.abspath(smt_path)), "part_blueprints")
-    else:
-        packet = _load_packet(packet_or_path)
-        smt_path = packet.get("smt_path")
-        smt_idx, rec = _resolve_blueprint_target(packet, part_selector)
-        base_dir = (
-            os.path.dirname(os.path.abspath(packet_or_path))
-            if isinstance(packet_or_path, str)
-            else (os.path.dirname(os.path.abspath(smt_path)) if smt_path else "/tmp/cad_parity_baseline")
-        )
-        cache_dir = os.path.join(base_dir, "part_blueprints")
-
-    slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
-    cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
-    digest_path = _blueprint_digest_path(cache_path)
-
-    bp = None
-    digest = None
-    if not force_recompute and cache_path and os.path.exists(cache_path):
-        try:
-            with open(cache_path, "r", encoding="utf-8") as fh:
-                cached = json.load(fh)
-            if cached.get("schema_version") == "1.2" and (not emit_svg_path or cached.get("svg_path") == emit_svg_path):
-                bp = cached
-                bp["cache_hit"] = True
-                bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
-                bp["digest_path"] = digest_path
-                if not os.path.exists(digest_path):
-                    digest_path, digest = _write_blueprint_and_digest(
-                        bp, cache_path, max_json_bytes=max_json_bytes, write_full=False
-                    )
-        except Exception:
-            bp = None
-
-    if bp is None:
-        if not smt_path or not os.path.exists(smt_path):
-            raise RuntimeError(f"MISSING_SMT_FILE: {smt_path!r}")
-        tbm = adsk.fusion.TemporaryBRepManager.get()
-        bodies = _load_smt_bodies_cached(tbm, smt_path)
-        if smt_idx < 0 or smt_idx >= len(bodies):
-            raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(bodies)})")
-        tb = bodies[smt_idx]
-        bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices, emit_svg_path=emit_svg_path)
-        bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
-        all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
-        bp["hole_stacks"] = _group_coaxial_hole_stacks(
-            all_cyls,
-            frame=bp.get("frame"),
-            threads=packet.get("threads"),
-            cots_manifest=packet.get("cots_manifest"),
-        )
-        bp["interfaces"] = _join_part_interfaces(rec, packet)
-        bp["cache_hit"] = False
-        digest_path, digest = _write_blueprint_and_digest(
-            bp, cache_path, max_json_bytes=max_json_bytes, write_full=True
-        )
-
-    if compact:
-        if digest is None:
-            bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
-            digest = summarize_part_blueprint(bp, max_json_bytes=max_json_bytes)
-        digest["cache_hit"] = bp.get("cache_hit", False)
-        digest["blueprint_path"] = bp.get("blueprint_path", cache_path)
-        digest["digest_path"] = digest_path
-        return digest
-    bp["digest_path"] = digest_path
-    return bp
 
 
 def inspect_part_blueprints(
@@ -2720,26 +1356,30 @@ def inspect_part_blueprints(
     """Batch-extract/load cached part blueprints with single `.smt` load and async pure-Python post-processing."""
     packet = _load_packet(packet_or_path)
     smt_path = packet.get("smt_path")
-    base_dir = (
-        os.path.dirname(os.path.abspath(packet_or_path))
-        if isinstance(packet_or_path, str)
-        else (os.path.dirname(os.path.abspath(smt_path)) if smt_path else "/tmp/cad_parity_baseline")
-    )
-    cache_dir = os.path.join(base_dir, "part_blueprints")
+    base_dir = _packet_base_dir(packet_or_path, smt_path)
+    parts_index = packet.get("parts") or []
+    cache_dir = os.path.join(base_dir, "parts" if parts_index else "part_blueprints")
 
     targets: List[Tuple[int, dict]] = []
     seen_idxs = set()
     if selectors is None:
-        for i, rec in enumerate(packet.get("custom_bodies", [])):
-            if not rec.get("is_visible", True):
+        by_smt = {int(r.get("smt_index", i)): r for i, r in enumerate(packet.get("custom_bodies", []))}
+        src_list = parts_index if parts_index else packet.get("custom_bodies", [])
+        for i, item in enumerate(src_list):
+            if not item.get("is_visible", True):
                 continue
-            idx = int(rec.get("smt_index", i))
+            idx = int(item.get("canonical_smt_index", item.get("smt_index", i)))
             if idx not in seen_idxs:
                 seen_idxs.add(idx)
+                rec = dict(by_smt.get(idx) or item)
+                rec["smt_index"] = idx
+                if item.get("part_id"):
+                    rec["part_id"] = item["part_id"]
+                if item.get("part_dir"):
+                    rec["part_dir"] = item["part_dir"]
                 targets.append((idx, rec))
     else:
-        sel_list = [selectors] if isinstance(selectors, (str, int)) else list(selectors)
-        for sel in sel_list:
+        for sel in ([selectors] if isinstance(selectors, (str, int)) else list(selectors)):
             idx, rec = _resolve_blueprint_target(packet, sel)
             if idx not in seen_idxs:
                 seen_idxs.add(idx)
@@ -2790,21 +1430,36 @@ def inspect_part_blueprints(
         return bp
 
     os.makedirs(cache_dir, exist_ok=True)
+    smt_mtime_ns: Optional[int] = None
+    smt_size: Optional[int] = None
+    if smt_path and os.path.exists(smt_path):
+        try:
+            _st_smt = os.stat(smt_path)
+            smt_mtime_ns = int(_st_smt.st_mtime_ns)
+            smt_size = int(_st_smt.st_size)
+        except OSError:
+            pass
+    doc_cid = str((packet.get("meta") or {}).get("creation_id") or "")
     use_pool = len(targets) > 1
     pending: List[Tuple[int, dict, str, object]] = []
     pool = ThreadPoolExecutor(max_workers=min(4, len(targets))) if use_pool else None
     try:
         for smt_idx, rec in targets:
             slug = _slugify_part_name(rec.get("component") or rec.get("key") or f"smt_{smt_idx}")
-            cache_path = os.path.join(cache_dir, f"{smt_idx:02d}_{slug}.json")
-            digest_path = _blueprint_digest_path(cache_path)
+            cache_path, digest_path = _part_blueprint_paths(base_dir, smt_idx, rec)
 
             bp = None
             if not force_recompute and os.path.exists(cache_path):
                 try:
                     with open(cache_path, "r", encoding="utf-8") as fh:
                         cached = json.load(fh)
-                    if cached.get("schema_version") == "1.2":
+                    cache_valid = (
+                        cached.get("schema_version") == "1.2"
+                        and (smt_mtime_ns is None or cached.get("smt_mtime_ns") == smt_mtime_ns)
+                        and (smt_size is None or cached.get("smt_size") == smt_size)
+                        and (not doc_cid or cached.get("creation_id") == doc_cid)
+                    )
+                    if cache_valid:
                         bp = cached
                         bp["cache_hit"] = True
                         bp["blueprint_path"] = bp.get("blueprint_path") or cache_path
@@ -2822,6 +1477,12 @@ def inspect_part_blueprints(
                     raise RuntimeError(f"SMT_INDEX_OUT_OF_RANGE: smt_index={smt_idx} (loaded={len(loaded_bodies)})")
                 tb = loaded_bodies[smt_idx]
                 bp = extract_part_blueprint(tbm, tb, rec, max_slices=max_slices)
+                if smt_mtime_ns is not None:
+                    bp["smt_mtime_ns"] = smt_mtime_ns
+                if smt_size is not None:
+                    bp["smt_size"] = smt_size
+                if doc_cid:
+                    bp["creation_id"] = doc_cid
                 args = (bp, rec, cache_path, digest_path, True, False)
             else:
                 args = (bp, rec, cache_path, digest_path, False, not os.path.exists(digest_path))
@@ -2832,9 +1493,16 @@ def inspect_part_blueprints(
         parts_out: Dict[str, dict] = {}
         for smt_idx, rec, slug, res_or_fut in pending:
             entry = res_or_fut.result() if pool is not None else res_or_fut
-            part_key = str(rec.get("component") or slug)
+            if rec.get("part_id"):
+                entry["part_id"] = rec["part_id"]
+            part_key = str(
+                rec.get("part_id")
+                if rec.get("full_path") == "Root" and rec.get("part_id")
+                else (rec.get("component") or rec.get("part_id") or slug)
+            )
             if part_key in parts_out:
-                part_key = f"{part_key}_{smt_idx:02d}"
+                pid = str(rec.get("part_id") or "")
+                part_key = pid if (pid and pid not in parts_out) else f"{part_key}_{smt_idx:02d}"
             parts_out[part_key] = entry
     finally:
         if pool is not None:
@@ -2848,15 +1516,269 @@ def inspect_part_blueprints(
     }
 
 
+_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_NON_BUDGET_TYPES = frozenset((
+    "Sketch", "ConstructionPlane", "ConstructionAxis", "ConstructionPoint", "Joint", "AsBuiltJoint",
+    "RigidGroup", "TangentRelationship", "JointOrigin", "Occurrence", "Component", "Snapshot",
+    "PositionFeature", "HoleFeature", "MirrorFeature", "TimelineGroup", "BaseFeature",
+))
+_HACK_TYPE_FLAGS = {
+    "BaseFeature": "base_feature", "DeleteFaceFeature": "delete_face", "OffsetFacesFeature": "offset_faces",
+    "MoveFeature": "move_feature", "SplitBodyFeature": "split_body",
+    "CopyPasteBody": "copy_paste_body", "CopyPasteBodyFeature": "copy_paste_body",
+}
+_HARD_HACK_FLAGS = frozenset((
+    "direct_modeling", "base_feature", "delete_face", "offset_faces",
+    "move_feature", "split_body", "copy_paste_body", "unhealthy_feature",
+))
+_TRIVIAL_EXPRS = frozenset(("0 deg", "0.0 deg", "0.00 deg", "0.000 deg"))
+
+
+def _safe_attr(obj, name: str, default=None):
+    try:
+        return getattr(obj, name, default) if obj is not None else default
+    except Exception:
+        return default
+
+
+def _safe_tok(obj) -> Optional[str]:
+    tok = _safe_attr(obj, "entityToken")
+    return str(tok) if tok else None
+
+
+def _iter_fusion_coll(coll):
+    if coll is None:
+        return
+    if hasattr(coll, "count") and hasattr(coll, "item"):
+        for i in range(int(_safe_attr(coll, "count", 0) or 0)):
+            yield coll.item(i)
+    elif isinstance(coll, (list, tuple)):
+        yield from coll
+
+
+def is_trivial_axisymmetric(rec: dict) -> bool:
+    """Return True for simple turned/revolved parts (<=14 faces, no NURBS/Ellip/Sphere, coaxial cylinders)."""
+    t1 = rec.get("tier1") if isinstance(rec.get("tier1"), dict) and rec.get("tier1") else rec
+    fc, areas = int(t1.get("face_count") or 0), t1.get("area_by_surface_type_mm2") or {}
+    if fc <= 0 or fc > 14 or any(float(areas.get(k, 0.0) or 0.0) > 0.0 for k in ("Nurbs", "EllipticalCylinder", "EllipticalCone", "Sphere")):
+        return False
+    tot = sum(float(v) for v in areas.values() if float(v) > 0.0)
+    rev = sum(float(areas.get(k, 0.0) or 0.0) for k in ("Cylinder", "Cone", "Torus"))
+    pln = float(areas.get("Plane", 0.0) or 0.0)
+    if tot <= 1e-6 or (rev + pln) / tot < 0.995 or (rev / tot) < 0.25:
+        return False
+    cyls = t1.get("cylinders") or []
+    if len(cyls) >= 2:
+        a0, p0 = _v_norm(cyls[0].get("axis") or (0.0, 0.0, 1.0)), cyls[0].get("origin_mm") or cyls[0].get("center_mm")
+        for c in cyls[1:]:
+            if abs(_v_dot(a0, _v_norm(c.get("axis") or (0.0, 0.0, 1.0)))) < 0.9998:
+                return False
+            pi = c.get("origin_mm") or c.get("center_mm")
+            if p0 and pi:
+                d = tuple(float(pi[k]) - float(p0[k]) for k in range(3))
+                pr = _v_dot(d, a0)
+                if sum((d[k] - pr * a0[k]) ** 2 for k in range(3)) > 0.0025:
+                    return False
+    return True
+
+
+def _build_parts_index(live_pairs: Sequence[tuple], smt_manifest: List[dict], out_dir: str):
+    """Group instanced component bodies into unique `parts` records while keeping root-body soup separate."""
+    groups: "OrderedDict[tuple, List[Tuple[int, object, dict]]]" = OrderedDict()
+    comp_counts: Dict[str, int] = defaultdict(int)
+    for idx, ((body, _orig), rec) in enumerate(zip(live_pairs, smt_manifest)):
+        is_root = str(rec.get("full_path") or "") == "Root"
+        gkey = ("Root", f"{_safe_tok(body) or rec.get('body_name') or 'Body'}#{idx}") if is_root else (
+            "comp", _safe_tok(_safe_attr(body, "parentComponent")) or str(rec.get("component") or ""),
+            _safe_tok(_safe_attr(body, "nativeObject")) or str(rec.get("body_name") or ""),
+        )
+        if gkey not in groups:
+            groups[gkey] = []
+            if not is_root:
+                comp_counts[str(rec.get("component") or "")] += 1
+        groups[gkey].append((idx, body, rec))
+
+    parts_index, used_ids, btok_map, cbody_map = [], set(), {}, {}
+    ctok_map, cname_map = defaultdict(list), defaultdict(list)
+    for gkey, members in groups.items():
+        is_root = gkey[0] == "Root"
+        c_idx, _cb, crec = next((m for m in members if m[2].get("is_visible", True)), members[0])
+        cname, bname = str(crec.get("component") or ""), str(crec.get("body_name") or "")
+        base = _slugify_part_name(bname or f"root_body_{c_idx}") if is_root else (
+            f"{_slugify_part_name(cname)}__{_slugify_part_name(bname or str(c_idx))}" if comp_counts.get(cname, 0) > 1
+            else _slugify_part_name(cname or bname or f"part_{c_idx}")
+        )
+        pid, n = base, 2
+        while pid in used_ids:
+            pid, n = f"{base}_{n}", n + 1
+        used_ids.add(pid)
+        pdir, s_idxs = os.path.join(out_dir, "parts", pid), [m[0] for m in members]
+        parts_index.append({
+            "part_id": pid, "component": cname, "body_name": bname, "canonical_smt_index": c_idx,
+            "smt_indices": s_idxs, "instance_count": len(s_idxs),
+            "is_visible": any(m[2].get("is_visible", True) for m in members),
+            "is_ref": bool(crec.get("is_ref", False)), "is_root_body": is_root,
+            "is_trivial_axisymmetric": is_trivial_axisymmetric(crec),
+            "part_dir": pdir, "intent_path": os.path.join(pdir, "intent.json"),
+            "volume_mm3": crec["volume_mm3"], "bbox_mm": crec["bbox_mm"], "material": crec.get("material"),
+        })
+        for _i, body, rec in members:
+            rec["part_id"] = pid
+            for tok in (_safe_tok(body), _safe_tok(_safe_attr(body, "nativeObject"))):
+                if tok:
+                    btok_map[tok] = pid
+            cbody_map[(str(rec.get("component") or ""), str(rec.get("body_name") or ""))] = pid
+            if not is_root:
+                ctok = _safe_tok(_safe_attr(body, "parentComponent"))
+                if ctok and pid not in ctok_map[ctok]:
+                    ctok_map[ctok].append(pid)
+                if cname and pid not in cname_map[cname]:
+                    cname_map[cname].append(pid)
+    return parts_index, btok_map, cbody_map, ctok_map, cname_map
+
+
+def _pack_part_intent_json(intent: dict, max_bytes: int = 1536) -> dict:
+    """Pack a per-part modeling-intent dict strictly within `max_bytes` UTF-8 compact JSON."""
+    out = dict(intent)
+    if _json_compact_bytes(out) <= max_bytes:
+        return out
+    ops = [dict(o) if isinstance(o, dict) else o for o in (out.get("ordered_ops") or [])]
+    for cap in (2, 1, 0):
+        for o in ops:
+            if isinstance(o, dict) and "exprs" in o:
+                o.pop("exprs", None) if cap == 0 else o.__setitem__("exprs", list(o["exprs"])[:cap])
+        out["ordered_ops"] = ops
+        if _json_compact_bytes(out) <= max_bytes:
+            return out
+    items = list((out.get("fx_expressions") or {}).items())
+    for cap in (12, 6, 3, 0):
+        if items:
+            out["fx_expressions"] = dict(items[:cap])
+            if cap < len(items):
+                out["fx_truncated"] = True
+            if _json_compact_bytes(out) <= max_bytes:
+                return out
+    if ops:
+        out["ops_truncated"] = True
+        for seq, ks in ((ops, (8, 5, 3, 2, 1)), ([f"{o.get('op', '')}:{str(o.get('name', ''))[:14]}" if isinstance(o, dict) else str(o)[:24] for o in ops], (6, 3, 1))):
+            for k in ks:
+                out["ordered_ops"] = seq[:k] + seq[-k:] if len(seq) > 2 * k else seq
+                if _json_compact_bytes(out) <= max_bytes:
+                    return out
+        out["ordered_ops"] = []
+    if _json_compact_bytes(out) > max_bytes:
+        out["fx_expressions"], out["dirty_hack_flags"] = {}, list(out.get("dirty_hack_flags") or [])[:4]
+    return out
+
+
+def _extract_parts_intent_and_counts(design, parts_index, btok_map, cbody_map, ctok_map, cname_map) -> Tuple[Dict[str, dict], Dict[str, int]]:
+    """Single timeline pass producing bounded per-part `intent.json` dicts and `part_feature_counts`."""
+    pdt = getattr(getattr(adsk, "fusion", None), "DesignTypes", None)
+    param_type = getattr(pdt, "ParametricDesignType", 1) if pdt is not None else 1
+    tl = _safe_attr(design, "timeline")
+    leaves = _iter_timeline_leaves(tl) if tl is not None else []
+    if _safe_attr(design, "designType", param_type) != param_type or not leaves:
+        return {p["part_id"]: _pack_part_intent_json({
+            "part_id": p["part_id"], "design_type": "direct", "ordered_ops": [],
+            "fx_expressions": {}, "dirty_hack_flags": ["direct_modeling"], "trust_brep_over_timeline": True,
+        }) for p in parts_index}, {}
+
+    user_names = {str(_safe_attr(u, "name", "") or "") for u in _iter_fusion_coll(_safe_attr(design, "userParameters")) if _safe_attr(u, "name")}
+    params_by_creator: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    for mp in _iter_fusion_coll(_safe_attr(design, "allParameters")):
+        ctok = _safe_tok(_safe_attr(mp, "createdBy"))
+        pexpr = str(_safe_attr(mp, "expression", "") or "").strip()
+        if ctok and pexpr:
+            params_by_creator[ctok].append((str(_safe_attr(mp, "name", "") or ""), pexpr))
+
+    root = _safe_attr(design, "rootComponent")
+    root_tok, root_name = _safe_tok(root), str(_safe_attr(root, "name", "") or "")
+    root_pids = [p["part_id"] for p in parts_index if p.get("is_root_body")]
+    hs_enum = getattr(getattr(adsk, "fusion", None), "FeatureHealthStates", None)
+    ok_health = {getattr(hs_enum, "HealthyFeatureHealthState", 0), getattr(hs_enum, "SuppressedFeatureHealthState", 3)}
+    ops_by_pid, fx_by_pid = {p["part_id"]: [] for p in parts_index}, {p["part_id"]: {} for p in parts_index}
+    flags_by_pid = {p["part_id"]: ({"root_body_soup"} if p.get("is_root_body") and (len(root_pids) > 1 or len(parts_index) > 1) else set()) for p in parts_index}
+    raw_counts, base_comps = defaultdict(int), set()
+
+    for tlo, _grp in leaves:
+        ent = _safe_attr(tlo, "entity")
+        if ent is None:
+            continue
+        short_type = str(_safe_attr(ent, "objectType") or type(ent).__name__).split("::")[-1]
+        tlo_name = str(_safe_attr(tlo, "name") or _safe_attr(ent, "name") or short_type)[:32]
+        ent_comp = _safe_attr(ent, "parentComponent")
+        ec_tok, ec_name = _safe_tok(ent_comp), str(_safe_attr(ent_comp, "name", "") or "")
+        is_root_c = (ent_comp is None) or (ent_comp is root) or (ec_tok and ec_tok == root_tok) or (ec_name == root_name)
+        if ent_comp is not None and not is_root_c:
+            if short_type == "BaseFeature":
+                base_comps.add(ec_name)
+            elif short_type not in _NON_BUDGET_TYPES and (short_type.endswith("Feature") or short_type in ("CopyPasteBody", "RemoveFeature")):
+                raw_counts[ec_name] += 1
+
+        pids: List[str] = []
+        for b_attr in ("bodies", "participantBodies", "toolBodies", "targetBody"):
+            val = _safe_attr(ent, b_attr)
+            if val is None:
+                continue
+            b_iter = _iter_fusion_coll(val) if ((hasattr(val, "count") and hasattr(val, "item")) or isinstance(val, (list, tuple))) else (val,)
+            for b in b_iter:
+                pid = (
+                    btok_map.get(_safe_tok(b) or "")
+                    or btok_map.get(_safe_tok(_safe_attr(b, "nativeObject")) or "")
+                    or cbody_map.get((str(_safe_attr(_safe_attr(b, "parentComponent"), "name") or ec_name), str(_safe_attr(b, "name", "") or "")))
+                )
+                if pid and pid not in pids:
+                    pids.append(pid)
+        if not pids:
+            pids = list((ctok_map.get(ec_tok or "") or cname_map.get(ec_name) or ()) if not is_root_c else (root_pids if len(root_pids) == 1 else ()))
+        if not pids:
+            continue
+
+        op_exprs, op_fx = [], []
+        for pname, pexpr in (params_by_creator.get(_safe_tok(ent) or "") or params_by_creator.get(_safe_tok(tlo) or "") or ()):
+            if pexpr.lower() in _TRIVIAL_EXPRS:
+                continue
+            op_exprs.append(pexpr)
+            if any(ch in pexpr for ch in ("+", "*", "/")) or bool(re.search(r"(?<![eE])-", pexpr[1:])) or (user_names and any(t in user_names for t in _IDENT_RE.findall(pexpr))):
+                op_fx.append((pname or f"p{len(op_fx)}", pexpr))
+        lflags = ([_HACK_TYPE_FLAGS[short_type]] if short_type in _HACK_TYPE_FLAGS else [])
+        if bool(_safe_attr(tlo, "isSuppressed", False)):
+            lflags.append("suppressed_feature")
+        hs = _safe_attr(tlo, "healthState")
+        if hs is not None and hs not in ok_health:
+            lflags.append("unhealthy_feature")
+        op_rec = {"op": short_type, "name": tlo_name, **({"exprs": op_exprs[:6]} if op_exprs else {})}
+        for pid in pids:
+            ops_by_pid[pid].append(dict(op_rec))
+            for pk, pv in op_fx:
+                fx_by_pid[pid][pk] = pv
+            flags_by_pid[pid].update(lflags)
+
+    intents = {p["part_id"]: _pack_part_intent_json({
+        "part_id": p["part_id"], "design_type": "parametric", "ordered_ops": ops_by_pid[p["part_id"]],
+        "fx_expressions": fx_by_pid[p["part_id"]], "dirty_hack_flags": sorted(flags_by_pid[p["part_id"]]),
+        "trust_brep_over_timeline": bool((not ops_by_pid[p["part_id"]]) or any(f in _HARD_HACK_FLAGS for f in flags_by_pid[p["part_id"]])),
+    }) for p in parts_index}
+    return intents, {c: n for c, n in raw_counts.items() if c not in base_comps and n > 0}
+
+
+def render_part_reference(
+    clean_design, packet_or_path, selector, *, tile_size: int = 360, force: bool = False, allow_same_document: bool = False
+) -> dict:
+    """On-demand Clean-doc 2x2 CustomGraphics reference sheet for a baseline part."""
+    import _part_visuals as _pv
+
+    return _pv.render_part_reference(clean_design, packet_or_path, selector, tile_size=tile_size, force=force, allow_same_document=allow_same_document)
+
+
 def extract_forensic_packet(
     design,
     out_dir: str = "/tmp/cad_parity_baseline",
     include_locked_pngs: bool = True,
-    include_part_blueprints: bool = False,
     up_axis: Optional[Sequence[float]] = None,
     tile_size: int = 320,
 ) -> dict:
-    """Phase 0 read-only forensic extraction: audit, triage, baseline `.smt` snapshot, optional blueprints & ortho tiles."""
+    """Phase 0 read-only forensic extraction: audit, triage, baseline `.smt` snapshot & ortho tiles."""
     import audit_design as _ad
 
     t0 = time.perf_counter()
@@ -2885,18 +1807,42 @@ def extract_forensic_packet(
     clearances = _extract_neighbor_clearances(design, custom_visible, max_dist_mm=5.0)
     coaxial_stacks = _extract_coaxial_stacks(custom_visible)
     special_features = _detect_special_features(design)
-    feature_recipes = _extract_channel_a_recipe(design)
 
     tbm = adsk.fusion.TemporaryBRepManager.get()
+    live_pairs = custom_visible + custom_hidden_ref
     export_bodies = []
     smt_manifest = []
-    for idx, (body, rec) in enumerate(custom_visible + custom_hidden_ref):
+    for idx, (body, rec) in enumerate(live_pairs):
         clone = tbm.copy(body)
         export_bodies.append(clone)
         rec_copy = dict(rec)
         rec_copy["smt_index"] = idx
         rec_copy["smt_copy_volume_mm3"] = round(float(clone.volume) * 1000.0, 5)
         smt_manifest.append(rec_copy)
+
+    parts_index, btok_map, cbody_map, ctok_map, cname_map = _build_parts_index(live_pairs, smt_manifest, out_dir)
+    part_intents, part_feature_counts = _extract_parts_intent_and_counts(
+        design, parts_index, btok_map, cbody_map, ctok_map, cname_map
+    )
+    parts_root = os.path.join(out_dir, "parts")
+    active_part_dirs = {os.path.abspath(p["part_dir"]) for p in parts_index}
+    if os.path.isdir(parts_root):
+        import shutil as _shutil
+        for entry_name in os.listdir(parts_root):
+            epath = os.path.abspath(os.path.join(parts_root, entry_name))
+            if epath not in active_part_dirs and os.path.isdir(epath):
+                _shutil.rmtree(epath, ignore_errors=True)
+    for p in parts_index:
+        os.makedirs(p["part_dir"], exist_ok=True)
+        for stale_name in ("blueprint.json", "blueprint.digest.json", "digest.json"):
+            stale_p = os.path.join(p["part_dir"], stale_name)
+            if os.path.isfile(stale_p):
+                try:
+                    os.unlink(stale_p)
+                except OSError:
+                    pass
+        with open(p["intent_path"], "w", encoding="utf-8") as fh:
+            json.dump(part_intents[p["part_id"]], fh, separators=(",", ":"))
 
     smt_path = os.path.join(out_dir, "baseline.smt")
     if export_bodies:
@@ -2907,186 +1853,53 @@ def extract_forensic_packet(
         smt_path = None
 
     bucket1_hard_bugs = {
-        "interferences": audit_full.get("interferences", []),
-        "fastener_crashes": audit_full.get("fastener_crash_interferences", []),
-        "unhealthy_features": audit_full.get("unhealthy_features", []),
-        "sliver_or_surface_bodies": audit_full.get("sliver_or_surface_bodies", []),
+        "interferences": audit_full.get("interferences", []), "fastener_crashes": audit_full.get("fastener_crash_interferences", []),
+        "unhealthy_features": audit_full.get("unhealthy_features", []), "sliver_or_surface_bodies": audit_full.get("sliver_or_surface_bodies", []),
     }
-
-    part_blueprints = []
-    triage_verdict = str((triage or {}).get("verdict") or (triage or {}).get("mode") or "").upper()
-    if include_part_blueprints and export_bodies and triage_verdict == "CLEAN_SHEET_REMASTER":
-        bp_dir = os.path.join(out_dir, "part_blueprints")
-        os.makedirs(bp_dir, exist_ok=True)
-        temp_packet_for_join = {
-            "neighbor_clearances": clearances,
-            "kinematic_joints": joints,
-            "threads": threads,
-            "coaxial_stacks": coaxial_stacks,
-            "bucket1_hard_bugs": bucket1_hard_bugs,
-        }
-        bp_targets = [(tb, rec) for tb, rec in zip(export_bodies, smt_manifest) if rec.get("is_visible", True)]
-
-        def _finalize_bp(bp: dict, rec: dict, fpath: str) -> dict:
-            bp["material_density_g_cm3"] = rec.get("material_density_g_cm3")
-            all_cyls = (bp.get("primary_cylinders") or []) + (bp.get("non_primary_cylinders") or [])
-            bp["hole_stacks"] = _group_coaxial_hole_stacks(
-                all_cyls,
-                frame=bp.get("frame"),
-                threads=threads,
-                cots_manifest=cots_manifest,
-            )
-            bp["interfaces"] = _join_part_interfaces(rec, temp_packet_for_join)
-            digest_path, _ = _write_blueprint_and_digest(bp, fpath, write_full=True)
-            return {
-                "key": rec.get("key"),
-                "component": rec.get("component"),
-                "smt_index": rec.get("smt_index"),
-                "material": rec.get("material"),
-                "primary_axis": bp["primary_axis"],
-                "hole_count": len(bp["hole_stacks"]),
-                "thread_count": len(bp["interfaces"]["threads"]),
-                "blueprint_path": fpath,
-                "digest_path": digest_path,
-            }
-
-        if len(bp_targets) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(bp_targets))) as pool:
-                futs = []
-                for tb, rec in bp_targets:
-                    bp = extract_part_blueprint(tbm, tb, rec)
-                    fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
-                    futs.append(pool.submit(_finalize_bp, bp, rec, os.path.join(bp_dir, fname)))
-                part_blueprints = [f.result() for f in futs]
-        else:
-            for tb, rec in bp_targets:
-                bp = extract_part_blueprint(tbm, tb, rec)
-                fname = f"{int(rec['smt_index']):02d}_{_slugify_part_name(rec.get('component') or rec.get('key'))}.json"
-                part_blueprints.append(_finalize_bp(bp, rec, os.path.join(bp_dir, fname)))
-
-    all_vis_bboxes = [r["bbox_mm"] for _, r in custom_visible] + [
-        c["bbox_mm"] for c in cots_manifest if c.get("is_visible") and c.get("bbox_mm")
-    ]
-    shared_bbox_cm = compute_shared_bbox_cm(all_vis_bboxes)
-    views = ("iso", "front", "top", "iso_rear_bottom")
-    dirty_tiles = []
-    dirty_glyphs = {}
+    all_vis_bboxes = [r["bbox_mm"] for _, r in custom_visible] + [c["bbox_mm"] for c in cots_manifest if c.get("is_visible") and c.get("bbox_mm")]
+    shared_bbox_cm, views, dirty_tiles, dirty_glyphs = compute_shared_bbox_cm(all_vis_bboxes), ("iso", "front", "top", "iso_rear_bottom"), [], {}
     if include_locked_pngs and all_vis_bboxes:
         dirty_tiles = capture_locked_ortho_views(
-            design,
-            os.path.join(out_dir, "dirty"),
-            shared_bbox_cm=shared_bbox_cm,
-            up_axis=up_axis,
-            views=views,
-            tile_size=tile_size,
-            hide_ui_glyphs=False,
-            glyph_report=dirty_glyphs,
+            design, os.path.join(out_dir, "dirty"), shared_bbox_cm=shared_bbox_cm, up_axis=up_axis,
+            views=views, tile_size=tile_size, hide_ui_glyphs=False, glyph_report=dirty_glyphs,
         )
-
-    part_feature_counts = {}
-    try:
-        _r = design.rootComponent
-        _seen_pfc = set()
-
-        def _walk_pfc(occs):
-            if occs is None:
-                return
-            for oi in range(occs.count):
-                oc = occs.item(oi)
-                if _is_cots_occ(oc):
-                    continue
-                c = getattr(oc, "component", None)
-                if c is not None and c is not _r:
-                    cid = getattr(c, "entityToken", None) or id(c)
-                    if cid not in _seen_pfc:
-                        _seen_pfc.add(cid)
-                        feats = getattr(c, "features", None)
-                        if feats is not None:
-                            # Skip imported STEP/BaseFeature dirty components (dirty_n=1 is not a parametric budget!)
-                            bfs = getattr(feats, "baseFeatures", None)
-                            if bfs is None or int(getattr(bfs, "count", 0) or 0) == 0:
-                                cnt = int(feats.count)
-                                for ex_attr in ("holeFeatures", "mirrorFeatures"):
-                                    ec = getattr(feats, ex_attr, None)
-                                    if ec is not None:
-                                        cnt -= int(getattr(ec, "count", 0) or 0)
-                                part_feature_counts[c.name] = max(0, cnt)
-                kids = getattr(oc, "childOccurrences", None)
-                if kids is not None and getattr(kids, "count", 0) > 0:
-                    _walk_pfc(kids)
-
-        _walk_pfc(getattr(_r, "occurrences", None))
-    except Exception:
-        pass
 
     packet = {
         "schema_version": "1.2",
         "meta": {
-            "document_name": doc.name,
-            "creation_id": doc.creationId,
-            "saved_to_project": doc.dataFile is not None,
-            "up_axis": up_axis,
-            "extracted_epoch": round(time.time(), 2),
-            "elapsed_s": round(time.perf_counter() - t0, 3),
-            "dirty_ui_glyphs": dirty_glyphs,
+            "document_name": doc.name, "creation_id": doc.creationId, "saved_to_project": doc.dataFile is not None,
+            "up_axis": up_axis, "extracted_epoch": round(time.time(), 2),
+            "elapsed_s": round(time.perf_counter() - t0, 3), "dirty_ui_glyphs": dirty_glyphs,
         },
-        "triage": triage,
-        "smt_path": smt_path,
-        "part_feature_counts": part_feature_counts,
-        "feature_recipes": feature_recipes,
-        "part_blueprints": part_blueprints,
-        "shared_bbox_cm": shared_bbox_cm,
-        "locked_views": list(views),
-        "dirty_tiles": dirty_tiles,
-        "custom_bodies": smt_manifest,
-        "hidden_orphans": custom_hidden_orphan,
-        "cots_manifest": cots_manifest,
-        "threads": threads,
-        "kinematic_joints": joints,
-        "neighbor_clearances": clearances,
-        "coaxial_stacks": coaxial_stacks,
-        "special_features": special_features,
-        "bucket1_hard_bugs": bucket1_hard_bugs,
-        "bucket2_dfm_advisories": audit_full.get("dfm_findings", []),
-        "user_parameters": audit_full.get("user_parameters", []),
+        "triage": triage, "smt_path": smt_path, "part_feature_counts": part_feature_counts, "parts": parts_index,
+        "shared_bbox_cm": shared_bbox_cm, "locked_views": list(views), "dirty_tiles": dirty_tiles,
+        "custom_bodies": smt_manifest, "hidden_orphans": custom_hidden_orphan, "cots_manifest": cots_manifest,
+        "threads": threads, "kinematic_joints": joints, "neighbor_clearances": clearances,
+        "coaxial_stacks": coaxial_stacks, "special_features": special_features, "bucket1_hard_bugs": bucket1_hard_bugs,
+        "bucket2_dfm_advisories": audit_full.get("dfm_findings", []), "user_parameters": audit_full.get("user_parameters", []),
     }
-
     spec_path = os.path.join(out_dir, "spec_packet.json")
     with open(spec_path, "w", encoding="utf-8") as fh:
         json.dump(packet, fh, separators=(",", ":"))
 
     return {
-        "spec_packet_path": spec_path,
-        "smt_path": smt_path,
-        "elapsed_s": packet["meta"]["elapsed_s"],
-        "document_name": doc.name,
-        "creation_id": doc.creationId,
-        "up_axis": up_axis,
-        "triage": triage,
+        "spec_packet_path": spec_path, "smt_path": smt_path, "elapsed_s": packet["meta"]["elapsed_s"],
+        "document_name": doc.name, "creation_id": doc.creationId, "up_axis": up_axis, "triage": triage,
         "counts": {
-            "custom_visible_bodies": len(custom_visible),
-            "custom_hidden_ref_bodies": len(custom_hidden_ref),
-            "custom_hidden_orphans": len(custom_hidden_orphan),
-            "feature_recipes": len(feature_recipes),
-            "part_blueprints": len(part_blueprints),
-            "cots_occurrences": len(cots_manifest),
-            "linked_cots": sum(1 for c in cots_manifest if c["is_linked"]),
-            "unlinked_cots": sum(1 for c in cots_manifest if not c["is_linked"]),
-            "threads": len(threads),
-            "kinematic_joints": len(joints),
-            "neighbor_clearances": len(clearances),
-            "coaxial_stacks": len(coaxial_stacks),
-            "dirty_tiles": len(dirty_tiles),
+            "unique_parts": len(parts_index), "custom_visible_bodies": len(custom_visible),
+            "custom_hidden_ref_bodies": len(custom_hidden_ref), "custom_hidden_orphans": len(custom_hidden_orphan),
+            "cots_occurrences": len(cots_manifest), "linked_cots": sum(1 for c in cots_manifest if c["is_linked"]),
+            "unlinked_cots": sum(1 for c in cots_manifest if not c["is_linked"]), "threads": len(threads),
+            "kinematic_joints": len(joints), "neighbor_clearances": len(clearances),
+            "coaxial_stacks": len(coaxial_stacks), "dirty_tiles": len(dirty_tiles),
         },
-        "dirty_ui_glyphs": dirty_glyphs,
-        "special_features": special_features,
+        "dirty_ui_glyphs": dirty_glyphs, "special_features": special_features,
         "bucket1_summary": {k: len(v) for k, v in packet["bucket1_hard_bugs"].items()},
-        "bucket2_dfm_count": len(packet["bucket2_dfm_advisories"]),
-        "dirty_tiles": dirty_tiles,
+        "bucket2_dfm_count": len(packet["bucket2_dfm_advisories"]), "dirty_tiles": dirty_tiles,
     }
 
 
-_PACKET_CACHE: Dict[str, Tuple[int, dict]] = {}
+_PACKET_CACHE: Dict[str, Tuple[int, int, dict]] = {}
 
 
 def _load_packet(packet_or_path) -> dict:
@@ -3097,16 +1910,17 @@ def _load_packet(packet_or_path) -> dict:
         path = os.path.join(path, "spec_packet.json")
     apath = os.path.abspath(path)
     try:
-        mtime_ns = os.stat(apath).st_mtime_ns
+        st = os.stat(apath)
+        mtime_ns, st_size = int(st.st_mtime_ns), int(st.st_size)
     except OSError:
-        mtime_ns = -1
+        mtime_ns, st_size = -1, -1
     cached = _PACKET_CACHE.get(apath)
-    if cached is not None and cached[0] == mtime_ns and mtime_ns >= 0:
-        return cached[1]
+    if cached is not None and cached[0] == mtime_ns and cached[1] == st_size and mtime_ns >= 0:
+        return cached[2]
     with open(apath, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if mtime_ns >= 0:
-        _PACKET_CACHE[apath] = (mtime_ns, data)
+        _PACKET_CACHE[apath] = (mtime_ns, st_size, data)
     return data
 
 
@@ -3256,6 +2070,19 @@ def _inspect_xor_residual(residual_body, kind: str, waived_regions: Optional[Seq
         info["center_mm"] = ctr
         if info["severity"] == "SLIVER_WARN":
             sliver_vol_mm3 += vol_mm3
+        elif info["severity"] == "FAIL":
+            try:
+                lfaces = lp.faces
+                f_hints = []
+                for fi in range(int(lfaces.count)):
+                    fh = _describe_face_hint(lfaces.item(fi))
+                    if fh:
+                        f_hints.append(fh)
+                f_hints.sort(key=lambda h: float(h.get("area_mm2") or 0.0), reverse=True)
+                if f_hints:
+                    info["dominant_faces"] = f_hints[:2]
+            except Exception:
+                pass
         waiver = is_defect_waived(ctr, waived_regions)
         if waiver:
             info["waived"] = True
@@ -3289,6 +2116,378 @@ def compute_clean_fingerprint(design, custom_records: Optional[Sequence[dict]] =
     )
 
 
+def _collect_hausdorff_outliers_mm(
+    src: Sequence[Sequence[float]],
+    dst: Sequence[Sequence[float]],
+    tol_mm: float,
+    max_outliers: int = 48,
+) -> List[Tuple[float, Tuple[float, float, float]]]:
+    """Return worst `(dist_mm, (x, y, z))` points in `src` whose nearest point in `dst` exceeds `tol_mm`."""
+    if not src or not dst:
+        return []
+    tol_sq = tol_mm * tol_mm
+    dst_t = [(float(q[0]), float(q[1]), float(q[2])) for q in dst]
+    grid = defaultdict(list)
+    floor = math.floor
+    for q in dst_t:
+        grid[(floor(q[0]), floor(q[1]), floor(q[2]))].append(q)
+    shells = _HAUSDORFF_SHELLS
+    r2_unit_sq = shells[-1][0]
+    grid_get = grid.get
+    outliers: List[Tuple[float, Tuple[float, float, float]]] = []
+
+    for p in src:
+        p0, p1, p2 = float(p[0]), float(p[1]), float(p[2])
+        kx, ky, kz = floor(p0), floor(p1), floor(p2)
+        best_sq = float("inf")
+        found = False
+        for r_unit_sq, offsets in shells:
+            for dx, dy, dz in offsets:
+                bucket = grid_get((kx + dx, ky + dy, kz + dz))
+                if bucket:
+                    found = True
+                    for q0, q1, q2 in bucket:
+                        d2 = (p0 - q0) ** 2 + (p1 - q1) ** 2 + (p2 - q2) ** 2
+                        if d2 < best_sq:
+                            best_sq = d2
+            if found and best_sq <= r_unit_sq:
+                break
+        if not found or best_sq > r2_unit_sq:
+            for q0, q1, q2 in dst_t:
+                d2 = (p0 - q0) ** 2 + (p1 - q1) ** 2 + (p2 - q2) ** 2
+                if d2 < best_sq:
+                    best_sq = d2
+                    if best_sq <= tol_sq:
+                        break
+        if best_sq > tol_sq:
+            outliers.append((math.sqrt(best_sq), (p0, p1, p2)))
+
+    outliers.sort(key=lambda item: item[0], reverse=True)
+    floor_mm = float(outliers[max_outliers][0]) if len(outliers) > max_outliers else 0.0
+    return outliers[:max_outliers], floor_mm
+
+
+def _min_dist_point_to_face_cm(pt_cm, face, cur_best_cm: float) -> Optional[float]:
+    """Exact point-to-BRepFace surface distance in cm (works on BOTH live AND transient bodies!)."""
+    try:
+        bb = face.boundingBox
+        dx = max(float(bb.minPoint.x) - float(pt_cm.x), 0.0, float(pt_cm.x) - float(bb.maxPoint.x))
+        dy = max(float(bb.minPoint.y) - float(pt_cm.y), 0.0, float(pt_cm.y) - float(bb.maxPoint.y))
+        dz = max(float(bb.minPoint.z) - float(pt_cm.z), 0.0, float(pt_cm.z) - float(bb.maxPoint.z))
+        if (dx * dx + dy * dy + dz * dz) >= cur_best_cm * cur_best_cm:
+            return None
+    except Exception:
+        pass
+
+    best_cm: Optional[float] = None
+    try:
+        ev = face.evaluator
+        ok, prm = ev.getParameterAtPoint(pt_cm)
+        if ok and prm is not None:
+            on_face = True
+            if hasattr(ev, "isParameterOnFace"):
+                try:
+                    on_face = bool(ev.isParameterOnFace(prm))
+                except Exception:
+                    on_face = True
+            if on_face:
+                ok2, proj_pt = ev.getPointAtParameter(prm)
+                if ok2 and proj_pt is not None:
+                    d = float(pt_cm.distanceTo(proj_pt))
+                    best_cm = d
+    except Exception:
+        pass
+
+    # If projection landed outside face trim bounds (or failed), check boundary edges!
+    if best_cm is None:
+        edges = getattr(face, "edges", None)
+        if edges is not None and hasattr(edges, "count"):
+            for ei in range(int(edges.count)):
+                try:
+                    e = edges.item(ei)
+                    eev = e.evaluator
+                    ok_e, p_e = eev.getParameterAtPoint(pt_cm)
+                    if ok_e:
+                        ok_r, p_min, p_max = eev.getParameterExtents()
+                        if ok_r:
+                            p_clamped = max(float(p_min), min(float(p_max), float(p_e)))
+                        else:
+                            p_clamped = float(p_e)
+                        ok_p, ept = eev.getPointAtParameter(p_clamped)
+                        if ok_p and ept is not None:
+                            d = float(pt_cm.distanceTo(ept))
+                            if best_cm is None or d < best_cm:
+                                best_cm = d
+                except Exception:
+                    continue
+    return best_cm
+
+
+def _min_dist_point_to_bodies_mm(pt_mm: Tuple[float, float, float], bodies: Sequence) -> Optional[float]:
+    """Exact point-to-B-Rep-surface distance in mm for BOTH live AND transient TemporaryBRepManager bodies."""
+    if adsk is None or not bodies:
+        return None
+    try:
+        app = adsk.core.Application.get()
+        mmgr = getattr(app, "measureManager", None)
+        pt_cm = adsk.core.Point3D.create(pt_mm[0] / 10.0, pt_mm[1] / 10.0, pt_mm[2] / 10.0)
+        pc_enum = getattr(getattr(adsk, "fusion", None), "PointContainment", None)
+        inside_val = getattr(pc_enum, "PointInsidePointContainment", 0) if pc_enum is not None else 0
+        on_val = getattr(pc_enum, "PointOnPointContainment", 1) if pc_enum is not None else 1
+
+        best_mm: Optional[float] = None
+        for b in bodies:
+            is_inside = False
+            if hasattr(b, "pointContainment"):
+                try:
+                    pc = b.pointContainment(pt_cm)
+                    if pc == on_val:
+                        return 0.0
+                    is_inside = (pc == inside_val)
+                except Exception:
+                    pass
+
+            # Only use MeasureManager on non-transient live bodies when point is strictly outside
+            # (transient TemporaryBRepManager bodies raise in measureMinimumDistance, and interior
+            # points can return 0.0 instead of distance to the surface boundary!).
+            is_transient = bool(getattr(b, "isTransient", False))
+            measured_via_mmgr = False
+            if mmgr is not None and not is_transient and not is_inside:
+                try:
+                    res = mmgr.measureMinimumDistance(pt_cm, b)
+                    val_cm = getattr(res, "value", None)
+                    if val_cm is not None:
+                        d_mm = abs(float(val_cm)) * 10.0
+                        measured_via_mmgr = True
+                        if best_mm is None or d_mm < best_mm:
+                            best_mm = d_mm
+                            if best_mm <= 1e-4:
+                                return 0.0
+                except Exception:
+                    measured_via_mmgr = False
+
+            if not measured_via_mmgr:
+                # Exact SurfaceEvaluator / CurveEvaluator projection on bbox-pruned BRepFaces
+                # (works cleanly for transient bodies AND interior points!)
+                faces = getattr(b, "faces", None)
+                if faces is not None and hasattr(faces, "count"):
+                    cur_best_cm = (best_mm / 10.0) if best_mm is not None else float("inf")
+                    body_best_cm: Optional[float] = None
+                    for fi in range(int(faces.count)):
+                        d_cm = _min_dist_point_to_face_cm(pt_cm, faces.item(fi), cur_best_cm)
+                        if d_cm is not None and (body_best_cm is None or d_cm < body_best_cm):
+                            body_best_cm = d_cm
+                            if body_best_cm < cur_best_cm:
+                                cur_best_cm = body_best_cm
+                                if cur_best_cm <= 1e-5:
+                                    return 0.0
+                    if body_best_cm is not None:
+                        d_mm = body_best_cm * 10.0
+                        if best_mm is None or d_mm < best_mm:
+                            best_mm = d_mm
+        return best_mm
+    except Exception:
+        return None
+
+
+def _describe_face_hint(face) -> dict:
+    """Extract compact, actionable geometric descriptor for a problematic BRepFace."""
+    out: Dict[str, Any] = {}
+    try:
+        a = getattr(face, "area", None)
+        if a is not None:
+            out["area_mm2"] = round(float(a) * 100.0, 3)
+    except Exception:
+        pass
+    try:
+        bb = face.boundingBox
+        out["bbox_mm"] = [
+            round(float(bb.minPoint.x) * 10.0, 3), round(float(bb.minPoint.y) * 10.0, 3), round(float(bb.minPoint.z) * 10.0, 3),
+            round(float(bb.maxPoint.x) * 10.0, 3), round(float(bb.maxPoint.y) * 10.0, 3), round(float(bb.maxPoint.z) * 10.0, 3),
+        ]
+    except Exception:
+        pass
+    try:
+        c = getattr(face, "centroid", None)
+        if c is not None:
+            out["center_mm"] = [round(float(c.x) * 10.0, 3), round(float(c.y) * 10.0, 3), round(float(c.z) * 10.0, 3)]
+    except Exception:
+        pass
+    try:
+        g = getattr(face, "geometry", None)
+        if g is not None:
+            st = int(getattr(g, "surfaceType", -1))
+            out["surface_type"] = SURFACE_TYPE_NAMES.get(st, str(st))
+            n = getattr(g, "normal", None)
+            if n is not None:
+                out["normal"] = [round(float(n.x), 4), round(float(n.y), 4), round(float(n.z), 4)]
+            ax = getattr(g, "axis", None)
+            if ax is not None:
+                out["axis"] = [round(float(ax.x), 4), round(float(ax.y), 4), round(float(ax.z), 4)]
+            rad = getattr(g, "radius", None)
+            if rad is not None:
+                out["radius_mm"] = round(float(rad) * 10.0, 3)
+            mrad = getattr(g, "minorRadius", None)
+            if mrad is not None:
+                out["minor_radius_mm"] = round(float(mrad) * 10.0, 3)
+    except Exception:
+        pass
+    return out
+
+
+def _find_nearest_face_hint_on_bodies(pt_mm: Tuple[float, float, float], bodies: Sequence) -> Optional[dict]:
+    """Find the owning/closest BRepFace to `pt_mm` on `bodies` and return its compact geometric descriptor."""
+    px, py, pz = float(pt_mm[0]), float(pt_mm[1]), float(pt_mm[2])
+    best_face = None
+    best_score = float("inf")
+    for b in bodies or ():
+        faces = getattr(b, "faces", None)
+        if faces is None or not hasattr(faces, "count"):
+            continue
+        for fi in range(int(faces.count)):
+            f = faces.item(fi)
+            try:
+                bb = f.boundingBox
+                mnx, mny, mnz = float(bb.minPoint.x) * 10.0, float(bb.minPoint.y) * 10.0, float(bb.minPoint.z) * 10.0
+                mxx, mxy, mxz = float(bb.maxPoint.x) * 10.0, float(bb.maxPoint.y) * 10.0, float(bb.maxPoint.z) * 10.0
+                dx = max(mnx - px, 0.0, px - mxx)
+                dy = max(mny - py, 0.0, py - mxy)
+                dz = max(mnz - pz, 0.0, pz - mxz)
+                bb_d2 = dx * dx + dy * dy + dz * dz
+                if bb_d2 > best_score + 1e-6:
+                    continue
+                c = getattr(f, "centroid", None)
+                if c is not None:
+                    cx, cy, cz = float(c.x) * 10.0, float(c.y) * 10.0, float(c.z) * 10.0
+                    c_d2 = (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2
+                else:
+                    c_d2 = bb_d2
+                # Primary sort by AABB distance (0 if point is inside face bbox), tie-break by centroid distance
+                score = bb_d2 * 1000.0 + c_d2 * 1e-3
+                if score < best_score:
+                    best_score = score
+                    best_face = f
+            except Exception:
+                continue
+    return _describe_face_hint(best_face) if best_face is not None else None
+
+
+def _build_hausdorff_face_defects(
+    confirmed_outliers: Sequence[Tuple[float, Tuple[float, float, float], str]],
+    old_bodies: Sequence,
+    new_bodies: Sequence,
+    waived_regions: Optional[Sequence[dict]] = None,
+    *,
+    cluster_radius_mm: float = 3.0,
+    max_clusters: int = 12,
+) -> List[dict]:
+    """Cluster Hausdorff outlier points into actionable MISSING/EXTRA regions with owning face hints."""
+    if not confirmed_outliers:
+        return []
+    r2 = cluster_radius_mm * cluster_radius_mm
+    ordered = sorted(confirmed_outliers, key=lambda x: x[0], reverse=True)
+    clusters: List[dict] = []
+    for err_mm, pt, kind in ordered:
+        px, py, pz = float(pt[0]), float(pt[1]), float(pt[2])
+        placed = False
+        for cl in clusters:
+            if cl["kind"] != kind:
+                continue
+            cx, cy, cz = cl["worst_pt"]
+            if (px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2 <= r2:
+                cl["pts"].append((px, py, pz))
+                if err_mm > cl["max_err_mm"]:
+                    cl["max_err_mm"] = err_mm
+                    cl["worst_pt"] = (px, py, pz)
+                placed = True
+                break
+        if not placed:
+            clusters.append({
+                "kind": kind,
+                "max_err_mm": float(err_mm),
+                "worst_pt": (px, py, pz),
+                "pts": [(px, py, pz)],
+            })
+
+    clusters.sort(key=lambda c: c["max_err_mm"], reverse=True)
+    defects: List[dict] = []
+    for cl in clusters[:max_clusters]:
+        pts = cl["pts"]
+        wx, wy, wz = cl["worst_pt"]
+        ctr = [round(wx, 3), round(wy, 3), round(wz, 3)]
+        bb = [
+            round(min(p[0] for p in pts), 3), round(min(p[1] for p in pts), 3), round(min(p[2] for p in pts), 3),
+            round(max(p[0] for p in pts), 3), round(max(p[1] for p in pts), 3), round(max(p[2] for p in pts), 3),
+        ]
+        src_bodies = old_bodies if cl["kind"] == "MISSING" else new_bodies
+        fhint = _find_nearest_face_hint_on_bodies(cl["worst_pt"], src_bodies)
+        waiver = is_defect_waived(ctr, waived_regions)
+        entry: Dict[str, Any] = {
+            "kind": cl["kind"],
+            "source": "hausdorff_fallback",
+            "severity": "FAIL",
+            "max_err_mm": round(cl["max_err_mm"], 4),
+            "center_mm": ctr,
+            "bbox_mm": bb,
+            "sample_count": len(pts),
+            "waived": bool(waiver),
+        }
+        if waiver:
+            entry["waiver_reason"] = waiver
+        if fhint:
+            entry["face_hint"] = fhint
+            entry["face_types"] = {fhint.get("surface_type", "Unknown"): 1}
+        defects.append(entry)
+    return defects
+
+
+def _refine_hausdorff_against_bodies_mm(
+    raw_hausdorff_mm: float,
+    pts_o: Sequence[Sequence[float]],
+    pts_n: Sequence[Sequence[float]],
+    old_bodies: Sequence,
+    new_bodies: Sequence,
+    tol_mm: float,
+) -> Tuple[float, bool, List[Tuple[float, Tuple[float, float, float], str]]]:
+    """Refine Hausdorff outliers against exact B-Rep surfaces and return `(refined_mm, did_refine, confirmed_outliers)`."""
+    if raw_hausdorff_mm <= tol_mm:
+        return raw_hausdorff_mm, False, []
+
+    out_o, floor_o = _collect_hausdorff_outliers_mm(pts_o, pts_n, tol_mm)
+    out_n, floor_n = _collect_hausdorff_outliers_mm(pts_n, pts_o, tol_mm)
+    if not out_o and not out_n:
+        return raw_hausdorff_mm, False, []
+
+    # Never drop below the largest uninspected outlier beyond the top-N cap (prevents false PASS)
+    uninspected_floor = max(floor_o, floor_n)
+    raw_tagged = [(d, pt, "MISSING") for d, pt in out_o] + [(d, pt, "EXTRA") for d, pt in out_n]
+    refined_worst = uninspected_floor
+    measured_any = False
+    confirmed: List[Tuple[float, Tuple[float, float, float], str]] = []
+    for pt_dist, pt in out_o:
+        surf_d = _min_dist_point_to_bodies_mm(pt, new_bodies)
+        if surf_d is None:
+            return raw_hausdorff_mm, False, raw_tagged
+        measured_any = True
+        if surf_d > refined_worst:
+            refined_worst = surf_d
+        if surf_d > tol_mm:
+            confirmed.append((surf_d, pt, "MISSING"))
+    for pt_dist, pt in out_n:
+        surf_d = _min_dist_point_to_bodies_mm(pt, old_bodies)
+        if surf_d is None:
+            return raw_hausdorff_mm, False, raw_tagged
+        measured_any = True
+        if surf_d > refined_worst:
+            refined_worst = surf_d
+        if surf_d > tol_mm:
+            confirmed.append((surf_d, pt, "EXTRA"))
+
+    if not measured_any:
+        return raw_hausdorff_mm, False, raw_tagged
+    return min(raw_hausdorff_mm, refined_worst), True, confirmed
+
+
 def _compare_body_group_xor(
     tbm,
     old_t_bodies: Sequence,
@@ -3298,6 +2497,7 @@ def _compare_body_group_xor(
     waived_regions: Optional[Sequence[dict]] = None,
     hausdorff_tol_mm: float = 0.05,
     always_hausdorff: bool = False,
+    keep_residual_bodies: bool = False,
 ) -> dict:
     """Shared ASM Boolean XOR, `t_eff` sliver filter, and lazy Hausdorff comparator for a matched body group."""
     parity_method = "xor_exact"
@@ -3306,6 +2506,8 @@ def _compare_body_group_xor(
     missing_vol_mm3 = 0.0
     extra_vol_mm3 = 0.0
     xor_error = None
+    missing_tb = None
+    extra_tb = None
 
     try:
         old_u = _union_transient_bodies(tbm, old_t_bodies)
@@ -3315,18 +2517,24 @@ def _compare_body_group_xor(
         m_res = tbm.copy(old_u)
         if not tbm.booleanOperation(m_res, tbm.copy(new_u), adsk.fusion.BooleanTypes.DifferenceBooleanType):
             raise RuntimeError("booleanOperation(Old \\ New) returned False.")
-        missing_vol_mm3 = round(float(m_res.volume) * 1000.0, 5) if m_res.lumps.count > 0 else 0.0
+        if m_res.lumps.count > 0:
+            missing_vol_mm3 = round(float(m_res.volume) * 1000.0, 5)
+            missing_tb = m_res
         missing_defects, sl_m = _inspect_xor_residual(m_res, "MISSING", waived_regions)
 
         # Extra = New \ Old (reuse fresh transient copies new_u and old_u directly — zero extra copies!)
         if not tbm.booleanOperation(new_u, old_u, adsk.fusion.BooleanTypes.DifferenceBooleanType):
             raise RuntimeError("booleanOperation(New \\ Old) returned False.")
-        extra_vol_mm3 = round(float(new_u.volume) * 1000.0, 5) if new_u.lumps.count > 0 else 0.0
+        if new_u.lumps.count > 0:
+            extra_vol_mm3 = round(float(new_u.volume) * 1000.0, 5)
+            extra_tb = new_u
         extra_defects, sl_e = _inspect_xor_residual(new_u, "EXTRA", waived_regions)
         sliver_total_mm3 = sl_m + sl_e
     except Exception as exc:
         parity_method = "hausdorff_fallback"
         xor_error = str(exc)
+        missing_tb = None
+        extra_tb = None
 
     grp_defects = missing_defects + extra_defects
     shifted_pairs = pair_shifted_defects(grp_defects)
@@ -3335,6 +2543,8 @@ def _compare_body_group_xor(
     sliver_pct = (sliver_total_mm3 / max(float(old_vol_mm3), 1e-6)) * 100.0
 
     hausdorff_skipped = False
+    hausdorff_surface_refined = False
+    hausdorff_defects: List[dict] = []
     if parity_method == "xor_exact" and not always_hausdorff and (missing_vol_mm3 + extra_vol_mm3) <= 1e-3:
         hausdorff_mm = 0.0
         hausdorff_skipped = True
@@ -3348,31 +2558,91 @@ def _compare_body_group_xor(
         pts_n = []
         for nb in new_live_bodies:
             pts_n.extend(_extract_body_feature_points_mm(nb))
-        hausdorff_mm = round(bidirectional_point_hausdorff_mm(pts_o, pts_n), 4)
+        raw_h = bidirectional_point_hausdorff_mm(pts_o, pts_n)
+        confirmed_outliers: List[Tuple[float, Tuple[float, float, float], str]] = []
+        if parity_method == "hausdorff_fallback" and raw_h > hausdorff_tol_mm:
+            raw_h, hausdorff_surface_refined, confirmed_outliers = _refine_hausdorff_against_bodies_mm(
+                raw_h, pts_o, pts_n, old_t_bodies, new_live_bodies, hausdorff_tol_mm
+            )
+            if confirmed_outliers:
+                hausdorff_defects = _build_hausdorff_face_defects(
+                    confirmed_outliers, old_t_bodies, new_live_bodies, waived_regions
+                )
+                grp_defects = grp_defects + hausdorff_defects
+                unwaived_fails = [d for d in grp_defects if d["severity"] == "FAIL" and not d.get("waived")]
+                waived_cnt = sum(1 for d in grp_defects if d.get("waived"))
+        hausdorff_mm = round(raw_h, 4)
 
     reasons = []
     if unwaived_fails:
-        reasons.append(f"{len(unwaived_fails)} unwaived XOR defect lump(s)")
+        label = "Hausdorff outlier cluster(s)" if parity_method == "hausdorff_fallback" else "XOR defect lump(s)"
+        reasons.append(f"{len(unwaived_fails)} unwaived {label}")
     if sliver_pct > 0.01:
         reasons.append(f"cumulative sliver volume {sliver_pct:.4f}% > 0.01%")
-    if parity_method == "hausdorff_fallback" and hausdorff_mm > hausdorff_tol_mm:
+    if parity_method == "hausdorff_fallback" and hausdorff_mm > hausdorff_tol_mm and (unwaived_fails or not hausdorff_defects):
         reasons.append(f"Hausdorff fallback {hausdorff_mm:.4f} mm > {hausdorff_tol_mm} mm (XOR err: {xor_error})")
 
-    return {
-        "status": "PASS" if not reasons else "FAIL",
-        "parity_method": parity_method,
-        "xor_error": xor_error,
-        "missing_vol_mm3": missing_vol_mm3,
-        "extra_vol_mm3": extra_vol_mm3,
-        "sliver_noise_mm3": round(sliver_total_mm3, 5),
-        "hausdorff_mm": hausdorff_mm,
-        "hausdorff_skipped_exact_xor": hausdorff_skipped,
-        "unwaived_defects": len(unwaived_fails),
-        "waived_defects": waived_cnt,
-        "defects": grp_defects,
-        "shifted_pairs": shifted_pairs,
-        "reasons": reasons,
+    problem_faces = [
+        {
+            "kind": d.get("kind"), "center_mm": d.get("center_mm"), "bbox_mm": d.get("bbox_mm"),
+            **({"max_err_mm": d["max_err_mm"]} if d.get("max_err_mm") is not None else {}),
+            **(
+                {"vol_mm3": d["volume_mm3"] if d.get("volume_mm3") is not None else d["vol_mm3"]}
+                if (d.get("volume_mm3") is not None or d.get("vol_mm3") is not None)
+                else {}
+            ),
+            **({"face_hint": d["face_hint"]} if d.get("face_hint") else (
+                {"dominant_faces": d["dominant_faces"]} if d.get("dominant_faces") else (
+                    {"face_types": d["face_types"]} if d.get("face_types") else {}
+                )
+            )),
+        }
+        for d in unwaived_fails[:12]
+    ]
+    res_out = {
+        "status": "PASS" if not reasons else "FAIL", "parity_method": parity_method, "xor_error": xor_error,
+        "missing_vol_mm3": missing_vol_mm3, "extra_vol_mm3": extra_vol_mm3, "sliver_noise_mm3": round(sliver_total_mm3, 5),
+        "hausdorff_mm": hausdorff_mm, "hausdorff_skipped_exact_xor": hausdorff_skipped,
+        "hausdorff_surface_refined": hausdorff_surface_refined, "unwaived_defects": len(unwaived_fails),
+        "waived_defects": waived_cnt, "defects": grp_defects, "problem_faces": problem_faces,
+        "shifted_pairs": shifted_pairs, "reasons": reasons,
     }
+    if keep_residual_bodies:
+        res_out["_missing_body"], res_out["_extra_body"] = missing_tb, extra_tb
+    return res_out
+
+
+def _thread_specs_match(
+    expected: dict,
+    actual: dict,
+    *,
+    check_modeled: bool = False,
+    tol_mm: Optional[float] = None,
+    expected_loc: Optional[Sequence[float]] = None,
+) -> Tuple[bool, float]:
+    """Compare thread designation/class/internal/modeled metadata and optional 3D location."""
+    edes = str(expected.get("designation") or "").strip().lower().replace("×", "x")
+    ades = str(actual.get("designation") or "").strip().lower().replace("×", "x")
+    if edes != ades and (check_modeled or (edes and ades)):
+        return False, float("inf")
+    ecls = str(expected.get("thread_class") or "").strip().lower()
+    acls = str(actual.get("thread_class") or "").strip().lower()
+    if ecls != acls and (check_modeled or (ecls and acls)):
+        return False, float("inf")
+    eint, aint = expected.get("is_internal"), actual.get("is_internal")
+    if eint is not None and aint is not None and bool(eint) != bool(aint):
+        return False, float("inf")
+    if check_modeled and bool(expected.get("is_modeled", False)) != bool(actual.get("is_modeled", False)):
+        return False, float("inf")
+    eloc = expected_loc if expected_loc is not None else expected.get("location_mm")
+    aloc = actual.get("location_mm")
+    if eloc and aloc and len(eloc) >= 3 and len(aloc) >= 3:
+        dist = math.sqrt(sum((float(aloc[k]) - float(eloc[k])) ** 2 for k in range(3)))
+    else:
+        dist = 0.0
+    if tol_mm is not None and dist > tol_mm:
+        return False, dist
+    return True, dist
 
 
 def verify_cad_parity(
@@ -3382,6 +2652,8 @@ def verify_cad_parity(
     waived_regions: Optional[Sequence[dict]] = None,
     approved_dropped_orphans: Optional[Sequence[str]] = None,
     approved_material_changes: Optional[Sequence[str]] = None,
+    approved_dropped_cots: Optional[Sequence[str]] = None,
+    approved_cots_replacements: Optional[dict] = None,
     allow_same_document: bool = False,
     hausdorff_tol_mm: float = 0.05,
     build_triptych_path: Optional[str] = None,
@@ -3486,6 +2758,36 @@ def verify_cad_parity(
         if not is_defect_waived(u_ctr, waived_regions):
             layer1_failures.append({"kind": "extra_body", "new_key": u["key"], "volume_mm3": u["volume_mm3"]})
 
+    # Per-group XOR cache keyed by (group_key, smt_mtime_ns, smt_size, t_global, waived_regions, tol, live vol/area/bbox/com)
+    xor_cache_path = None
+    xor_cache: Dict[str, Any] = {}
+    xor_cache_dirty = False
+    xor_cache_hits = 0
+    xor_cache_misses = 0
+    smt_mtime_ns = None
+    smt_size = None
+    if smt_path and os.path.isfile(smt_path):
+        try:
+            st_smt = os.stat(smt_path)
+            smt_mtime_ns = int(st_smt.st_mtime_ns)
+            smt_size = int(st_smt.st_size)
+            xor_cache_path = os.path.join(os.path.dirname(os.path.abspath(smt_path)), ".parity_xor_cache.json")
+        except Exception:
+            xor_cache = {}
+            xor_cache_path = None
+        if xor_cache_path is not None and os.path.isfile(xor_cache_path):
+            try:
+                with open(xor_cache_path, "r", encoding="utf-8") as fh:
+                    loaded_xc = json.load(fh)
+                if isinstance(loaded_xc, dict) and loaded_xc.get("schema") == 1:
+                    xor_cache = dict(loaded_xc.get("entries") or {})
+                else:
+                    xor_cache = {}
+                    xor_cache_dirty = True
+            except Exception:
+                xor_cache = {}
+                xor_cache_dirty = True
+
     for grp in groups:
         o_idxs = grp["old_indices"]
         n_idxs = grp["new_indices"]
@@ -3511,15 +2813,60 @@ def verify_cad_parity(
             if org and nrg:
                 rog_err_mm = round(max(abs(nrg[k] - org[k]) for k in range(3)), 4)
 
-        # Tier 2: Shared Bidirectional ASM Boolean XOR + Dual-Metric t_eff + Hausdorff
-        cmp_res = _compare_body_group_xor(
-            tbm,
-            [old_t_bodies[i] for i in o_idxs],
-            [new_live_bodies[j] for j in n_idxs],
-            old_vol,
-            waived_regions=waived_regions,
-            hausdorff_tol_mm=hausdorff_tol_mm,
-        )
+        # Tier 2: Shared Bidirectional ASM Boolean XOR + Dual-Metric t_eff + Hausdorff (per-group cached!)
+        grp_cache_key = None
+        grp_sig = None
+        cmp_res = None
+        if xor_cache_path is not None:
+            grp_cache_key = json.dumps([sorted(o_keys), sorted(n_keys)], separators=(",", ":"))
+            live_sigs = sorted(
+                (
+                    round(float(new_recs[j].get("volume_mm3") or 0.0), 4),
+                    round(float(new_recs[j].get("area_mm2") or 0.0), 4),
+                    [round(float(v), 3) for v in (new_recs[j].get("bbox_mm") or [])],
+                    [round(float(v), 3) for v in (new_recs[j].get("com_mm") or [])],
+                    [round(float(v), 4) for v in (new_recs[j].get("radius_of_gyration_mm") or [])],
+                    int((new_recs[j].get("tier1") or {}).get("face_count") or new_recs[j].get("face_count") or 0),
+                    int((new_recs[j].get("tier1") or {}).get("edge_count") or new_recs[j].get("edge_count") or 0),
+                )
+                for j in n_idxs
+            )
+            grp_sig = hashlib.sha256(
+                json.dumps(
+                    {
+                        "smt_mtime_ns": smt_mtime_ns,
+                        "smt_size": smt_size,
+                        "t_global": [round(float(v), 6) for v in t_global] if has_t_global else None,
+                        "hausdorff_tol_mm": round(float(hausdorff_tol_mm), 6),
+                        "waived_regions": waived_regions or [],
+                        "body_count": len(n_idxs),
+                        "live": live_sigs,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()[:24]
+            cached_entry = xor_cache.get(grp_cache_key)
+            if isinstance(cached_entry, dict) and cached_entry.get("sig") == grp_sig and isinstance(cached_entry.get("result"), dict):
+                cmp_res = dict(cached_entry["result"])
+                cmp_res["xor_cache_hit"] = True
+                xor_cache_hits += 1
+
+        if cmp_res is None:
+            xor_cache_misses += 1
+            cmp_res = _compare_body_group_xor(
+                tbm,
+                [old_t_bodies[i] for i in o_idxs],
+                [new_live_bodies[j] for j in n_idxs],
+                old_vol,
+                waived_regions=waived_regions,
+                hausdorff_tol_mm=hausdorff_tol_mm,
+            )
+            cmp_res["xor_cache_hit"] = False
+            if grp_cache_key is not None and grp_sig is not None:
+                xor_cache[grp_cache_key] = {"sig": grp_sig, "result": {k: v for k, v in cmp_res.items() if k != "xor_cache_hit"}}
+                xor_cache_dirty = True
+
         grp_defects = cmp_res["defects"]
         grp_reasons = cmp_res["reasons"]
         for d in grp_defects:
@@ -3537,6 +2884,7 @@ def verify_cad_parity(
             "new_keys": n_keys,
             "status": status,
             "parity_method": cmp_res["parity_method"],
+            "xor_cache_hit": bool(cmp_res.get("xor_cache_hit", False)),
             "old_vol_mm3": round(old_vol, 4),
             "new_vol_mm3": round(new_vol, 4),
             "vol_err_pct": round(vol_err_pct, 5),
@@ -3552,6 +2900,15 @@ def verify_cad_parity(
             "shifted_pairs": cmp_res["shifted_pairs"],
             "reasons": grp_reasons,
         })
+
+    if xor_cache_dirty and xor_cache_path is not None:
+        try:
+            tmp_xc = f"{xor_cache_path}.{os.getpid()}.tmp"
+            with open(tmp_xc, "w", encoding="utf-8") as fh:
+                json.dump({"schema": 1, "entries": xor_cache}, fh, separators=(",", ":"))
+            os.replace(tmp_xc, xor_cache_path)
+        except Exception:
+            pass
 
     # Layer 2: COTS Linkage, URN & 4x4 Pose Parity (globally sorted assignment, t_global aware!)
     old_cots = [c for c in packet.get("cots_manifest", []) if c.get("is_visible", True)]
@@ -3572,13 +2929,50 @@ def verify_cad_parity(
             cots_cands.append((urn_mismatch, t_mm, r_deg, i, j))
     cots_cands.sort(key=lambda x: (x[0], x[1], x[2]))
     used_oc, used_nc = set(), set()
+    # Filter Layer 2 COTS issues against explicit user-approved drops & replacements
+    dropped_cots_set = {str(x).strip().lower() for x in (approved_dropped_cots or []) if str(x).strip()}
+    repl_old_set = set()
+    repl_new_set = set()
+    if isinstance(approved_cots_replacements, dict):
+        for k, v in approved_cots_replacements.items():
+            if str(k).strip():
+                repl_old_set.add(str(k).strip().lower())
+            if str(v).strip():
+                repl_new_set.add(str(v).strip().lower())
+    elif approved_cots_replacements:
+        for item in approved_cots_replacements:
+            if isinstance(item, dict):
+                for fk in ("old", "old_component", "old_occurrence", "from"):
+                    if item.get(fk):
+                        repl_old_set.add(str(item[fk]).strip().lower())
+                for tk in ("new", "new_component", "new_occurrence", "to"):
+                    if item.get(tk):
+                        repl_new_set.add(str(item[tk]).strip().lower())
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                repl_old_set.add(str(item[0]).strip().lower())
+                repl_new_set.add(str(item[1]).strip().lower())
+            elif str(item).strip():
+                tok = str(item).strip().lower()
+                repl_old_set.add(tok)
+                repl_new_set.add(tok)
+
+    def _cots_matches(entry: dict, name_set: set) -> bool:
+        if not name_set:
+            return False
+        for key in ("component", "occurrence"):
+            val = str(entry.get(key) or "").strip().lower()
+            if val and val in name_set:
+                return True
+        df_id = str((entry.get("data_file") or {}).get("data_file_id") or "").strip().lower()
+        return bool(df_id and df_id in name_set)
+
     for urn_mismatch, t_mm, r_deg, i, j in cots_cands:
         if i in used_oc or j in used_nc:
             continue
         used_oc.add(i)
         used_nc.add(j)
         oc, nc = old_cots[i], vis_new_cots[j]
-        if urn_mismatch:
+        if urn_mismatch and not (_cots_matches(oc, repl_old_set) or _cots_matches(nc, repl_new_set)):
             cots_issues.append({
                 "kind": "cots_urn_mismatch",
                 "component": oc["component"],
@@ -3596,9 +2990,13 @@ def verify_cad_parity(
             cots_issues.append({"kind": "cots_link_lost", "component": oc["component"]})
     for i, oc in enumerate(old_cots):
         if i not in used_oc:
+            if _cots_matches(oc, dropped_cots_set) or _cots_matches(oc, repl_old_set):
+                continue
             cots_issues.append({"kind": "missing_cots", "component": oc["component"], "occurrence": oc["occurrence"]})
     for j, nc in enumerate(vis_new_cots):
         if j not in used_nc:
+            if _cots_matches(nc, repl_new_set):
+                continue
             cots_issues.append({"kind": "extra_cots", "component": nc["component"], "occurrence": nc["occurrence"]})
 
     # Layer 3: Conservation of Bodies (FAIL on any unapproved dropped orphan OR new hidden orphan!)
@@ -3613,18 +3011,24 @@ def verify_cad_parity(
     if new_orphans:
         conservation_issues.append({"kind": "new_hidden_orphans", "keys": [o["key"] for o in new_orphans]})
 
-    # Layer 4: Materials & Thread Metadata Parity (both enforced in hard_fails!)
-    approved_mats = set(approved_material_changes or [])
+    # Layer 4: Materials & Thread Metadata Parity (case-insensitive, checked on both old & new names!)
+    approved_mats = {str(x).lower() for x in (approved_material_changes or [])}
     material_issues = []
     for grp in groups:
         if len(grp["old_indices"]) == 1 and len(grp["new_indices"]) == 1:
             ro = old_recs[grp["old_indices"][0]]
             rn = new_recs[grp["new_indices"][0]]
-            if ro["material"] != rn["material"] and rn["component"] not in approved_mats and ro["component"] not in approved_mats:
+            omat = str(ro.get("material") or "None").strip()
+            nmat = str(rn.get("material") or "None").strip()
+            if (
+                omat.lower() != nmat.lower()
+                and str(rn.get("component") or "").lower() not in approved_mats
+                and str(ro.get("component") or "").lower() not in approved_mats
+            ):
                 material_issues.append({
                     "component": rn["component"],
-                    "old_material": ro["material"],
-                    "new_material": rn["material"],
+                    "old_material": omat,
+                    "new_material": nmat,
                 })
     old_threads = packet.get("threads", [])
     new_threads = _extract_thread_metadata(clean_design)
@@ -3637,19 +3041,8 @@ def verify_cad_parity(
         for j, nt in enumerate(new_threads):
             if j in used_nt:
                 continue
-            if str(ot.get("designation") or "") != str(nt.get("designation") or ""):
-                continue
-            if str(ot.get("thread_class") or "") != str(nt.get("thread_class") or ""):
-                continue
-            if ot.get("is_internal") is not None and nt.get("is_internal") is not None and bool(ot["is_internal"]) != bool(nt["is_internal"]):
-                continue
-            if bool(ot.get("is_modeled", False)) != bool(nt.get("is_modeled", False)):
-                continue
-            if ot_loc and nt.get("location_mm"):
-                d = math.sqrt(sum((nt["location_mm"][k] - ot_loc[k]) ** 2 for k in range(3)))
-            else:
-                d = 0.0
-            if d < best_d:
+            ok_t, d = _thread_specs_match(ot, nt, check_modeled=True, expected_loc=ot_loc)
+            if ok_t and d < best_d:
                 best_d = d
                 best_j = j
         if best_j is None or best_d > 0.25:
@@ -3871,6 +3264,8 @@ def verify_cad_parity(
         "1_brep_xor_hausdorff": {
             "status": "PASS" if not layer1_failures else "FAIL",
             "matched_groups": len(groups),
+            "xor_cache_hits": xor_cache_hits,
+            "xor_cache_misses": xor_cache_misses,
             "failures": layer1_failures,
             "groups": layer1_results,
             "defects": [d for d in all_defects if d["severity"] == "FAIL"][:30],
@@ -4011,25 +3406,16 @@ def _collect_target_bodies_fast(clean_design, p_selectors: Sequence[str]):
     return matches
 
 
+
+
 def verify_part_parity(
-    clean_design,
-    part_names,
-    packet_or_path,
-    *,
-    baseline_keys=None,
-    smt_indices=None,
-    waived_regions: Optional[Sequence[dict]] = None,
-    t_global: Optional[Sequence[float]] = None,
-    hausdorff_tol_mm: float = 0.05,
-    allow_same_document: bool = False,
-    require_fully_constrained_sketches: bool = True,
-    check_material: bool = True,
-    check_threads: bool = True,
-    check_neighbors: bool = True,
-    check_dfm: bool = True,
-    check_coaxial: bool = True,
-    check_hygiene: bool = True,
-    approved_material_changes: Optional[Sequence[str]] = None,
+    clean_design, part_names, packet_or_path, *, baseline_keys=None, smt_indices=None,
+    waived_regions: Optional[Sequence[dict]] = None, t_global: Optional[Sequence[float]] = None,
+    hausdorff_tol_mm: float = 0.05, allow_same_document: bool = False,
+    require_fully_constrained_sketches: bool = True, check_material: bool = True, check_threads: bool = True,
+    check_neighbors: bool = True, check_dfm: bool = True, check_coaxial: bool = True,
+    check_hygiene: bool = True, check_global: bool = True,
+    approved_material_changes: Optional[Sequence[str]] = None, render_overlay_on_fail: bool = True,
 ) -> dict:
     """Shift-left atomic per-part parity gate (XOR, sketches/features, material, threads, neighbors, DFM, coaxial)."""
     import audit_design as _ad
@@ -4052,10 +3438,8 @@ def verify_part_parity(
     new_matches = _collect_target_bodies_fast(clean_design, p_selectors)
     if not new_matches:
         return {
-            "verdict": "FAIL",
-            "elapsed_s": round(time.perf_counter() - t0, 3),
-            "part_names": p_selectors,
-            "reasons": [f"No live visible/REF custom body matching {p_selectors!r} found in '{clean_doc.name}'."],
+            "verdict": "FAIL", "xor_overlay_path": None, "elapsed_s": round(time.perf_counter() - t0, 3),
+            "part_names": p_selectors, "reasons": [f"No live visible/REF custom body matching {p_selectors!r} found in '{clean_doc.name}'."],
         }
 
     # Resolve baseline body(ies) from smt_indices, baseline_keys, part_names, or spatial IoU fallback
@@ -4069,24 +3453,15 @@ def verify_part_parity(
     else:
         old_idxs = [i for i, r in enumerate(old_recs) if any(_match_part_selector(r, ps) for ps in p_selectors)]
         if not old_idxs:
-            n_bb = [
-                min(r["bbox_mm"][0] for _, r in new_matches),
-                min(r["bbox_mm"][1] for _, r in new_matches),
-                min(r["bbox_mm"][2] for _, r in new_matches),
-                max(r["bbox_mm"][3] for _, r in new_matches),
-                max(r["bbox_mm"][4] for _, r in new_matches),
-                max(r["bbox_mm"][5] for _, r in new_matches),
-            ]
+            n_bb = [min(r["bbox_mm"][k] for _, r in new_matches) for k in range(3)] + [max(r["bbox_mm"][k] for _, r in new_matches) for k in range(3, 6)]
             scored = sorted(((_bbox_iou_mm(r["bbox_mm"], n_bb), i) for i, r in enumerate(old_recs)), reverse=True)
             if scored and scored[0][0] >= 0.05:
                 old_idxs = [scored[0][1]]
 
     if not old_idxs:
         return {
-            "verdict": "FAIL",
-            "elapsed_s": round(time.perf_counter() - t0, 3),
-            "part_names": p_selectors,
-            "reasons": [f"No baseline body matching {baseline_keys or smt_indices or p_selectors!r} found in spec_packet."],
+            "verdict": "FAIL", "xor_overlay_path": None, "elapsed_s": round(time.perf_counter() - t0, 3),
+            "part_names": p_selectors, "reasons": [f"No baseline body matching {baseline_keys or smt_indices or p_selectors!r} found in spec_packet."],
         }
 
     smt_path = packet.get("smt_path")
@@ -4115,6 +3490,13 @@ def verify_part_parity(
             old_recs[idx]["bbox_mm"] = _body_bbox_mm(tb)
             if old_recs[idx].get("com_mm"):
                 old_recs[idx]["com_mm"] = [round(v, 4) for v in _apply_matrix_pt_mm(old_recs[idx]["com_mm"], t_global)]
+        exp_v = float(old_recs[idx].get("smt_copy_volume_mm3", old_recs[idx].get("volume_mm3", 0.0)))
+        got_v = float(tb.volume) * 1000.0
+        if exp_v > 0.1 and abs(got_v - exp_v) / exp_v > 0.005:
+            raise RuntimeError(
+                f"SMT_INDEX_ORDER_CORRUPT at index {s_idx} ('{old_recs[idx]['key']}'): "
+                f"expected {exp_v:.2f} mm^3, got {got_v:.2f} mm^3."
+            )
         old_t_sel.append(tb)
         used_smt_idxs.append(s_idx)
 
@@ -4141,20 +3523,49 @@ def verify_part_parity(
         old_vol,
         waived_regions=waived_regions,
         hausdorff_tol_mm=hausdorff_tol_mm,
+        keep_residual_bodies=bool(render_overlay_on_fail),
     )
+    missing_tb = cmp_res.pop("_missing_body", None)
+    extra_tb = cmp_res.pop("_extra_body", None)
 
     # Enrich failing XOR defects with nearest cached blueprint hole/level hint (zero extra Fusion calls!)
     failing_defects = [d for d in cmp_res["defects"] if d["severity"] == "FAIL"][:20]
-    if failing_defects and smt_path:
-        bp_dir = os.path.join(os.path.dirname(os.path.abspath(smt_path)), "part_blueprints")
-        for s_idx, o_idx in zip(used_smt_idxs, old_idxs):
-            slug = _slugify_part_name(old_recs[o_idx].get("component") or old_recs[o_idx].get("key"))
-            bp_file = os.path.join(bp_dir, f"{s_idx:02d}_{slug}.json")
+    base_dir = _packet_base_dir(packet_or_path, smt_path) if smt_path else None
+    part_entry = next((p for p in (packet.get("parts") or []) if any(si in (p.get("smt_indices") or ()) for si in used_smt_idxs)), None)
+    part_dir, cached_bp_frame = (part_entry or {}).get("part_dir"), None
+    if (failing_defects or missing_tb is not None or extra_tb is not None) and base_dir:
+        smt_mtime_ns: Optional[int] = None
+        smt_size: Optional[int] = None
+        if smt_path and os.path.exists(smt_path):
+            try:
+                _st_smt = os.stat(smt_path)
+                smt_mtime_ns = int(_st_smt.st_mtime_ns)
+                smt_size = int(_st_smt.st_size)
+            except OSError:
+                pass
+        doc_cid = str((packet.get("meta") or {}).get("creation_id") or "")
+        cands = ([os.path.join(part_dir, "blueprint.json")] if part_dir else []) + [
+            p for s_idx, o_idx in zip(used_smt_idxs, old_idxs)
+            for p in (_part_blueprint_paths(base_dir, s_idx, old_recs[o_idx])[0],
+                      os.path.join(base_dir, "part_blueprints", f"{int(s_idx):02d}_{_slugify_part_name(old_recs[o_idx].get('component') or old_recs[o_idx].get('key') or f'smt_{s_idx}')}.json"))
+        ]
+        for bp_file in dict.fromkeys(cands):
             if os.path.exists(bp_file):
                 try:
                     with open(bp_file, "r", encoding="utf-8") as fh:
                         bp_cached = json.load(fh)
-                    failing_defects = _attribute_xor_defects(failing_defects, bp_cached)
+                    if not isinstance(bp_cached, dict):
+                        continue
+                    bp_fresh = (
+                        (smt_mtime_ns is None or bp_cached.get("smt_mtime_ns") == smt_mtime_ns)
+                        and (smt_size is None or bp_cached.get("smt_size") == smt_size)
+                        and (not doc_cid or bp_cached.get("creation_id") == doc_cid)
+                    )
+                    if not bp_fresh:
+                        continue
+                    cached_bp_frame = bp_cached.get("frame")
+                    if failing_defects:
+                        failing_defects = _attribute_xor_defects(failing_defects, bp_cached)
                     break
                 except Exception:
                     pass
@@ -4194,28 +3605,31 @@ def verify_part_parity(
     if unhealthy_features:
         reasons.append(f"{len(unhealthy_features)} unhealthy feature(s)")
 
-    # 3. Material parity vs baseline (strict case-insensitive equality matching verify_cad_parity)
+    # 3. Material parity vs baseline (case-insensitive, honoring approved_material_changes on old & new names)
     material_mismatches = []
     if check_material:
         approved_mc = {str(x).lower() for x in (approved_material_changes or [])}
+        old_comps_l = {str(old_recs[i].get("component") or "").lower() for i in old_idxs}
         old_mats = {str(old_recs[i].get("material") or "None").strip() for i in old_idxs}
         old_mats_l = {m.lower() for m in old_mats}
-        for _, nrec in new_matches:
-            cname = str(nrec.get("component") or "")
-            nmat = str(nrec.get("material") or "None").strip()
-            if cname.lower() in approved_mc:
-                continue
-            if old_mats_l and nmat.lower() not in old_mats_l:
-                material_mismatches.append({
-                    "component": cname,
-                    "expected": sorted(old_mats),
-                    "actual": nmat,
-                })
+        if not (old_comps_l & approved_mc):
+            for _, nrec in new_matches:
+                cname = str(nrec.get("component") or "")
+                nmat = str(nrec.get("material") or "None").strip()
+                if cname.lower() in approved_mc:
+                    continue
+                if old_mats_l and nmat.lower() not in old_mats_l:
+                    material_mismatches.append({
+                        "component": cname,
+                        "expected": sorted(old_mats),
+                        "actual": nmat,
+                    })
         if material_mismatches:
             reasons.append(f"Material mismatch on {len(material_mismatches)} body(ies): {material_mismatches[:3]}")
 
-    # 4. Thread parity vs baseline packet["threads"] inside part bbox (with t_global transform!)
+    # 4. Thread parity vs baseline packet["threads"] inside part bbox (unified with verify_cad_parity: check_modeled=True, tol_mm=0.25 + extra threads)
     missing_threads = []
+    extra_threads = []
     if check_threads and packet.get("threads"):
         part_bb = [
             min(old_recs[i]["bbox_mm"][0] for i in old_idxs) - 1.5,
@@ -4243,45 +3657,44 @@ def verify_part_parity(
             )
             if in_comp or in_bb:
                 expected_threads.append((th, loc_clean))
-        if expected_threads:
-            live_threads = _extract_thread_metadata(
-                clean_design, only_comp_ids=seen_comps or None
-            )
-            for eth, eloc_clean in expected_threads:
-                edes = str(eth.get("designation") or "").lower().replace("×", "x")
-                ecls = str(eth.get("thread_class") or "").strip().lower()
-                eint = eth.get("is_internal")
-                matched = False
-                for lth in live_threads:
-                    ldes = str(lth.get("designation") or "").lower().replace("×", "x")
-                    if edes and ldes and edes != ldes:
-                        continue
-                    lcls = str(lth.get("thread_class") or "").strip().lower()
-                    if ecls and lcls and ecls != lcls:
-                        continue
-                    if eint is not None and lth.get("is_internal") is not None and bool(eint) != bool(lth.get("is_internal")):
-                        continue
-                    lloc = lth.get("location_mm")
-                    if eloc_clean and lloc and len(eloc_clean) >= 3 and len(lloc) >= 3:
-                        d = math.sqrt(sum((float(eloc_clean[k]) - float(lloc[k])) ** 2 for k in range(3)))
-                        if d <= 0.5:
-                            matched = True
-                            break
-                    elif not eloc_clean:
-                        matched = True
-                        break
-                if not matched:
-                    missing_threads.append({
-                        "designation": eth.get("designation"),
-                        "thread_class": eth.get("thread_class"),
-                        "location_mm": eloc_clean,
-                    })
-            if missing_threads:
-                reasons.append(f"{len(missing_threads)} missing baseline thread(s) on part: {missing_threads[:4]}")
+        live_threads = _extract_thread_metadata(
+            clean_design, only_comp_ids=seen_comps or None
+        )
+        used_lt = set()
+        for eth, eloc_clean in expected_threads:
+            best_j = None
+            best_d = float("inf")
+            for j, lth in enumerate(live_threads):
+                if j in used_lt:
+                    continue
+                ok_m, d_mm = _thread_specs_match(eth, lth, check_modeled=True, tol_mm=0.25, expected_loc=eloc_clean)
+                if ok_m and d_mm < best_d:
+                    best_d = d_mm
+                    best_j = j
+            if best_j is not None:
+                used_lt.add(best_j)
+            else:
+                missing_threads.append({
+                    "designation": eth.get("designation"),
+                    "thread_class": eth.get("thread_class"),
+                    "is_modeled": eth.get("is_modeled"),
+                    "location_mm": eloc_clean,
+                })
+        for j, lth in enumerate(live_threads):
+            if j not in used_lt:
+                extra_threads.append({
+                    "designation": lth.get("designation"),
+                    "thread_class": lth.get("thread_class"),
+                    "location_mm": lth.get("location_mm"),
+                })
+        if missing_threads:
+            reasons.append(f"{len(missing_threads)} missing baseline thread(s) on part: {missing_threads[:4]}")
+        if extra_threads:
+            reasons.append(f"{len(extra_threads)} extra unreferenced thread(s) on part: {extra_threads[:4]}")
 
     # 5. Fast scoped neighbor interference check (< 30 ms) vs already-placed Clean parts & COTS
     neighbor_interferences = []
-    if check_neighbors:
+    if check_neighbors and check_global:
         try:
             inter = _ad.check_interferences(clean_design, focus_tops=target_comp_names)
             neighbor_interferences = inter.get("interferences", []) + inter.get("fastener_crash_interferences", [])
@@ -4292,7 +3705,7 @@ def verify_part_parity(
 
     # 6. Per-part DFM scan (FDM air-bridged cavities / steep overhangs + CNC tool-R)
     dfm_findings = []
-    if check_dfm:
+    if check_dfm and check_global:
         try:
             import cad_sdk as _sdk
             brief = _sdk.load_brief(clean_design)
@@ -4308,31 +3721,18 @@ def verify_part_parity(
 
     # 7. Local coaxial hole alignment check vs already-placed mating parts & fasteners (scoped!)
     coaxial_misalignments = []
-    if check_coaxial:
+    if check_coaxial and check_global:
         try:
-            focus_bboxes_cm = [
-                [float(v) / 10.0 for v in rec["bbox_mm"]]
-                for _, rec in new_matches
-                if rec.get("bbox_mm") and len(rec["bbox_mm"]) == 6
-            ]
+            focus_bboxes_cm = [[float(v) / 10.0 for v in rec["bbox_mm"]] for _, rec in new_matches if rec.get("bbox_mm") and len(rec["bbox_mm"]) == 6]
             try:
-                c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(
-                    clean_design.rootComponent,
-                    focus_bboxes_cm=focus_bboxes_cm,
-                    focus_parts=target_comp_names,
-                )
+                c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(clean_design.rootComponent, focus_bboxes_cm=focus_bboxes_cm, focus_parts=target_comp_names)
             except TypeError:
                 try:
-                    c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(
-                        clean_design.rootComponent,
-                        focus_bboxes_cm=focus_bboxes_cm,
-                    )
+                    c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(clean_design.rootComponent, focus_bboxes_cm=focus_bboxes_cm)
                 except TypeError:
                     c_cyls, hw_cyls = _ad._collect_live_cylinders_for_coaxial(clean_design.rootComponent)
             try:
-                coax = _ad.build_coaxial_alignment_matrix(
-                    c_cyls, cots_cylinders=hw_cyls, focus_parts=target_comp_names
-                )
+                coax = _ad.build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls, focus_parts=target_comp_names)
             except TypeError:
                 coax = _ad.build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
             for pair in coax.get("misaligned_pairs", []):
@@ -4351,7 +3751,7 @@ def verify_part_parity(
                 clean_design,
                 part_names=target_comp_names,
                 packet=packet,
-                check_global=True,
+                check_global=check_global,
             )
             if hyg_full.get("verdict") != "PASS":
                 reasons.extend(hyg_full.get("reasons", []))
@@ -4362,38 +3762,81 @@ def verify_part_parity(
             reasons.append(f"TIMELINE_HYGIENE_ERROR: {exc}")
             timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
 
+    verdict = "PASS" if not reasons else "FAIL"
+    # Lazily compute Hausdorff when exact XOR failed on a tiny (<0.05%) volumetric residual so
+    # COSMETIC_RESIDUAL_ONLY escalation can fire on xor_exact residuals (not just hausdorff_fallback!).
+    eff_hausdorff_mm = cmp_res["hausdorff_mm"]
+    if (
+        verdict == "FAIL"
+        and eff_hausdorff_mm is None
+        and float(vol_err_pct) <= 0.05
+        and (com_err_mm is None or float(com_err_mm) <= 0.05)
+        and not unconstrained_sketches
+        and not unhealthy_features
+        and not material_mismatches
+        and not missing_threads
+        and not neighbor_interferences
+        and not (isinstance(timeline_hygiene, dict) and timeline_hygiene.get("verdict") == "FAIL")
+    ):
+        try:
+            pts_o_h: List[List[float]] = []
+            for tb in old_t_sel:
+                pts_o_h.extend(_extract_body_feature_points_mm(tb))
+            pts_n_h: List[List[float]] = []
+            for nb, _ in new_matches:
+                pts_n_h.extend(_extract_body_feature_points_mm(nb))
+            if pts_o_h and pts_n_h:
+                raw_h_cos = bidirectional_point_hausdorff_mm(pts_o_h, pts_n_h)
+                if raw_h_cos > hausdorff_tol_mm:
+                    raw_h_cos, _, _ = _refine_hausdorff_against_bodies_mm(
+                        raw_h_cos, pts_o_h, pts_n_h, old_t_sel, [nb for nb, _ in new_matches], hausdorff_tol_mm
+                    )
+                eff_hausdorff_mm = round(raw_h_cos, 4)
+        except Exception:
+            eff_hausdorff_mm = None
+
+    convergence_hint = classify_convergence_hint(
+        verdict=verdict,
+        vol_err_pct=vol_err_pct,
+        com_err_mm=com_err_mm,
+        hausdorff_mm=eff_hausdorff_mm,
+        unconstrained_sketches=unconstrained_sketches,
+        unhealthy_features=unhealthy_features,
+        material_mismatches=material_mismatches,
+        missing_threads=missing_threads,
+        neighbor_interferences=neighbor_interferences,
+        timeline_hygiene=timeline_hygiene,
+    )
+
+    xor_overlay_path = None
+    if verdict == "FAIL" and render_overlay_on_fail and (missing_tb is not None or extra_tb is not None):
+        try:
+            import _part_visuals as _pv
+            ov_path = os.path.join(part_dir, "xor_overlay.jpg") if part_dir else os.path.join(
+                base_dir or _packet_base_dir(packet_or_path, smt_path), f"xor_overlay_{_slugify_part_name(p_selectors[0])}.jpg"
+            )
+            xor_overlay_path = _pv.render_xor_overlay(
+                clean_design, [b for b, _ in new_matches], missing_tb, extra_tb, ov_path,
+                frame=cached_bp_frame, dirty_creation_id=meta.get("creation_id"), allow_same_document=allow_same_document,
+            )
+        except Exception as exc:
+            warnings.append(f"render_xor_overlay skipped: {exc}")
+
     return {
-        "verdict": "PASS" if not reasons else "FAIL",
-        "elapsed_s": round(time.perf_counter() - t0, 3),
-        "part_names": p_selectors,
-        "smt_indices": used_smt_idxs,
-        "mapping_kind": f"{len(old_idxs)}:{len(new_matches)}",
-        "old_keys": o_keys,
-        "new_keys": n_keys,
-        "parity_method": cmp_res["parity_method"],
-        "old_vol_mm3": round(old_vol, 4),
-        "new_vol_mm3": round(new_vol, 4),
-        "vol_err_pct": round(vol_err_pct, 5),
-        "area_err_pct": round(area_err_pct, 5),
-        "com_err_mm": com_err_mm,
-        "missing_vol_mm3": cmp_res["missing_vol_mm3"],
-        "extra_vol_mm3": cmp_res["extra_vol_mm3"],
-        "sliver_noise_mm3": cmp_res["sliver_noise_mm3"],
-        "hausdorff_mm": cmp_res["hausdorff_mm"],
-        "hausdorff_skipped_exact_xor": cmp_res.get("hausdorff_skipped_exact_xor", False),
-        "unwaived_defects": cmp_res["unwaived_defects"],
-        "waived_defects": cmp_res["waived_defects"],
-        "unconstrained_sketches": unconstrained_sketches,
-        "spline_or_text_exempt": spline_or_text_exempt,
-        "unhealthy_features": unhealthy_features,
-        "material_mismatches": material_mismatches,
-        "missing_threads": missing_threads,
-        "neighbor_interferences": neighbor_interferences[:10],
-        "dfm_findings": dfm_findings[:10],
-        "coaxial_misalignments": coaxial_misalignments[:10],
-        "timeline_hygiene": timeline_hygiene,
-        "reasons": reasons,
-        "warnings": warnings,
-        "defects": failing_defects,
-        "shifted_pairs": cmp_res["shifted_pairs"],
+        "verdict": verdict, "convergence_hint": convergence_hint, "xor_overlay_path": xor_overlay_path,
+        "elapsed_s": round(time.perf_counter() - t0, 3), "part_names": p_selectors, "smt_indices": used_smt_idxs,
+        "mapping_kind": f"{len(old_idxs)}:{len(new_matches)}", "old_keys": o_keys, "new_keys": n_keys,
+        "parity_method": cmp_res["parity_method"], "old_vol_mm3": round(old_vol, 4), "new_vol_mm3": round(new_vol, 4),
+        "vol_err_pct": round(vol_err_pct, 5), "area_err_pct": round(area_err_pct, 5), "com_err_mm": com_err_mm,
+        "missing_vol_mm3": cmp_res["missing_vol_mm3"], "extra_vol_mm3": cmp_res["extra_vol_mm3"],
+        "sliver_noise_mm3": cmp_res["sliver_noise_mm3"], "hausdorff_mm": eff_hausdorff_mm,
+        "hausdorff_skipped_exact_xor": cmp_res.get("hausdorff_skipped_exact_xor", False) and eff_hausdorff_mm is None,
+        "hausdorff_surface_refined": cmp_res.get("hausdorff_surface_refined", False),
+        "unwaived_defects": cmp_res["unwaived_defects"], "waived_defects": cmp_res["waived_defects"],
+        "unconstrained_sketches": unconstrained_sketches, "spline_or_text_exempt": spline_or_text_exempt,
+        "unhealthy_features": unhealthy_features, "material_mismatches": material_mismatches,
+        "missing_threads": missing_threads, "neighbor_interferences": neighbor_interferences[:10],
+        "dfm_findings": dfm_findings[:10], "coaxial_misalignments": coaxial_misalignments[:10],
+        "timeline_hygiene": timeline_hygiene, "reasons": reasons, "warnings": warnings,
+        "defects": failing_defects, "problem_faces": cmp_res.get("problem_faces", []), "shifted_pairs": cmp_res["shifted_pairs"],
     }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 import inspect
 import math
@@ -370,6 +371,19 @@ def _visible_solid_bodies_with_bb_cm(occ) -> List[Tuple[Any, Optional[List[float
     return out
 
 
+def _safe_param_mm(param, default: Optional[float] = None) -> Optional[float]:
+    """Read parameter value using `cad_sdk.param_mm` so unitless/degree/text params are never blindly scaled by 10."""
+    try:
+        import cad_sdk as _sdk
+        return _sdk.param_mm(param, default=default)
+    except Exception:
+        try:
+            v = getattr(param, "value", None)
+            return float(v) * 10.0 if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+        except Exception:
+            return default
+
+
 def _safe_tl_index(tl_obj) -> Optional[int]:
     """Read `TimelineObject.index` safely (Fusion throws `InternalValidationError: res >= 0` inside collapsed groups)."""
     try:
@@ -379,10 +393,10 @@ def _safe_tl_index(tl_obj) -> Optional[int]:
         return None
 
 
-def _build_timeline_token_index(design) -> Dict[str, Tuple[Optional[int], Optional[str]]]:
-    """Build `{entityToken: (timeline_index, group_name)}` ONCE in O(T) (handles collapsed and expanded groups)."""
+def _build_timeline_token_index(design) -> Dict[str, Tuple[Optional[int], Optional[str], Optional[int]]]:
+    """Build `{entityToken: (timeline_index, group_name, group_slot)}` ONCE in O(T) (handles collapsed and expanded groups)."""
     tl = design.timeline
-    index_map: Dict[str, Tuple[Optional[int], Optional[str]]] = {}
+    index_map: Dict[str, Tuple[Optional[int], Optional[str], Optional[int]]] = {}
     for i in range(tl.count):
         item = tl.item(i)
         if getattr(item, "isGroup", False):
@@ -393,7 +407,7 @@ def _build_timeline_token_index(design) -> Dict[str, Tuple[Optional[int], Option
                 ent = getattr(sub, "entity", None)
                 tok = getattr(ent, "entityToken", None) if ent is not None else None
                 if tok and tok not in index_map:
-                    index_map[tok] = (_safe_tl_index(sub), gname)
+                    index_map[tok] = (_safe_tl_index(sub), gname, k)
         else:
             ent = getattr(item, "entity", None)
             tok = getattr(ent, "entityToken", None) if ent is not None else None
@@ -401,13 +415,221 @@ def _build_timeline_token_index(design) -> Dict[str, Tuple[Optional[int], Option
                 idx = _safe_tl_index(item)
                 pg = getattr(item, "parentGroup", None)
                 gname = getattr(pg, "name", None) if pg is not None else None
-                index_map[tok] = (idx if idx is not None else i, gname)
+                index_map[tok] = (idx if idx is not None else i, gname, None)
     return index_map
 
 
-def _timeline_index_and_group(design, entity_token: str) -> Tuple[Optional[int], Optional[str]]:
-    """Find `(timeline_index, group_name)` for a feature entity token (including inside collapsed groups)."""
-    return _build_timeline_token_index(design).get(entity_token, (None, None))
+def _collect_timeline_entity_tokens(design) -> Set[str]:
+    """Snapshot entityTokens of all current timeline leaves for Tier-3 mid-timeline rollback."""
+    toks: Set[str] = set()
+    for leaf, _grp in _iter_timeline_leaves(design.timeline):
+        ent = getattr(leaf, "entity", None)
+        tok = getattr(ent, "entityToken", None) if ent is not None else None
+        if tok:
+            toks.add(str(tok))
+    return toks
+
+
+def _snapshot_timeline_state(design) -> dict:
+    """Capture pre-edit timeline identity (tokens, object refs/ids, counts, marker) for safe Tier-3 rollback."""
+    tl = design.timeline
+    tl_count = int(getattr(tl, "count", 0) or 0)
+    marker_pos = int(getattr(tl, "markerPosition", tl_count))
+    leaves = _iter_timeline_leaves(tl)
+    tokens: Set[str] = set()
+    leaf_ids: Set[int] = set()
+    entity_ids: Set[int] = set()
+    top_item_ids: Set[int] = set()
+    pre_refs: List[Any] = []
+    untokened_counts: Counter = Counter()
+
+    for i in range(tl_count):
+        try:
+            it = tl.item(i)
+            top_item_ids.add(id(it))
+            pre_refs.append(it)
+        except Exception:
+            pass
+
+    for leaf, grp in leaves:
+        leaf_ids.add(id(leaf))
+        pre_refs.append(leaf)
+        ent = getattr(leaf, "entity", None)
+        if ent is not None:
+            entity_ids.add(id(ent))
+            pre_refs.append(ent)
+        tok = getattr(ent, "entityToken", None) if ent is not None else None
+        if tok:
+            tokens.add(str(tok))
+        else:
+            gname = getattr(grp, "name", None) if grp is not None else None
+            untokened_counts[(str(getattr(leaf, "name", "") or ""), gname)] += 1
+
+    return {
+        "tl_count": tl_count,
+        "leaf_count": len(leaves),
+        "marker_position": marker_pos,
+        "was_at_end": marker_pos >= tl_count,
+        "tokens": tokens,
+        "leaf_ids": leaf_ids,
+        "entity_ids": entity_ids,
+        "top_item_ids": top_item_ids,
+        "untokened_counts": untokened_counts,
+        "pre_refs": pre_refs,
+    }
+
+
+def _try_delete_timeline_entity(obj, method_name: str) -> bool:
+    """Invoke a Fusion delete method and treat explicit `False` or raised exceptions as failure."""
+    fn = getattr(obj, method_name, None)
+    if not callable(fn):
+        return False
+    try:
+        res = fn()
+        return res is not False
+    except Exception:
+        return False
+
+
+def _rollback_added_timeline_items(
+    design,
+    tl_before: int,
+    tokens_before: Set[str],
+    *,
+    pre_snapshot: Optional[dict] = None,
+) -> int:
+    """Roll back timeline features added by an edit_fn without ever tail-truncating pre-existing features."""
+    tl = design.timeline
+    eff_tokens = set(tokens_before or ())
+    if pre_snapshot is not None:
+        eff_tokens |= set(pre_snapshot.get("tokens") or ())
+    leaf_ids_before: Set[int] = set(pre_snapshot.get("leaf_ids") or ()) if pre_snapshot is not None else set()
+    entity_ids_before: Set[int] = set(pre_snapshot.get("entity_ids") or ()) if pre_snapshot is not None else set()
+    top_item_ids_before: Set[int] = set(pre_snapshot.get("top_item_ids") or ()) if pre_snapshot is not None else set()
+    remaining_untokened: Counter = Counter(pre_snapshot.get("untokened_counts") or {}) if pre_snapshot is not None else Counter()
+
+    # Classify leaves into pre-existing vs newly added (pass 1: exact token or object id; pass 2: untokened multiset)
+    leaves = _iter_timeline_leaves(tl)
+    is_preexisting: List[Optional[bool]] = [None] * len(leaves)
+    for idx, (leaf, grp) in enumerate(leaves):
+        ent = getattr(leaf, "entity", None)
+        tok = getattr(ent, "entityToken", None) if ent is not None else None
+        if tok:
+            is_preexisting[idx] = (str(tok) in eff_tokens)
+        elif pre_snapshot is not None:
+            if id(leaf) in leaf_ids_before or (ent is not None and id(ent) in entity_ids_before):
+                is_preexisting[idx] = True
+                gname = getattr(grp, "name", None) if grp is not None else None
+                sig = (str(getattr(leaf, "name", "") or ""), gname)
+                if remaining_untokened[sig] > 0:
+                    remaining_untokened[sig] -= 1
+    if pre_snapshot is not None:
+        for idx, (leaf, grp) in enumerate(leaves):
+            if is_preexisting[idx] is not None:
+                continue
+            gname = getattr(grp, "name", None) if grp is not None else None
+            sig = (str(getattr(leaf, "name", "") or ""), gname)
+            if remaining_untokened[sig] > 0:
+                remaining_untokened[sig] -= 1
+                is_preexisting[idx] = True
+            else:
+                is_preexisting[idx] = False
+
+    removed = 0
+    to_delete = []
+    for idx in range(len(leaves) - 1, -1, -1):
+        if is_preexisting[idx] is False:
+            leaf, _grp = leaves[idx]
+            ent = getattr(leaf, "entity", None)
+            to_delete.append((leaf, ent))
+
+    for leaf, ent in to_delete:
+        deleted = False
+        if ent is not None:
+            deleted = _try_delete_timeline_entity(ent, "deleteMe")
+        if not deleted:
+            deleted = _try_delete_timeline_entity(leaf, "deleteObject")
+        if not deleted:
+            deleted = _try_delete_timeline_entity(leaf, "deleteMe")
+        if deleted:
+            removed += 1
+
+    # 2. Tail-truncation fallback ONLY when the edit explicitly appended at the tail
+    #    (marker was at end AND zero pre-existing items appear at or after tl_before).
+    if int(tl.count) > tl_before:
+        was_at_end = bool(pre_snapshot.get("was_at_end", True)) if pre_snapshot is not None else True
+        tail_has_preexisting = False
+        if was_at_end:
+            for ti in range(tl_before, int(tl.count)):
+                try:
+                    top_item = tl.item(ti)
+                except Exception:
+                    tail_has_preexisting = True
+                    break
+                if pre_snapshot is not None and id(top_item) in top_item_ids_before:
+                    tail_has_preexisting = True
+                    break
+                sub_items = []
+                if getattr(top_item, "isGroup", False):
+                    grp = adsk.fusion.TimelineGroup.cast(top_item) if adsk is not None else top_item
+                    g_cnt = int(getattr(grp, "count", 0) or 0)
+                    for k in range(g_cnt):
+                        sub_items.append((grp.item(k), getattr(grp, "name", None)))
+                else:
+                    sub_items.append((top_item, None))
+                for sub_leaf, gname in sub_items:
+                    ent = getattr(sub_leaf, "entity", None)
+                    tok = getattr(ent, "entityToken", None) if ent is not None else None
+                    if tok and str(tok) in eff_tokens:
+                        tail_has_preexisting = True
+                        break
+                    if pre_snapshot is not None:
+                        if id(sub_leaf) in leaf_ids_before or (ent is not None and id(ent) in entity_ids_before):
+                            tail_has_preexisting = True
+                            break
+                        sig = (str(getattr(sub_leaf, "name", "") or ""), gname)
+                        if (not tok) and pre_snapshot.get("untokened_counts", Counter()).get(sig, 0) > 0:
+                            # Guard against SWIG re-wrapped untokened pre-existing tail item
+                            tail_has_preexisting = True
+                            break
+                if tail_has_preexisting:
+                    break
+        if was_at_end and not tail_has_preexisting:
+            try:
+                import cad_compiler as _cc
+                before_c = int(tl.count)
+                _cc._rollback_timeline_range(design, tl_before)
+                removed += max(0, before_c - int(tl.count))
+            except Exception:
+                pass
+    return removed
+
+
+def _restore_timeline_marker(tl, orig_marker: int, was_at_end: bool, expanded_groups: Sequence[Any], *, refresh_ui: bool = False) -> None:
+    """Shared finally-block helper to restore timeline marker position and re-collapse expanded groups."""
+    def _recollapse() -> None:
+        for grp in reversed(list(expanded_groups)):
+            try:
+                if not getattr(grp, "isCollapsed", True):
+                    grp.isCollapsed = True
+            except Exception:
+                pass
+
+    try:
+        if was_at_end:
+            if hasattr(tl, "moveToEnd"):
+                tl.moveToEnd()
+            else:
+                tl.markerPosition = int(tl.count)
+        else:
+            # Re-collapse expanded groups BEFORE restoring mid-timeline orig_marker so
+            # orig_marker maps back into the original collapsed index space.
+            _recollapse()
+            tl.markerPosition = min(int(tl.count), max(0, orig_marker))
+    finally:
+        _recollapse()
+        if refresh_ui and adsk is not None:
+            adsk.doEvents()
 
 
 def _resolve_target_components(design, target) -> Tuple[List[Any], Dict[str, List[Any]]]:
@@ -616,11 +838,13 @@ def inspect_edit_target(
         def _record_param(feat, ftype: str, extent_type: str, mp, extra: Optional[dict] = None):
             if mp is None:
                 return
-            tl_idx, gname = tl_token_index.get(getattr(feat, "entityToken", None), (None, None))
+            ftok = getattr(feat, "entityToken", None)
+            tl_idx, gname, gslot = tl_token_index.get(ftok, (None, None, None))
             if gname:
                 group_names.add(gname)
             expr = str(getattr(mp, "expression", "") or "")
-            val_mm = round(float(getattr(mp, "value", 0.0)) * 10.0, 3)
+            raw_mm = _safe_param_mm(mp, default=0.0)
+            val_mm = round(float(raw_mm if raw_mm is not None else 0.0), 3)
             ups = parse_expression_user_params(expr, up_names)
             target_user_params.update(ups)
             other_deps: Set[str] = set()
@@ -632,6 +856,8 @@ def inspect_edit_target(
                 "component": comp.name,
                 "timeline_index": tl_idx,
                 "group_name": gname,
+                "group_slot": gslot,
+                "entity_token": ftok,
                 "feature_name": feat.name,
                 "feature_type": ftype,
                 "extent_type": extent_type,
@@ -669,7 +895,8 @@ def inspect_edit_target(
                     so = se.offset
                     extra["start_offset_param"] = so.name
                     extra["start_offset_expr"] = str(so.expression)
-                    extra["start_offset_mm"] = round(float(so.value) * 10.0, 3)
+                    so_mm = _safe_param_mm(so, default=0.0)
+                    extra["start_offset_mm"] = round(float(so_mm if so_mm is not None else 0.0), 3)
                 if d1 is not None:
                     _record_param(ef, "ExtrudeFeature", ext_type, d1, extra=extra)
                 e2 = getattr(ef, "extentTwo", None)
@@ -688,12 +915,14 @@ def inspect_edit_target(
                 is_thru = "ThroughAll" in ext_cls
                 dia_p = getattr(hf, "holeDiameter", None)
                 dep_p = getattr(ext_def, "distance", None) if ext_def is not None else None
+                dia_mm = _safe_param_mm(dia_p)
+                dep_mm = _safe_param_mm(dep_p)
                 h_rec = {
                     "component": comp.name,
                     "feature_name": hf.name,
                     "extent_type": "ThroughAll" if is_thru else ext_cls,
-                    "dia_mm": round(float(dia_p.value) * 10.0, 3) if dia_p is not None else None,
-                    "depth_mm": round(float(dep_p.value) * 10.0, 3) if dep_p is not None else None,
+                    "dia_mm": round(float(dia_mm), 3) if dia_mm is not None else None,
+                    "depth_mm": round(float(dep_mm), 3) if dep_mm is not None else None,
                     "depth_param": dep_p.name if dep_p is not None else None,
                 }
                 if not is_thru:
@@ -703,7 +932,7 @@ def inspect_edit_target(
                 if dep_p is not None:
                     _record_param(hf, "HoleFeature(Depth)", h_rec["extent_type"], dep_p)
 
-        # Fillet / Chamfer features (compact summary)
+        # Fillet / Chamfer features (extract radius/distance parameters when exposed; fallback to summary)
         for cname, ftype in (("filletFeatures", "FilletFeature"), ("chamferFeatures", "ChamferFeature")):
             coll = getattr(feats, cname, None)
             if coll is None:
@@ -712,16 +941,61 @@ def inspect_edit_target(
                 ft = coll.item(fi)
                 if ft.isSuppressed:
                     continue
-                tl_idx, gname = tl_token_index.get(getattr(ft, "entityToken", None), (None, None))
+                ftok = getattr(ft, "entityToken", None)
+                tl_idx, gname, gslot = tl_token_index.get(ftok, (None, None, None))
                 if gname:
                     group_names.add(gname)
-                features_out.append({
-                    "component": comp.name,
-                    "timeline_index": tl_idx,
-                    "group_name": gname,
-                    "feature_name": ft.name,
-                    "feature_type": ftype,
-                })
+                recorded_any = False
+                if ftype == "FilletFeature":
+                    esets = getattr(ft, "edgeSets", None)
+                    if esets is not None:
+                        for esi in range(getattr(esets, "count", 0)):
+                            es = esets.item(esi)
+                            rad_p = getattr(es, "radius", None)
+                            if rad_p is not None and hasattr(rad_p, "name"):
+                                _record_param(ft, ftype, "ConstantRadius", rad_p)
+                                recorded_any = True
+                else:
+                    esets = getattr(ft, "edgeSets", None)
+                    if esets is not None:
+                        for esi in range(getattr(esets, "count", 0)):
+                            es = esets.item(esi)
+                            for d_attr in ("distance", "distanceOne", "distanceTwo"):
+                                dp = getattr(es, d_attr, None)
+                                if dp is not None and hasattr(dp, "name"):
+                                    _record_param(ft, ftype, d_attr, dp)
+                                    recorded_any = True
+                    if not recorded_any:
+                        cdef = getattr(ft, "chamferTypeDefinition", None)
+                        if cdef is not None:
+                            for d_attr in ("distance", "distanceOne", "distanceTwo"):
+                                dp = getattr(cdef, d_attr, None)
+                                if dp is not None and hasattr(dp, "name"):
+                                    _record_param(ft, ftype, d_attr, dp)
+                                    recorded_any = True
+                if not recorded_any:
+                    features_out.append({
+                        "component": comp.name,
+                        "timeline_index": tl_idx,
+                        "group_name": gname,
+                        "group_slot": gslot,
+                        "entity_token": ftok,
+                        "feature_name": ft.name,
+                        "feature_type": ftype,
+                    })
+
+        # Sketch driving dimensions on `comp`
+        if hasattr(comp, "sketches"):
+            for si in range(comp.sketches.count):
+                sk = comp.sketches.item(si)
+                dims = getattr(sk, "sketchDimensions", None)
+                if dims is None:
+                    continue
+                for di in range(getattr(dims, "count", 0)):
+                    sd = dims.item(di)
+                    sdp = getattr(sd, "parameter", None)
+                    if sdp is not None and hasattr(sdp, "name"):
+                        _record_param(sk, "SketchDimension", "SketchDim", sdp)
 
         # Construction Offset Planes on `comp`
         if hasattr(comp, "constructionPlanes"):
@@ -811,19 +1085,42 @@ def inspect_edit_target(
                 joint_map[k] = kind_tag
 
     # Pre-cache neighbor `boundingBox` & COTS flags ONCE outside the `t_occ` loop
+    # Include both top-level occurrences AND sub-assembly siblings of any nested target occurrence
     neighbor_cache = []
-    for oi in range(root.occurrences.count):
-        other = root.occurrences.item(oi)
+    seen_neighbor_tokens: Set[Any] = set()
+
+    def _add_neighbor_occ(other) -> None:
         if other.component.id in target_comp_ids:
-            continue
+            return
         if not (other.isVisible and other.isLightBulbOn):
-            continue
+            return
+        ntok = getattr(other, "entityToken", id(other))
+        if ntok in seen_neighbor_tokens:
+            return
         try:
             o_bb = _bbox_mm_from_adsk(other.boundingBox)
         except Exception:
-            continue
+            return
+        seen_neighbor_tokens.add(ntok)
         o_bb_cm = [v / 10.0 for v in o_bb]
         neighbor_cache.append((other, o_bb, o_bb_cm, bool(_is_cots_occ(other))))
+
+    for oi in range(root.occurrences.count):
+        _add_neighbor_occ(root.occurrences.item(oi))
+    for t_occ in target_occs_all:
+        cur_child = t_occ
+        cur_parent = getattr(t_occ, "assemblyContext", None)
+        while cur_parent is not None:
+            sibs = getattr(cur_parent, "childOccurrences", None)
+            if sibs is not None:
+                cur_child_tok = getattr(cur_child, "entityToken", id(cur_child))
+                for si in range(sibs.count):
+                    sib = sibs.item(si)
+                    if getattr(sib, "entityToken", id(sib)) == cur_child_tok:
+                        continue
+                    _add_neighbor_occ(sib)
+            cur_child = cur_parent
+            cur_parent = getattr(cur_parent, "assemblyContext", None)
 
     # Directional stack-up contact analysis against all other visible top-level occurrences
     mm_mgr = adsk.core.Application.get().measureManager if adsk is not None else None
@@ -977,67 +1274,100 @@ def inspect_edit_target(
 
 
 @contextmanager
-def edit_at_timeline_node(design, tl_obj_or_index):
-    """Temporarily roll back to a timeline node (expanding collapsed groups) and restore marker + collapse state in `finally`."""
+def edit_at_timeline_node(design, tl_obj_or_index, *, roll_before: bool = False):
+    """Temporarily roll back to a timeline node (`TimelineObject`, `int` index, or `entityToken` str) and restore marker + collapse state in `finally`."""
     tl = design.timeline
     orig_marker = int(tl.markerPosition)
     orig_count = int(tl.count)
     was_at_end = (orig_marker >= orig_count)
 
-    # Resolve target node & parent collapsed group if any
+    # Resolve target node & parent collapsed group(s) if any
     target_obj = None
     target_idx: Optional[int] = None
-    expanded_group = None
+    expanded_groups: List[Any] = []
+    expanded_ids: Set[int] = set()
 
-    if isinstance(tl_obj_or_index, int):
-        target_idx = int(tl_obj_or_index)
-        for i in range(tl.count):
-            it = tl.item(i)
-            if getattr(it, "isGroup", False):
-                grp = adsk.fusion.TimelineGroup.cast(it) if adsk is not None else it
-                for k in range(grp.count):
-                    sub = grp.item(k)
-                    s_idx = _safe_tl_index(sub)
-                    if s_idx is not None and s_idx == target_idx:
-                        target_obj = sub
-                        if getattr(grp, "isCollapsed", False):
-                            expanded_group = grp
-                        break
-            else:
-                it_idx = _safe_tl_index(it)
-                if (it_idx if it_idx is not None else i) == target_idx:
-                    target_obj = it
-            if target_obj is not None:
-                break
-    else:
-        target_obj = tl_obj_or_index
-        pg = getattr(target_obj, "parentGroup", None)
-        if pg is not None and getattr(pg, "isCollapsed", False):
-            expanded_group = pg
-        target_idx = _safe_tl_index(target_obj)
+    def _expand_group(grp) -> None:
+        if grp is not None and getattr(grp, "isCollapsed", False) and id(grp) not in expanded_ids:
+            grp.isCollapsed = False
+            expanded_groups.append(grp)
+            expanded_ids.add(id(grp))
 
     try:
-        if expanded_group is not None:
-            expanded_group.isCollapsed = False
-            if target_obj is not None and target_idx is None:
-                target_idx = _safe_tl_index(target_obj)
+        if isinstance(tl_obj_or_index, str):
+            want_tok = tl_obj_or_index.strip()
+            for i in range(tl.count):
+                it = tl.item(i)
+                if getattr(it, "isGroup", False):
+                    grp = adsk.fusion.TimelineGroup.cast(it) if adsk is not None else it
+                    for k in range(grp.count):
+                        sub = grp.item(k)
+                        ent = getattr(sub, "entity", None)
+                        if ent is not None and getattr(ent, "entityToken", None) == want_tok:
+                            target_obj = sub
+                            _expand_group(grp)
+                            break
+                else:
+                    ent = getattr(it, "entity", None)
+                    if ent is not None and getattr(ent, "entityToken", None) == want_tok:
+                        target_obj = it
+                if target_obj is not None:
+                    break
+            if target_obj is None:
+                raise ValueError(f"edit_at_timeline_node(): entityToken {tl_obj_or_index!r} not found in timeline.")
+            target_idx = _safe_tl_index(target_obj)
+        elif isinstance(tl_obj_or_index, int):
+            target_idx = int(tl_obj_or_index)
+            collapsed_groups = []
+            for i in range(tl.count):
+                it = tl.item(i)
+                if getattr(it, "isGroup", False):
+                    grp = adsk.fusion.TimelineGroup.cast(it) if adsk is not None else it
+                    if getattr(grp, "isCollapsed", False):
+                        collapsed_groups.append(grp)
+                    for k in range(grp.count):
+                        sub = grp.item(k)
+                        s_idx = _safe_tl_index(sub)
+                        if s_idx is not None and s_idx == target_idx:
+                            target_obj = sub
+                            _expand_group(grp)
+                            break
+                else:
+                    it_idx = _safe_tl_index(it)
+                    if (it_idx if it_idx is not None else i) == target_idx:
+                        target_obj = it
+                if target_obj is not None:
+                    break
+            # Collapsed TimelineGroup children throw InternalValidationError on .index until expanded
+            if target_obj is None and collapsed_groups:
+                for grp in collapsed_groups:
+                    _expand_group(grp)
+                    for k in range(grp.count):
+                        sub = grp.item(k)
+                        s_idx = _safe_tl_index(sub)
+                        if s_idx is not None and s_idx == target_idx:
+                            target_obj = sub
+                            break
+                    if target_obj is not None:
+                        break
+            if target_obj is None:
+                raise ValueError(f"edit_at_timeline_node(): timeline index {target_idx} not found.")
+        else:
+            if tl_obj_or_index is None:
+                raise ValueError("edit_at_timeline_node(): target timeline node is None.")
+            target_obj = tl_obj_or_index
+            pg = getattr(target_obj, "parentGroup", None)
+            _expand_group(pg)
+            target_idx = _safe_tl_index(target_obj)
+
         if target_obj is not None and hasattr(target_obj, "rollTo"):
-            target_obj.rollTo(False)
+            target_obj.rollTo(bool(roll_before))
         elif target_idx is not None:
-            tl.markerPosition = min(int(tl.count), max(0, target_idx + 1))
+            pos = target_idx if roll_before else target_idx + 1
+            tl.markerPosition = min(int(tl.count), max(0, pos))
         yield target_obj
     finally:
-        try:
-            if was_at_end and hasattr(tl, "moveToEnd"):
-                tl.moveToEnd()
-            else:
-                tl.markerPosition = min(int(tl.count), max(0, orig_marker))
-        finally:
-            if expanded_group is not None:
-                try:
-                    expanded_group.isCollapsed = True
-                except Exception:
-                    pass
+        _restore_timeline_marker(tl, orig_marker, was_at_end, expanded_groups)
 
 
 def _invoke_node_edit_fn(fn: Callable, design, node):
@@ -1127,6 +1457,10 @@ def edit_timeline_nodes(
                     s_idx = _safe_tl_index(sub)
                     if s_idx is not None:
                         node_by_idx[s_idx] = (sub, grp)
+        still_missing = sorted(target_indices - set(node_by_idx.keys()))
+        if still_missing:
+            raise ValueError(f"edit_timeline_nodes(): timeline index(es) not found: {still_missing}")
+
         for t_idx in target_indices:
             hit = node_by_idx.get(t_idx)
             if hit is not None:
@@ -1155,21 +1489,7 @@ def edit_timeline_nodes(
                 results.append(err_rec)
                 errors.append(err_rec)
     finally:
-        try:
-            if was_at_end and hasattr(tl, "moveToEnd"):
-                tl.moveToEnd()
-            elif was_at_end:
-                tl.markerPosition = int(tl.count)
-            else:
-                tl.markerPosition = min(int(tl.count), max(0, orig_marker))
-        finally:
-            for grp in reversed(expanded_groups):
-                try:
-                    grp.isCollapsed = True
-                except Exception:
-                    pass
-            if refresh_ui and adsk is not None:
-                adsk.doEvents()
+        _restore_timeline_marker(tl, orig_marker, was_at_end, expanded_groups, refresh_ui=refresh_ui)
 
     return {
         "ok": len(errors) == 0,
@@ -1350,7 +1670,8 @@ def apply_timeline_edit(
         else:
             resolved_params.append((pname, p, str(new_expr)))
             before_exprs[pname] = str(p.expression)
-            before_vals_mm[pname] = round(float(getattr(p, "value", 0.0)) * 10.0, 4)
+            bv = _safe_param_mm(p, default=0.0)
+            before_vals_mm[pname] = round(float(bv if bv is not None else 0.0), 4)
             try:
                 cr = getattr(p, "createdBy", None)
                 pc = getattr(cr, "parentComponent", None) if cr is not None else None
@@ -1384,6 +1705,7 @@ def apply_timeline_edit(
         scope_focus_names = set(dep_comp_names)
 
     tl_before = int(design.timeline.count)
+    tl_leaves_before = len(_iter_timeline_leaves(design.timeline))
     unhealthy_before = {u.get("name") for u in _sdk.unhealthy_timeline_items(design)}
 
     # Snapshot pre-existing unseated hardware & interferences within the live-AABB scope (+5 mm pad)
@@ -1469,34 +1791,45 @@ def apply_timeline_edit(
             }
 
     hygiene_before: Optional[dict] = None
-    if edit_fn is not None and hasattr(_ad, "audit_timeline_hygiene"):
-        try:
-            t_parts_pre = list(target_components) if target_components else None
-            hygiene_before = _ad.audit_timeline_hygiene(design, part_names=t_parts_pre, check_global=True)
-        except Exception:
-            hygiene_before = None
+    tokens_before: Optional[Set[str]] = None
+    tl_snapshot_before: Optional[dict] = None
+    if edit_fn is not None:
+        tl_snapshot_before = _snapshot_timeline_state(design)
+        tokens_before = set(tl_snapshot_before["tokens"])
+        if hasattr(_ad, "audit_timeline_hygiene"):
+            try:
+                t_parts_pre = list(target_components) if target_components else None
+                hygiene_before = _ad.audit_timeline_hygiene(design, part_names=t_parts_pre, check_global=True)
+            except Exception:
+                hygiene_before = None
 
     if edit_fn is not None:
         try:
             edit_fn_result = edit_fn(design)
         except Exception as exc:
             if atomic:
-                try:
-                    import cad_compiler as _cc
-                    _cc._rollback_timeline_range(design, tl_before)
-                except Exception:
-                    pass
+                removed = _rollback_added_timeline_items(
+                    design, tl_before, tokens_before or set(), pre_snapshot=tl_snapshot_before
+                )
+                params_restored = False
                 if resolved_params:
-                    _restore_params()
-                rolled_back = True
+                    params_restored = _restore_params()
+                tl_leaves_post_exc = len(_iter_timeline_leaves(design.timeline))
+                rolled_back = bool(
+                    (tl_leaves_post_exc <= tl_leaves_before and (removed > 0 or tl_leaves_post_exc == tl_leaves_before))
+                    and (params_restored if resolved_params else True)
+                )
             _maybe_refresh_ui()
             raise _sdk.CADRuleError(f"apply_timeline_edit() edit_fn failed: {exc}") from exc
 
-    # Inline Verification
-    tl_after = int(design.timeline.count)
-    delta_tl = tl_after - tl_before
+    # Inline Verification (count timeline leaves so edits inside collapsed TimelineGroups report true delta!)
+    tl_leaves_after = len(_iter_timeline_leaves(design.timeline))
+    delta_tl = tl_leaves_after - tl_leaves_before
     if expected_delta_timeline is not None and delta_tl != int(expected_delta_timeline):
-        reasons.append(f"TIMELINE_BLOAT_VIOLATION: expected delta_timeline_count={expected_delta_timeline}, got {delta_tl} ({tl_before}->{tl_after}).")
+        reasons.append(
+            f"TIMELINE_BLOAT_VIOLATION: expected delta_timeline_count={expected_delta_timeline}, "
+            f"got {delta_tl} ({tl_leaves_before}->{tl_leaves_after})."
+        )
 
     unhealthy_after_all = _sdk.unhealthy_timeline_items(design)
     new_unhealthy = [u for u in unhealthy_after_all if u.get("name") not in unhealthy_before]
@@ -1520,13 +1853,15 @@ def apply_timeline_edit(
     # Record before/after param values
     param_changes = []
     for pname, p, _ in resolved_params:
+        nv_raw = _safe_param_mm(p, default=0.0)
+        nv = round(float(nv_raw if nv_raw is not None else 0.0), 4)
         param_changes.append({
             "name": pname,
             "old_expr": before_exprs[pname],
             "new_expr": str(p.expression),
             "old_mm": before_vals_mm[pname],
-            "new_mm": round(float(getattr(p, "value", 0.0)) * 10.0, 4),
-            "delta_mm": round(float(getattr(p, "value", 0.0)) * 10.0 - before_vals_mm[pname], 4),
+            "new_mm": nv,
+            "delta_mm": round(nv - before_vals_mm[pname], 4),
         })
 
     # Scoped body collection after edit (union of before + after live AABBs + 5 mm pad so moved/shrunk
@@ -1633,11 +1968,15 @@ def apply_timeline_edit(
         try:
             t_parts = list(target_components) if target_components else None
             hyg_after = _ad.audit_timeline_hygiene(design, part_names=t_parts, check_global=True)
-            hyg_keys = (
-                "expanded_groups", "global_unhealthy", "ungrouped_items",
-                "coplanar_duplicate_cuts", "extruded_fastener_holes",
-                "duplicate_construction_planes", "high_plane_ratio_components",
-                "mirror_duplicate_features", "aux_cutter_combines", "feature_budget_exceeded",
+            hyg_keys = getattr(
+                _ad,
+                "TIMELINE_HYGIENE_LIST_KEYS",
+                (
+                    "expanded_groups", "global_unhealthy", "ungrouped_items",
+                    "coplanar_duplicate_cuts", "extruded_fastener_holes",
+                    "duplicate_construction_planes", "high_plane_ratio_components",
+                    "mirror_duplicate_features", "aux_cutter_combines", "feature_budget_exceeded",
+                ),
             )
             if hygiene_before is not None:
                 new_hyg_reasons: List[str] = []
@@ -1662,16 +2001,39 @@ def apply_timeline_edit(
             timeline_hygiene = {"verdict": "FAIL", "error": str(exc)}
 
     verdict = "PASS" if not reasons else "FAIL"
-    if atomic and verdict == "FAIL" and edit_fn is not None and not rolled_back:
-        try:
-            if int(design.timeline.count) > tl_before:
-                import cad_compiler as _cc
-                _cc._rollback_timeline_range(design, tl_before)
+    if atomic and verdict == "FAIL" and not rolled_back:
+        if edit_fn is None and resolved_params:
+            # Tier-1 atomic rollback on ANY failure (interferences, unseated hardware, clearances, bloat)
+            try:
+                rolled_back = bool(_restore_params())
+            except Exception:
+                rolled_back = False
+        elif edit_fn is not None:
+            removed = _rollback_added_timeline_items(
+                design, tl_before, tokens_before or set(), pre_snapshot=tl_snapshot_before
+            )
+            params_restored = False
             if resolved_params:
-                _restore_params()
-            rolled_back = True
-        except Exception:
-            pass
+                try:
+                    params_restored = bool(_restore_params())
+                except Exception:
+                    params_restored = False
+            tl_leaves_post_rb = len(_iter_timeline_leaves(design.timeline))
+            if delta_tl > 0:
+                all_removed = (removed > 0 and tl_leaves_post_rb <= tl_leaves_before)
+                rolled_back = bool(all_removed) and (params_restored if resolved_params else True)
+                if not all_removed:
+                    warnings.append(
+                        f"Tier-3 rollback could not safely delete all added timeline leaf(s) "
+                        f"({tl_leaves_before}->{tl_leaves_after}, post-rollback={tl_leaves_post_rb}); "
+                        f"tail features preserved, rolled_back=False."
+                    )
+            elif resolved_params:
+                rolled_back = bool(params_restored)
+                warnings.append("Tier-2 in-place edit_fn mutations with delta_timeline_count=0 cannot be automatically rolled back; only parameters were restored.")
+            else:
+                rolled_back = False
+                warnings.append("Tier-2 in-place edit_fn mutations with delta_timeline_count=0 cannot be automatically rolled back; rolled_back=False.")
     _maybe_refresh_ui()
 
     sheet_path: Optional[str] = None

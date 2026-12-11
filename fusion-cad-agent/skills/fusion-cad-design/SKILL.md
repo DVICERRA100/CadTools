@@ -29,9 +29,9 @@ Forward-only, wide & shallow—zero zig-zagging, zero `Position Snapshot`s. Name
 
 ```text
 [Master Datums]      ──► fx knobs, origin datums, SK_MASTER_* (locked at pose_*)
-[Purchased Hardware] ──► Linked COTS grounded/jointed to datums
 [Master Shell] (opt) ──► Pattern A: envelope → blends → Split/Shell/Lip → holes → PROMOTE
 [<Part Name>]        ──► One group/part + embedded hardware + calibrated material
+[Purchased Hardware] ──► Linked COTS inserted/grouped after custom parts
 [Assembly Joints]    ──► Grounding, AsBuiltJoints (3× Revolute + 1× Cylindrical closed loops), limits
 [Assembly Fasteners] ──► Cross-part bolts, shoulder screws, nuts, washers (leaf consumers)
 ```
@@ -54,13 +54,15 @@ Forward-only, wide & shallow—zero zig-zagging, zero `Position Snapshot`s. Name
 Import `cad_sdk as sdk` from `~/.cursor/skills/fusion-cad-design/scripts` (`fusion-cad-guard` blocks raw blends/direct edits/snapshots/`copyPasteBodies`/`sketch.offset`/`createByReal`/`isFixed=True`/unsanctioned saves/missing `sdk.stage`).
 
 - **Turn-1 Bootstrap:** Run Stage 0 read-only inspect **in parallel** with `Read(reference.md)` and `Read(standards.md, offset=..., limit=...)` for ONLY declared process(es) (+ `L52–63` for assemblies). Never `Read` full `standards.md` or `.py` scripts.
-- **Jobs, State & Emit:** `>65-line` mutations → `/tmp/cad_jobs/<name>.py` via 2-line `runpy` loader; emit with `sdk.emit(res)`; save/reload state via `sdk.save_session_state`/`load_session_state` ([reference.md](reference.md) §1).
+- **Jobs, State & Emit:** `>200-line` mutations → `/tmp/cad_jobs/<name>.py` via `runpy` loader; emit with `sdk.emit(res)` (self-heals Fusion's stacked stdout wrapper; a raw `print` can return `message: ""` late in a session); save/reload state via `sdk.save_session_state`/`load_session_state` ([reference.md](reference.md) §1).
 - **First-Shot Verbs:** Use `shape2d` (`RoundedRect`, `RoundedPoly`, `Loop2D`, `compose_sketch_profiles`), `add_hole_points`/`add_tapped_holes`, `with sdk.edit_sketch(sk)`, `ensure_user_params`, nested `sdk.checkpoint`, and `sdk.compile_part()` (with `<500ms` inline `verify_part_gate`).
+- **Failures & Retries:** Fillet/chamfer errors name failing edges + largest working size (fix those; don't retry). Assemblies: `sdk.ensure_proxy(ent, occ)`, `sdk.set_grounded(occ)` (nested → `isGroundToParent`); joint/rigid-group helpers reuse matching joints. Hooks hint on empty output/`AttributeError`, warn after 2 identical failures, block the 3rd: change the code (`# RETRY_REASON: <what changed>` only if doc state changed). `readOnly` allows plain reads (lambdas, `getattr(o, "name", None)`, local dict writes, `open(.., "w")` under `/tmp/cad_readonly`), not helper imports. Non-`parts/` helpers may delete; never `Application` (pass `design`/`root`).
 - **Single Custom Part (no COTS/kinematics):** Merge Stages 0–4 (`declare_brief` → `Master Datums`, `<Part Name>` + `assert_bbox` + `assert_clearance` + material + `safe_group_timeline`) into **1 `with sdk.stage(CID)` call**; run `sdk.full_signoff_bundle()` + **1 `Read(sheet)`** at Stage 5 (skip `TodoWrite` and cold `fusion-cad-review` once clean and visually verified).
 - **Multi-Part Assembly / Mechanism:**
   - **Stage 0:** Read-only inspect, record `creationId` & `up_axis`, ask ONCE to save for linked inserts, measure COTS ODs (`measure_cylinder_diameters`).
-  - **Stages 1–3:** `declare_brief` (incl. `clearances`), `Master Datums`, `Purchased Hardware`, 1 call/part via `compile_part()` + inline `verify_part_gate()` (pause for mid-build `capture_contact_sheet` only on complex lofts/sweeps/splits).
+  - **Stages 1–3:** `declare_brief` (incl. `clearances`), `Master Datums`, 1 call/part via `compile_part()` + inline `verify_part_gate()` (pause for `capture_contact_sheet` only on complex lofts/splits), then `Purchased Hardware`.
   - **Stage 4:** 1 call `anchor_rehydrated_cots()` + 1 call `rig_joints_from_packet()`/`rig_planar_loop` + `safe_group_timeline`.
   - **Stage 5:** 1 `sdk.full_signoff_bundle(...)` (runs `analyzeInterference` + `stress_test_params_batch` + 5-pose sweep ONCE, never mid-build) → `Read(sheet)` → hand JSON + JPEG to independent `fusion-cad-review` subagent.
+- **User-Facing Messages & Reference Images (Required):** Explain dimensions, clearances, and trade-offs in plain mechanical English (no unexplained internal error codes or jargon), explain what each `AskQuestion` option changes in Fusion, and always embed the rendered visual reference (`![caption](/abs/path/to/sheet.jpg)`) inline at sign-off and on any mid-build escalation.
 
 **Resources:** [standards.md](standards.md) | [reference.md](reference.md) | [cad_sdk.py](scripts/cad_sdk.py) | [audit_design.py](scripts/audit_design.py)

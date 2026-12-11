@@ -196,19 +196,6 @@ class TestCadParityGeometryEngines(unittest.TestCase):
         plan = cp._select_adaptive_slice_coords([0.0, 0.1, 0.6, 10.0, 22.0], min_gap_mm=0.4)
         self.assertEqual(len(plan), 3)
 
-        svg = cp.render_slices_svg(
-            [{"coord_mm": 5.0, "faces": [{"area_mm2": 100.0, "loops": [{"outer": True, "edges": [
-                {"t": "L", "s": [0, 5, 0], "e": [20, 5, 0]},
-                {"t": "A", "c": [10, 5, 0], "r": 10, "s": [20, 5, 0], "m": [10, 5, 10], "e": [0, 5, 0]},
-                {"t": "N", "s": [0, 5, 0], "e": [5, 5, 5], "pts": [[0, 5, 0], [2, 5, 3], [5, 5, 5]]},
-            ]}]}]}],
-            bbox_mm=[0, 0, 0, 20, 10, 10],
-            frame_or_axis_idx=f_snap,
-            title="UnitTestPart",
-        )
-        self.assertIn("<svg", svg)
-        self.assertIn("Y=5.00mm", svg)
-
     def test_spline_exempt_sketch_rule_and_index_normalization(self):
         def _sk(fc, sp=0, tx=0):
             return types.SimpleNamespace(
@@ -239,6 +226,354 @@ class TestCadParityGeometryEngines(unittest.TestCase):
         expected = math.sqrt(max(_bf(pts_a, pts_b), _bf(pts_b, pts_a)))
         got = cp.bidirectional_point_hausdorff_mm(pts_a, pts_b)
         self.assertAlmostEqual(got, expected, places=12)
+
+    def test_hausdorff_surface_refinement_eliminates_seam_false_positives_and_catches_real_defects(self):
+        import types
+        from unittest import mock
+
+        # Simulated split-edge seam: point (5, 0, 0) lies on the exact same straight edge as (0,0,0)-(10,0,0)
+        pts_o = [(0.0, 0.0, 0.0), (5.0, 0.0, 0.0), (10.0, 0.0, 0.0)]
+        pts_n = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)]
+        raw_h = cp.bidirectional_point_hausdorff_mm(pts_o, pts_n)
+        self.assertAlmostEqual(raw_h, 5.0, places=6)
+
+        # Case 1: exact surface check confirms (5,0,0) lies ON the target B-Rep surface (0.0 mm) -> PASS!
+        with mock.patch.object(cp, "_min_dist_point_to_bodies_mm", return_value=0.0):
+            refined, did_ref, confirmed = cp._refine_hausdorff_against_bodies_mm(raw_h, pts_o, pts_n, ["old"], ["new"], 0.05)
+        self.assertTrue(did_ref)
+        self.assertEqual(refined, 0.0)
+        self.assertEqual(confirmed, [])
+
+        # Case 2: real missing geometry (1.2 mm away from target B-Rep surface) -> still caught with MISSING face_hint!
+        class _Pt:
+            def __init__(self, x, y, z):
+                self.x, self.y, self.z = x, y, z
+
+        class _Coll(list):
+            @property
+            def count(self):
+                return len(self)
+            def item(self, i):
+                return self[i]
+
+        fake_face = types.SimpleNamespace(
+            area=0.45,  # 45 mm^2
+            boundingBox=types.SimpleNamespace(minPoint=_Pt(0.4, -0.1, -0.1), maxPoint=_Pt(0.6, 0.1, 0.1)),
+            centroid=_Pt(0.5, 0.0, 0.0),
+            geometry=types.SimpleNamespace(surfaceType=1, radius=0.15, axis=_Pt(0.0, 0.0, 1.0)),  # Cylinder R=1.5mm
+        )
+        fake_old_body = types.SimpleNamespace(faces=_Coll([fake_face]))
+
+        with mock.patch.object(cp, "_min_dist_point_to_bodies_mm", return_value=1.2):
+            refined_bad, did_ref_bad, confirmed_bad = cp._refine_hausdorff_against_bodies_mm(
+                raw_h, pts_o, pts_n, [fake_old_body], ["new"], 0.05
+            )
+        self.assertTrue(did_ref_bad)
+        self.assertAlmostEqual(refined_bad, 1.2, places=6)
+        self.assertEqual(len(confirmed_bad), 1)
+        self.assertEqual(confirmed_bad[0][2], "MISSING")
+
+        defects = cp._build_hausdorff_face_defects(confirmed_bad, [fake_old_body], [], waived_regions=None)
+        self.assertEqual(len(defects), 1)
+        self.assertEqual(defects[0]["kind"], "MISSING")
+        self.assertAlmostEqual(defects[0]["max_err_mm"], 1.2, places=4)
+        self.assertEqual(defects[0]["center_mm"], [5.0, 0.0, 0.0])
+        self.assertEqual(defects[0]["face_hint"]["surface_type"], "Cylinder")
+        self.assertEqual(defects[0]["face_hint"]["radius_mm"], 1.5)
+        self.assertEqual(defects[0]["face_hint"]["axis"], [0.0, 0.0, 1.0])
+
+    def test_convergence_hint_flags_cosmetic_residual_and_ignores_real_errors(self):
+        # Bottom (1) scenario: 0.00082% vol, 0.0001 mm CoM, 0.0591 mm fillet-corner Hausdorff -> cosmetic stop!
+        hint = cp.classify_convergence_hint(
+            verdict="FAIL",
+            vol_err_pct=0.00082,
+            com_err_mm=0.0001,
+            hausdorff_mm=0.0591,
+        )
+        self.assertIsNotNone(hint)
+        self.assertEqual(hint["status"], "COSMETIC_RESIDUAL_ONLY")
+
+        # Real missing feature (0.8% vol or 1.2 mm Hausdorff or unconstrained sketch) -> NOT cosmetic!
+        self.assertIsNone(cp.classify_convergence_hint(verdict="FAIL", vol_err_pct=0.8, com_err_mm=0.01, hausdorff_mm=0.06))
+        self.assertIsNone(cp.classify_convergence_hint(verdict="FAIL", vol_err_pct=0.001, com_err_mm=0.01, hausdorff_mm=0.45))
+        self.assertIsNone(cp.classify_convergence_hint(verdict="FAIL", vol_err_pct=0.001, com_err_mm=0.01, hausdorff_mm=0.06, unconstrained_sketches=["P::SK1"]))
+
+    def test_w2_stitch_tiles_raises_on_missing_and_glyphs_restore_on_camera_error(self):
+        from unittest import mock
+        import _cg_render as cgr
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_tile = os.path.join(td, "missing.png")
+            out_path = os.path.join(td, "sheet.jpg")
+            with self.assertRaises(RuntimeError) as ctx:
+                cgr._stitch_tiles([missing_tile], out_path)
+            self.assertIn("MISSING_OR_EMPTY_TILE", str(ctx.exception))
+
+        # capture_locked_ortho_views restores glyphs even if vp.camera = orig_cam throws
+        restored = []
+        class _BadVP:
+            def __init__(self):
+                self._cam = types.SimpleNamespace(
+                    isSmoothTransition=True, cameraType=0, isFitView=True,
+                    target=None, eye=None, upVector=None, viewExtents=1.0,
+                )
+            @property
+            def camera(self):
+                return self._cam
+            @camera.setter
+            def camera(self, val):
+                raise RuntimeError("camera setter crashed")
+            def saveAsImageFileWithOptions(self, opts):
+                pass
+
+        fake_adsk = types.SimpleNamespace(
+            core=types.SimpleNamespace(
+                Application=types.SimpleNamespace(get=lambda: types.SimpleNamespace(activeViewport=_BadVP())),
+                CameraTypes=types.SimpleNamespace(OrthographicCameraType=1),
+                Point3D=types.SimpleNamespace(create=lambda x, y, z: (x, y, z)),
+                Vector3D=types.SimpleNamespace(create=lambda x, y, z: (x, y, z)),
+                SaveImageFileOptions=types.SimpleNamespace(create=lambda p: types.SimpleNamespace(width=0, height=0, isAntiAliased=True)),
+            )
+        )
+        with (
+            mock.patch.object(cp, "adsk", fake_adsk),
+            mock.patch.object(cp, "_try_temporarily_hide_ui_glyphs", return_value=["glyph_token"]),
+            mock.patch.object(cp, "_restore_ui_glyphs", side_effect=lambda x: restored.append(x)),
+        ):
+            with self.assertRaises(RuntimeError):
+                cp.capture_locked_ortho_views(object(), "/tmp/t", [0, 0, 0, 1, 1, 1], views=("iso",), hide_ui_glyphs=True)
+        self.assertEqual(restored, [["glyph_token"]])
+
+    def test_w2_verify_cad_parity_xor_cache_hits_and_invalidates_on_live_change(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            smt_path = os.path.join(td, "baseline.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"fake-smt-payload")
+
+            packet = {
+                "meta": {"creation_id": "dirty-cid-1", "up_axis": [0, 0, 1]},
+                "smt_path": smt_path,
+                "custom_bodies": [{
+                    "key": "Plate:1::Body1", "component": "Plate", "body_name": "Body1",
+                    "volume_mm3": 1000.0, "area_mm2": 600.0,
+                    "bbox_mm": [0, 0, 0, 10, 10, 10], "com_mm": [5, 5, 5],
+                    "material": "Aluminum 6061",
+                }],
+                "cots_manifest": [],
+                "hidden_orphans": [],
+                "threads": [],
+                "neighbor_clearances": [],
+                "coaxial_stacks": [],
+                "kinematic_joints": [],
+            }
+            live_vol = [1000.0]
+            def _make_precollected():
+                rec = {
+                    "key": "Plate:1::Body1", "component": "Plate", "body_name": "Body1",
+                    "volume_mm3": live_vol[0], "area_mm2": 600.0,
+                    "bbox_mm": [0, 0, 0, 10, 10, 10], "com_mm": [5, 5, 5],
+                    "material": "Aluminum 6061",
+                }
+                return {"live_parity_tuple": ([(object(), rec)], [], [], [])}
+
+            clean_design = types.SimpleNamespace(
+                parentDocument=types.SimpleNamespace(creationId="clean-cid-1", name="CleanDoc"),
+                rootComponent=types.SimpleNamespace(occurrences=types.SimpleNamespace(count=0)),
+            )
+            fake_tb = types.SimpleNamespace(volume=1.0)
+            fake_cmp = {
+                "status": "PASS", "parity_method": "asm_xor", "missing_vol_mm3": 0.0,
+                "extra_vol_mm3": 0.0, "sliver_noise_mm3": 0.0, "hausdorff_mm": 0.001,
+                "unwaived_defects": 0, "waived_defects": 0, "shifted_pairs": 0,
+                "defects": [], "reasons": [],
+            }
+            fake_adsk = types.SimpleNamespace(
+                fusion=types.SimpleNamespace(TemporaryBRepManager=types.SimpleNamespace(get=lambda: object())),
+                core=types.SimpleNamespace(Application=types.SimpleNamespace(get=lambda: object())),
+            )
+            with (
+                mock.patch.object(cp, "adsk", fake_adsk),
+                mock.patch.object(cp, "_load_smt_bodies_cached", return_value=[fake_tb]),
+                mock.patch.object(cp, "_compare_body_group_xor", return_value=dict(fake_cmp)) as m_xor,
+                mock.patch.object(cp, "_extract_thread_metadata", return_value=[]),
+                mock.patch.object(cp, "_extract_coaxial_stacks", return_value=[]),
+                mock.patch.object(cp, "_extract_kinematic_joints", return_value=[]),
+                mock.patch.object(cp, "compute_clean_fingerprint", return_value="fp-1"),
+            ):
+                r1 = cp.verify_cad_parity(clean_design, packet, precollected=_make_precollected())
+                self.assertEqual(m_xor.call_count, 1)
+                self.assertEqual(r1["layers"]["1_brep_xor_hausdorff"]["xor_cache_hits"], 0)
+                self.assertEqual(r1["layers"]["1_brep_xor_hausdorff"]["xor_cache_misses"], 1)
+
+                r2 = cp.verify_cad_parity(clean_design, packet, precollected=_make_precollected())
+                self.assertEqual(m_xor.call_count, 1)
+                self.assertEqual(r2["layers"]["1_brep_xor_hausdorff"]["xor_cache_hits"], 1)
+                self.assertTrue(r2["layers"]["1_brep_xor_hausdorff"]["groups"][0]["xor_cache_hit"])
+
+                live_vol[0] = 1005.0
+                r3 = cp.verify_cad_parity(clean_design, packet, precollected=_make_precollected())
+                self.assertEqual(m_xor.call_count, 2)
+                self.assertEqual(r3["layers"]["1_brep_xor_hausdorff"]["xor_cache_misses"], 1)
+
+    def test_patch_c_xor_problem_faces_vol_corrupt_cache_heal_rog_bust_glyph_restore_and_zero_threshold(self):
+        import json
+        from unittest import mock
+        import _cg_render as cgr
+
+        # 1. _compare_body_group_xor populates problem_faces[].vol_mm3 from classify_xor_lump()'s volume_mm3
+        big_lump = types.SimpleNamespace(
+            volume=0.25,  # 250 mm^3
+            area=2.0,
+            boundingBox=types.SimpleNamespace(
+                minPoint=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                maxPoint=types.SimpleNamespace(x=1.0, y=1.0, z=0.5),
+            ),
+            faces=types.SimpleNamespace(count=0, item=lambda i: None),
+        )
+        def _mk_tb(vol):
+            return types.SimpleNamespace(
+                volume=vol,
+                lumps=types.SimpleNamespace(count=0, item=lambda i: None),
+                faces=types.SimpleNamespace(count=0, item=lambda i: None),
+                edges=types.SimpleNamespace(count=0, item=lambda i: None),
+                boundingBox=types.SimpleNamespace(
+                    minPoint=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                    maxPoint=types.SimpleNamespace(x=1.0, y=1.0, z=1.0),
+                ),
+            )
+        def _bool_op(target, tool, op):
+            if op == 2 and getattr(target, "_is_old", False):
+                target.lumps = types.SimpleNamespace(count=1, item=lambda i: big_lump)
+                target.volume = 0.25
+            return True
+        def _copy_tb(b):
+            c = _mk_tb(b.volume)
+            c._is_old = getattr(b, "_is_old", False)
+            return c
+        tbm = types.SimpleNamespace(copy=_copy_tb, booleanOperation=_bool_op)
+        fake_adsk = types.SimpleNamespace(
+            fusion=types.SimpleNamespace(
+                BooleanTypes=types.SimpleNamespace(UnionBooleanType=0, DifferenceBooleanType=2),
+                TemporaryBRepManager=types.SimpleNamespace(get=lambda: tbm),
+            ),
+            core=types.SimpleNamespace(Application=types.SimpleNamespace(get=lambda: object())),
+        )
+        old_tb = _mk_tb(1.0)
+        old_tb._is_old = True
+        new_tb = _mk_tb(0.75)
+        with mock.patch.object(cp, "adsk", fake_adsk):
+            cmp_res = cp._compare_body_group_xor(tbm, [old_tb], [new_tb], 1000.0)
+        self.assertEqual(cmp_res["status"], "FAIL")
+        self.assertEqual(len(cmp_res["problem_faces"]), 1)
+        self.assertAlmostEqual(cmp_res["problem_faces"][0]["vol_mm3"], 250.0, places=3)
+
+        # 2. Corrupt .parity_xor_cache.json self-heals on PASS + grp_sig busts on radius_of_gyration_mm change
+        with tempfile.TemporaryDirectory() as td:
+            smt_path = os.path.join(td, "baseline.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"fake-smt-payload")
+            cache_path = os.path.join(td, ".parity_xor_cache.json")
+            with open(cache_path, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt json")
+
+            packet = {
+                "meta": {"creation_id": "dirty-cid-2", "up_axis": [0, 0, 1]},
+                "smt_path": smt_path,
+                "custom_bodies": [{
+                    "key": "Plate:1::Body1", "component": "Plate", "body_name": "Body1",
+                    "volume_mm3": 1000.0, "area_mm2": 600.0,
+                    "bbox_mm": [0, 0, 0, 10, 10, 10], "com_mm": [5, 5, 5],
+                    "radius_of_gyration_mm": [3.0, 4.0, 5.0],
+                    "material": "Aluminum 6061",
+                }],
+                "cots_manifest": [], "hidden_orphans": [], "threads": [],
+                "neighbor_clearances": [], "coaxial_stacks": [], "kinematic_joints": [],
+            }
+            live_rog = [[3.0, 4.0, 5.0]]
+            live_faces = [6]
+            def _make_pre():
+                rec = {
+                    "key": "Plate:1::Body1", "component": "Plate", "body_name": "Body1",
+                    "volume_mm3": 1000.0, "area_mm2": 600.0,
+                    "bbox_mm": [0, 0, 0, 10, 10, 10], "com_mm": [5, 5, 5],
+                    "radius_of_gyration_mm": list(live_rog[0]),
+                    "tier1": {"face_count": live_faces[0], "edge_count": 12},
+                    "material": "Aluminum 6061",
+                }
+                return {"live_parity_tuple": ([(object(), rec)], [], [], [])}
+
+            clean_design = types.SimpleNamespace(
+                parentDocument=types.SimpleNamespace(creationId="clean-cid-2", name="CleanDoc"),
+                rootComponent=types.SimpleNamespace(occurrences=types.SimpleNamespace(count=0)),
+            )
+            fake_cmp_pass = {
+                "status": "PASS", "parity_method": "asm_xor", "missing_vol_mm3": 0.0,
+                "extra_vol_mm3": 0.0, "sliver_noise_mm3": 0.0, "hausdorff_mm": 0.001,
+                "unwaived_defects": 0, "waived_defects": 0, "shifted_pairs": 0,
+                "defects": [], "reasons": [],
+            }
+            with (
+                mock.patch.object(cp, "adsk", fake_adsk),
+                mock.patch.object(cp, "_load_smt_bodies_cached", return_value=[types.SimpleNamespace(volume=1.0)]),
+                mock.patch.object(cp, "_compare_body_group_xor", return_value=dict(fake_cmp_pass)) as m_xor,
+                mock.patch.object(cp, "_extract_thread_metadata", return_value=[]),
+                mock.patch.object(cp, "_extract_coaxial_stacks", return_value=[]),
+                mock.patch.object(cp, "_extract_kinematic_joints", return_value=[]),
+                mock.patch.object(cp, "compute_clean_fingerprint", return_value="fp-2"),
+            ):
+                r1 = cp.verify_cad_parity(clean_design, packet, precollected=_make_pre())
+                self.assertEqual(r1["verdict"], "PASS")
+                self.assertEqual(m_xor.call_count, 1)
+                # Corrupt cache file must have been overwritten with valid schema=1 JSON!
+                with open(cache_path, "r", encoding="utf-8") as fh:
+                    healed = json.load(fh)
+                self.assertEqual(healed.get("schema"), 1)
+                self.assertEqual(len(healed.get("entries") or {}), 1)
+
+                # Same rog & topology -> cache hit
+                r2 = cp.verify_cad_parity(clean_design, packet, precollected=_make_pre())
+                self.assertEqual(m_xor.call_count, 1)
+                self.assertEqual(r2["layers"]["1_brep_xor_hausdorff"]["xor_cache_hits"], 1)
+
+                # Rotated feature changing radius_of_gyration_mm (identical vol/area/bbox/com) -> cache miss!
+                live_rog[0] = [4.0, 3.0, 5.0]
+                r3 = cp.verify_cad_parity(clean_design, packet, precollected=_make_pre())
+                self.assertEqual(m_xor.call_count, 2)
+                self.assertEqual(r3["layers"]["1_brep_xor_hausdorff"]["xor_cache_misses"], 1)
+
+        # 3. capture_locked_ortho_views restores glyphs if _inspect_ui_glyph_state raises
+        restored = []
+        cam_obj = types.SimpleNamespace(isSmoothTransition=True)
+        fake_vp = types.SimpleNamespace(camera=cam_obj)
+        fake_adsk_cam = types.SimpleNamespace(
+            core=types.SimpleNamespace(
+                Application=types.SimpleNamespace(get=lambda: types.SimpleNamespace(activeViewport=fake_vp)),
+            )
+        )
+        with (
+            mock.patch.object(cp, "adsk", fake_adsk_cam),
+            mock.patch.object(cp, "_try_temporarily_hide_ui_glyphs", return_value=["glyph_tok"]),
+            mock.patch.object(cp, "_inspect_ui_glyph_state", side_effect=RuntimeError("glyph inspect boom")),
+            mock.patch.object(cp, "_restore_ui_glyphs", side_effect=lambda x: restored.append(x)),
+        ):
+            with self.assertRaises(RuntimeError):
+                cp.capture_locked_ortho_views(
+                    object(), "/tmp/t", [0, 0, 0, 1, 1, 1],
+                    views=("iso",), hide_ui_glyphs=True, glyph_report={},
+                )
+        self.assertEqual(restored, [["glyph_tok"]])
+
+        # 4. scan_rgba_diff_heatmap(..., diff_threshold=0) does NOT skip zero rows
+        w, h = 8, 4
+        zero_opaque = b"\x00\x00\x00\xff" * (w * h)
+        _, raw0, cluster0, max0 = cgr.scan_rgba_diff_heatmap(zero_opaque, w, h, diff_threshold=0)
+        self.assertEqual(raw0, w * h)
+        self.assertEqual(cluster0, (w - 2) * (h - 2))
+        self.assertEqual(max0, 0)
+        _, raw1, cluster1, _ = cgr.scan_rgba_diff_heatmap(zero_opaque, w, h, diff_threshold=1)
+        self.assertEqual(raw1, 0)
+        self.assertEqual(cluster1, 0)
 
 
 if __name__ == "__main__":

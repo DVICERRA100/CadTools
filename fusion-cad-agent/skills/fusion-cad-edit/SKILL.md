@@ -7,7 +7,7 @@ description: Performs surgical, zero-bloat edits to specific features, dimension
 
 Edit an existing parametric Fusion design **at its upstream source feature or parameter** in **2 MCP calls** (`inspect_edit_target` → `apply_timeline_edit`) with **zero timeline bloat**, preserved `fx` intent, and explicit mating stack-up accounting.
 
-**Do NOT read `reference.md`, `reference-edit.md`, or `standards.md` for Tier-1 edits — this file has the complete Tier-1 API.** Read [reference-edit.md](../fusion-cad-design/reference-edit.md) for Tier-2/3 (and [reference.md](../fusion-cad-design/reference.md) only for new geometry). `>65-line` Tier-2/3 mutations → `/tmp/cad_jobs/<name>.py` via 2-line `runpy` loader; emit with `sdk.emit(res)`; reload via `sdk.load_session_state(CID)`.
+**Do NOT read `reference.md`, `reference-edit.md`, or `standards.md` for Tier-1 edits — this file has the complete Tier-1 API.** Read [reference-edit.md](../fusion-cad-design/reference-edit.md) for Tier-2/3 (and [reference.md](../fusion-cad-design/reference.md) only for new geometry). `>200-line` Tier-2/3 mutations → `/tmp/cad_jobs/<name>.py` via `runpy` loader; tag `# ALLOW_RAW_SKETCH` if editing raw sketch curves in Tier 2; emit with `sdk.emit(res)`; reload via `sdk.load_session_state(CID)`.
 
 ## 1. 3-Tier Edit Ladder (Use Lowest Tier)
 
@@ -47,3 +47,4 @@ with sdk.stage(CID) as (doc, design, root):
 
 - **Receipt checks:** `verdict == "PASS"`, `delta_timeline_count == 0` (Tier 1/2), `new_unhealthy_features == []`, `bbox_deltas_mm` (exact `Δthickness`, `0.00 mm` on anchored faces, exact `Δ` on co-shifted stack), `interferences == []`, `newly_unseated_hardware == []`, `clearance_violations == []`.
 - **Optional visual check** (topology/stack shifted): pass `capture_sheet_path` in Call 2 or 1 `fusion_mcp_read(queryType="screenshot")`. Skip `full_signoff_bundle()` unless full release sign-off is requested. Never save/close without `# USER_APPROVED_SAVE`.
+- **User-Facing Messages & Reference Images (Required):** Explain in plain mechanical English what dimension/feature changed, which mating faces stayed anchored vs. shifted, and what each `AskQuestion` choice does; embed the captured reference sheet/screenshot inline (`![caption](/abs/path.jpg)`) whenever confirming directional edits or reporting finished geometry changes.

@@ -9,6 +9,7 @@ from collections import Counter, defaultdict, deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from _geom_math import (
+    ALWAYS_BANNED_DIRECT_EDIT_TYPES as _ALWAYS_BANNED_DIRECT_EDIT_TYPES,
     compute_clean_fingerprint_from_records as _compute_clean_fingerprint_from_records,
     is_cots_occ as _is_cots_occ,
     is_keepout_entity as _is_keepout_entity,
@@ -84,18 +85,21 @@ _VERSION_TAG_RE = re.compile(r"\bv\d+\b")
 
 
 def _iter_timeline(tl):
-    """Yield `(loc, item, grp_name)` for every leaf timeline item, handling BOTH collapsed AND expanded groups."""
-    for i in range(tl.count):
-        item = tl.item(i)
-        if item.isGroup:
-            grp = adsk.fusion.TimelineGroup.cast(item) if adsk is not None else item
-            if grp is None:
-                grp = item
-            for k in range(grp.count):
-                yield f"{i}.{k}", grp.item(k), grp.name
-        else:
-            pg = getattr(item, "parentGroup", None)
-            yield str(i), item, (pg.name if pg is not None else None)
+    """Yield `(loc, item, grp_name)` for every leaf timeline item via `_geom_math.iter_timeline_leaves` (no expanded-group double-counting)."""
+    from _geom_math import iter_timeline_leaves
+    for idx, (leaf, grp) in enumerate(iter_timeline_leaves(tl)):
+        gname = getattr(grp, "name", None) if grp is not None else None
+        yield str(idx), leaf, gname
+
+
+def _safe_body_volume_mm3(body, *, digits: int = 3, on_error: Optional[float] = 0.0) -> Optional[float]:
+    """Safely read `body.volume * 1000.0` in mm^3; returns `on_error` when `.volume` raises."""
+    if body is None:
+        return 0.0
+    try:
+        return round(float(body.volume) * 1000.0, digits)
+    except Exception:
+        return on_error
 
 
 def _is_local_import_group(grp, authored_groups: set, brief_part_names: set) -> bool:
@@ -186,6 +190,17 @@ def _imported_group_names(tl, design=None):
     return names
 
 
+def _safe_entity_token(obj) -> Optional[str]:
+    """Read `obj.entityToken`, returning None for non-root-parented Fusion proxies that raise RuntimeError."""
+    if obj is None:
+        return None
+    try:
+        tok = getattr(obj, "entityToken", None)
+        return tok if tok else None
+    except (RuntimeError, AttributeError):
+        return None
+
+
 def _detect_duplicate_timeline_groups(tl):
     """Detect duplicate group names or overlapping member ranges in tl.timelineGroups."""
     issues = []
@@ -203,7 +218,7 @@ def _detect_duplicate_timeline_groups(tl):
             try:
                 it = grp.item(k)
                 ent = getattr(it, "entity", None)
-                tok = getattr(ent, "entityToken", None) if ent is not None else None
+                tok = _safe_entity_token(ent)
                 if not tok:
                     continue
                 it_name = getattr(it, "name", "") or ""
@@ -245,6 +260,61 @@ def _top_level_occ(occ):
     return cur
 
 
+def _is_org_container_occ(occ) -> bool:
+    """True when `occ` is a custom organizational container (not referenced/COTS, 0 direct bodies, has children)."""
+    if occ is None:
+        return False
+    if bool(getattr(occ, "isReferencedComponent", False)):
+        return False
+    comp = getattr(occ, "component", None)
+    if comp is not None and _has_comp_tag(comp, "local_cots_fallback"):
+        return False
+    children = getattr(occ, "childOccurrences", None)
+    if children is None or int(getattr(children, "count", 0) or 0) == 0:
+        return False
+    occ_bodies = getattr(occ, "bRepBodies", None)
+    if occ_bodies is not None and int(getattr(occ_bodies, "count", 0) or 0) > 0:
+        return False
+    comp_bodies = getattr(comp, "bRepBodies", None) if comp is not None else None
+    if comp_bodies is not None and int(getattr(comp_bodies, "count", 0) or 0) > 0:
+        return False
+    return True
+
+
+def _interference_group_key(occ) -> str:
+    """Return interference-exclusion group key for an occurrence.
+
+    Flat root occurrences and linked/local-COTS sub-assemblies group by their top-level occurrence name
+    (skipping internal overlaps inside a single part or linked COTS assembly). Organizational containers
+    (custom, 0 direct bodies, has children) group by their direct child occurrence path
+    (e.g. `Chassis:1+Top Shell:1` or `Purchased Hardware:1+Linkage Mockup V4:1`).
+    """
+    if occ is None:
+        return "Root"
+    chain = []
+    cur = occ
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = getattr(cur, "assemblyContext", None)
+    chain.reverse()  # [top_occ, ..., occ]
+    idx = 0
+    while idx + 1 < len(chain) and _is_org_container_occ(chain[idx]):
+        idx += 1
+    target = chain[idx]
+    if idx == 0:
+        return str(getattr(target, "name", "") or getattr(target, "fullPathName", "") or "Root")
+    fp = getattr(target, "fullPathName", None)
+    if fp:
+        return str(fp)
+    return "+".join(str(getattr(c, "name", "") or "") for c in chain[: idx + 1])
+
+
+def _rec_group_key(rec: dict) -> str:
+    return str(rec.get("group_key") or rec.get("top") or "")
+
+
 def _bbox_tuple(bb):
     return (
         bb.minPoint.x, bb.minPoint.y, bb.minPoint.z,
@@ -270,6 +340,8 @@ def find_unseated_hardware(
     records: list,
     measure_min_dist_cm=None,
     pad_cm: float = 0.05,
+    *,
+    errors_out: Optional[list] = None,
 ) -> list:
     """BFS contact-graph check flagging hardware leaves disconnected (> `pad_cm`) from structural solids."""
     active = []
@@ -298,8 +370,14 @@ def find_unseated_hardware(
             if measure_min_dist_cm is not None:
                 try:
                     d_cm = measure_min_dist_cm(active[u], active[v])
-                except Exception:
-                    d_cm = None
+                except Exception as exc:
+                    if errors_out is not None:
+                        errors_out.append({
+                            "check": "unseated_hardware",
+                            "error": f"measureMinimumDistance failed for {active[u].get('path')} vs {active[v].get('path')}: {exc}",
+                        })
+                        continue
+                    raise
                 if d_cm is not None and d_cm > pad_cm:
                     continue
             newly_reached.append(v)
@@ -402,10 +480,11 @@ def _collect_all_solids(
                     "volume_mm3": vol_mm3,
                 })
         is_hw = _is_hardware_leaf(comp_path, bname, top_name)
-        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split(":")[0]
+        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split("+")[-1].split(":")[0]
         records.append({
             "body": b,
             "top": top_name,
+            "group_key": top_name,
             "comp": comp_leaf,
             "occ_name": occ_name,
             "path": f"{comp_path}/{bname}",
@@ -439,9 +518,15 @@ def _collect_all_solids(
         bodies = occ.bRepBodies
         for bi in range(bodies.count):
             _add(bodies.item(bi), top_name, cname, occ.name, is_custom, force_include=is_live, hidden_branch=occ_hidden)
+        is_org_container = (not is_cots) and _is_org_container_occ(occ)
         children = occ.childOccurrences
         for ci in range(children.count):
-            _walk(children.item(ci), top_name, is_cots, is_live, hidden_branch=occ_hidden)
+            ch = children.item(ci)
+            if is_org_container:
+                ch_top = getattr(ch, "fullPathName", None) or f"{top_name}+{ch.name}"
+            else:
+                ch_top = top_name
+            _walk(ch, ch_top, is_cots, is_live, hidden_branch=occ_hidden)
 
     root_occs = root.occurrences
     for oi in range(root_occs.count):
@@ -451,7 +536,246 @@ def _collect_all_solids(
     return records
 
 
-def check_keepout_violations(design, solid_records: Sequence[dict], keepout_records: Sequence[dict]) -> List[dict]:
+def _entity_path_tokens(*raws: str) -> set:
+    """Return normalized exact path / occurrence / component / body segment tokens for anti-cheat waiver matching."""
+    toks = set()
+    for raw_in in raws:
+        raw = str(raw_in or "").strip().lower()
+        if not raw:
+            continue
+        toks.add(raw)
+        for slash_seg in raw.split("/"):
+            ss = slash_seg.strip()
+            if ss:
+                toks.add(ss)
+        for plus_seg in raw.split("+"):
+            ps = plus_seg.strip()
+            if ps:
+                toks.add(ps)
+            for slash_seg in ps.split("/"):
+                ss = slash_seg.strip()
+                if not ss:
+                    continue
+                toks.add(ss)
+                base = re.sub(r":\d+$", "", ss).strip()
+                if base:
+                    toks.add(base)
+                for colon_seg in ss.split(":"):
+                    cs = colon_seg.strip()
+                    if cs:
+                        toks.add(cs)
+    return toks
+
+
+def _selector_matches_tokens(sel: str, side_toks: set) -> bool:
+    """Require an explicit non-wildcard selector (>= 3 chars) matching an exact entity segment token."""
+    s = str(sel or "").strip().lower()
+    if len(s) < 3 or "*" in s or "?" in s:
+        return False
+    return s in side_toks
+
+
+def _match_keepout_waiver(
+    entry: dict,
+    waived_keepouts: Optional[Sequence[dict]],
+    *,
+    keepout_top: str = "",
+    intruder_top: str = "",
+) -> Optional[str]:
+    """Match a keep-out intrusion against explicit non-wildcard waivers on BOTH keep-out zone and intruder."""
+    if not waived_keepouts:
+        return None
+    ko_toks = _entity_path_tokens(entry.get("keepout") or "", keepout_top)
+    in_toks = _entity_path_tokens(entry.get("intruder") or "", intruder_top)
+    vol = float(entry.get("volume_mm3") or 0.0)
+    for w in waived_keepouts:
+        if not isinstance(w, dict):
+            continue
+        reason = str(w.get("reason") or "").strip()
+        if not reason:
+            continue
+        ko_sel = str(w.get("keepout") or w.get("zone") or w.get("keepout_path") or "").strip()
+        in_sel = str(w.get("intruder") or w.get("part") or w.get("body") or "").strip()
+        if not ko_sel or not in_sel:
+            continue
+        if not (_selector_matches_tokens(ko_sel, ko_toks) and _selector_matches_tokens(in_sel, in_toks)):
+            continue
+        max_v = w.get("max_volume_mm3")
+        if max_v is not None and vol > float(max_v):
+            continue
+        dirty_v = w.get("dirty_volume_mm3")
+        if dirty_v is not None and vol > (float(dirty_v) * 1.15 + 0.5):
+            continue
+        return reason
+    return None
+
+
+def _build_interference_index(records_seq: Sequence[dict]) -> dict:
+    """Index solid records by instance path, assemblyContext token, object id, and shared native entityToken list."""
+    by_path: Dict[str, dict] = {}
+    by_ctx_tok: Dict[Tuple[str, str], dict] = {}
+    by_obj_id: Dict[int, dict] = {}
+    by_tok: Dict[str, List[dict]] = defaultdict(list)
+    seen_tok_path: Dict[str, set] = defaultdict(set)
+
+    for rec in records_seq:
+        path = rec["path"]
+        by_path[path] = rec
+        b = rec["body"]
+        by_obj_id[id(b)] = rec
+        bname = getattr(b, "name", "") or ""
+        ctx = getattr(b, "assemblyContext", None)
+        if ctx is not None:
+            ctx_tok = _safe_entity_token(ctx)
+            if ctx_tok:
+                by_ctx_tok[(ctx_tok, bname)] = rec
+        tok = _safe_entity_token(b)
+        if tok and path not in seen_tok_path[tok]:
+            by_tok[tok].append(rec)
+            seen_tok_path[tok].add(path)
+        nat = getattr(b, "nativeObject", None)
+        if nat is not None:
+            ntok = _safe_entity_token(nat)
+            if ntok and path not in seen_tok_path[ntok]:
+                by_tok[ntok].append(rec)
+                seen_tok_path[ntok].add(path)
+
+    return {
+        "by_path": by_path,
+        "by_ctx_tok": by_ctx_tok,
+        "by_obj_id": by_obj_id,
+        "by_tok": by_tok,
+    }
+
+
+def _body_bbox_tuple_safe(body) -> Optional[Tuple[float, float, float, float, float, float]]:
+    if body is None:
+        return None
+    bb = getattr(body, "boundingBox", None)
+    if bb is None:
+        return None
+    try:
+        return _bbox_tuple(bb)
+    except Exception:
+        return None
+
+
+def _aabb_overlap_vol(a, b) -> float:
+    return (
+        max(0.0, min(a[3], b[3]) - max(a[0], b[0]))
+        * max(0.0, min(a[4], b[4]) - max(a[1], b[1]))
+        * max(0.0, min(a[5], b[5]) - max(a[2], b[2]))
+    )
+
+
+def _resolve_interference_entity(
+    ent,
+    batch_idx: dict,
+    global_idx: dict,
+    *,
+    inter_bb: Optional[Tuple[float, float, float, float, float, float]] = None,
+    exclude_path: Optional[str] = None,
+) -> Optional[dict]:
+    """Resolve an `InterferenceResult` entity to its exact occurrence-level solid record without collapsing shared tokens."""
+    if ent is None:
+        return None
+
+    # 1. Exact Python object identity (fast path for in-process mocks and direct references)
+    for idx in (batch_idx, global_idx):
+        rec = idx["by_obj_id"].get(id(ent))
+        if rec is not None and rec["path"] != exclude_path:
+            return rec
+
+    # 2. Exact assemblyContext occurrence path / token (authoritative in Fusion for multi-instance component proxies)
+    bname = getattr(ent, "name", "") or ""
+    ctx = getattr(ent, "assemblyContext", None)
+    if ctx is not None:
+        ctx_path = getattr(ctx, "fullPathName", None) or getattr(ctx, "name", "") or ""
+        if ctx_path:
+            full_p = f"{ctx_path}/{bname}" if bname else ctx_path
+            for idx in (batch_idx, global_idx):
+                rec = idx["by_path"].get(full_p)
+                if rec is not None and rec["path"] != exclude_path:
+                    return rec
+        ctx_tok = _safe_entity_token(ctx)
+        if ctx_tok:
+            for idx in (batch_idx, global_idx):
+                rec = idx["by_ctx_tok"].get((ctx_tok, bname))
+                if rec is not None and rec["path"] != exclude_path:
+                    return rec
+
+    # 3. Token-list lookup scoped to the current batch first, disambiguated spatially via interferenceBody.boundingBox
+    toks = []
+    t = _safe_entity_token(ent)
+    if t:
+        toks.append(t)
+    nat = getattr(ent, "nativeObject", None)
+    if nat is not None:
+        nt = _safe_entity_token(nat)
+        if nt and nt not in toks:
+            toks.append(nt)
+
+    for idx in (batch_idx, global_idx):
+        cands: List[dict] = []
+        seen_p = set()
+        for tok in toks:
+            for rec in idx["by_tok"].get(tok, ()):
+                p = rec["path"]
+                if p not in seen_p:
+                    seen_p.add(p)
+                    cands.append(rec)
+        if not cands:
+            continue
+        if exclude_path and len(cands) > 1:
+            filtered = [r for r in cands if r["path"] != exclude_path]
+            if filtered:
+                cands = filtered
+        if len(cands) == 1:
+            return cands[0]
+        # Multiple occurrences share this component entityToken: try unique SWIG proxy equality first
+        eq_hits = []
+        for rec in cands:
+            try:
+                if ent == rec["body"]:
+                    eq_hits.append(rec)
+            except Exception:
+                pass
+        if len(eq_hits) == 1:
+            return eq_hits[0]
+        # Disambiguate by world-space interferenceBody AABB overlap
+        if inter_bb is not None:
+            overlapping = [r for r in cands if _bboxes_overlap(r["bbox"], inter_bb, pad_cm=0.01)]
+            if len(overlapping) == 1:
+                return overlapping[0]
+            if len(overlapping) > 1:
+                icx = 0.5 * (inter_bb[0] + inter_bb[3])
+                icy = 0.5 * (inter_bb[1] + inter_bb[4])
+                icz = 0.5 * (inter_bb[2] + inter_bb[5])
+                return max(
+                    overlapping,
+                    key=lambda r: (
+                        _aabb_overlap_vol(r["bbox"], inter_bb),
+                        -(
+                            (0.5 * (r["bbox"][0] + r["bbox"][3]) - icx) ** 2
+                            + (0.5 * (r["bbox"][1] + r["bbox"][4]) - icy) ** 2
+                            + (0.5 * (r["bbox"][2] + r["bbox"][5]) - icz) ** 2
+                        ),
+                    ),
+                )
+        return cands[0]
+
+    return None
+
+
+def check_keepout_violations(
+    design,
+    solid_records: Sequence[dict],
+    keepout_records: Sequence[dict],
+    waived_keepouts: Optional[Sequence[dict]] = None,
+    *,
+    waived_out: Optional[List[dict]] = None,
+    errors_out: Optional[List[dict]] = None,
+) -> List[dict]:
     """Check physical solids against keep-out / no-go / cutaway / FOV volumes (including hidden zones)."""
     if not keepout_records or not solid_records:
         return []
@@ -467,16 +791,19 @@ def check_keepout_violations(design, solid_records: Sequence[dict], keepout_reco
         ]
         if not cands:
             continue
-        ko_tok = getattr(ko_b, "entityToken", None)
+        ko_tok = _safe_entity_token(ko_b)
         ko_nat = getattr(ko_b, "nativeObject", None)
-        ko_toks = {t for t in (ko_tok, getattr(ko_nat, "entityToken", None) if ko_nat is not None else None) if t}
+        ko_toks = {t for t in (ko_tok, _safe_entity_token(ko_nat)) if t}
         sol_by_tok = {}
         for s in cands:
             sb = s["body"]
-            sol_by_tok[sb.entityToken] = s
+            sb_tok = _safe_entity_token(sb)
+            if sb_tok:
+                sol_by_tok[sb_tok] = s
             snat = getattr(sb, "nativeObject", None)
-            if snat is not None:
-                sol_by_tok.setdefault(snat.entityToken, s)
+            snat_tok = _safe_entity_token(snat)
+            if snat_tok:
+                sol_by_tok.setdefault(snat_tok, s)
         for s in cands:
             pkey = (ko["path"], s["path"])
             if pkey in seen_pairs:
@@ -492,20 +819,53 @@ def check_keepout_violations(design, solid_records: Sequence[dict], keepout_reco
                 for ri in range(res.count):
                     r = res.item(ri)
                     e1, e2 = r.entityOne, r.entityTwo
-                    t1, t2 = getattr(e1, "entityToken", None), getattr(e2, "entityToken", None)
+                    t1, t2 = _safe_entity_token(e1), _safe_entity_token(e2)
                     if not ((t1 in ko_toks and t2 in sol_by_tok) or (t2 in ko_toks and t1 in sol_by_tok)):
                         continue
-                    vol_mm3 = round(r.interferenceBody.volume * 1000.0, 2)
+                    vol_mm3 = _safe_body_volume_mm3(getattr(r, "interferenceBody", None), digits=2, on_error=None)
+                    if vol_mm3 is None:
+                        if errors_out is not None:
+                            errors_out.append({
+                                "check": "keepout_analysis",
+                                "error": f"Failed to read keep-out interference volume for {ko['path']} vs {s['path']}",
+                            })
+                        violations.append({
+                            "keepout": ko["path"],
+                            "keepout_visible": bool(ko.get("visible", False)),
+                            "intruder": s["path"],
+                            "volume_mm3": None,
+                            "volume_unreadable": True,
+                        })
+                        continue
                     if vol_mm3 < 0.05:
                         continue
-                    violations.append({
+                    entry = {
                         "keepout": ko["path"],
                         "keepout_visible": bool(ko.get("visible", False)),
                         "intruder": s["path"],
                         "volume_mm3": vol_mm3,
+                    }
+                    waiver_reason = _match_keepout_waiver(
+                        entry,
+                        waived_keepouts,
+                        keepout_top=ko_top,
+                        intruder_top=s["top"],
+                    )
+                    if waiver_reason is not None:
+                        if waived_out is not None:
+                            waived_entry = dict(entry)
+                            waived_entry["waiver_reason"] = waiver_reason
+                            waived_out.append(waived_entry)
+                        continue
+                    violations.append(entry)
+            except Exception as exc:
+                if errors_out is not None:
+                    errors_out.append({
+                        "check": "keepout_analysis",
+                        "error": f"{ko['path']} vs {s['path']}: {exc}",
                     })
-            except Exception:
-                continue
+                    continue
+                raise
     return violations
 
 
@@ -517,7 +877,7 @@ def _anchored_top_occs(root):
         if o is None:
             return ROOT
         top = _top_level_occ(o)
-        return top.entityToken if top is not None else ROOT
+        return (_safe_entity_token(top) or id(top)) if top is not None else ROOT
 
     def _link(a, b):
         if a != b:
@@ -528,7 +888,7 @@ def _anchored_top_occs(root):
     for oi in range(root_occs.count):
         occ = root_occs.item(oi)
         if occ.isGrounded:
-            _link(ROOT, occ.entityToken)
+            _link(ROOT, _safe_entity_token(occ) or id(occ))
 
     def _iter_seq(c):
         if hasattr(c, "count") and hasattr(c, "item"):
@@ -627,14 +987,16 @@ def _bbox_span_mm(bb) -> Optional[list]:
 
 def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
     """Classify an overlapping body pair into internal overlap, solid interference, fastener crash, or intended fit."""
+    g1 = _rec_group_key(m1)
+    g2 = _rec_group_key(m2)
     entry = {
         "body1": m1["path"],
         "body2": m2["path"],
-        "top1": m1["top"],
-        "top2": m2["top"],
+        "top1": g1,
+        "top2": g2,
         "volume_mm3": round(vol_mm3, 3),
     }
-    if m1["top"] == m2["top"]:
+    if g1 == g2:
         return ("internal_subassembly_overlaps", entry)
     hw_side = m1 if (m1["is_hw_leaf"] and not m2["is_hw_leaf"]) else (
         m2 if (m2["is_hw_leaf"] and not m1["is_hw_leaf"]) else (
@@ -658,13 +1020,13 @@ def classify_interference_pair(m1: dict, m2: dict, vol_mm3: float) -> tuple:
 
 
 def _find_cross_top_pairs(records: list, pad_cm: float = 0.005, custom_only: bool = False) -> list:
-    """Sweep-and-prune AABB filter returning cross-top overlapping body index pairs `(i, j)`."""
+    """Sweep-and-prune AABB filter returning cross-group overlapping body index pairs `(i, j)`."""
     if len(records) < 2:
         return []
-    # 1. Aggregate AABB per top-level occurrence to reject disjoint assemblies in O(T^2)
+    # 1. Aggregate AABB per interference group key to reject disjoint assemblies in O(T^2)
     top_bboxes = {}
     for rec in records:
-        t = rec["top"]
+        t = _rec_group_key(rec)
         b = rec["bbox"]
         cur = top_bboxes.get(t)
         if cur is None:
@@ -695,7 +1057,7 @@ def _find_cross_top_pairs(records: list, pad_cm: float = 0.005, custom_only: boo
         ra = records[ia]
         ba = ra["bbox"]
         ax_max = ba[3] + pad_cm
-        ta = ra["top"]
+        ta = _rec_group_key(ra)
         ca = ra.get("is_custom", True)
         for pos_b in range(pos_a + 1, n):
             ib = order[pos_b]
@@ -703,7 +1065,7 @@ def _find_cross_top_pairs(records: list, pad_cm: float = 0.005, custom_only: boo
             bb = rb["bbox"]
             if bb[0] > ax_max:
                 break
-            tb = rb["top"]
+            tb = _rec_group_key(rb)
             if ta == tb:
                 continue
             key = (ta, tb) if ta < tb else (tb, ta)
@@ -791,9 +1153,9 @@ def _pack_zero_intra_top_batches(records: list, pairs: list) -> list:
         # Seed with a pair touching the highest remaining-degree vertex
         seed = max(rem, key=lambda e: len(adj[e[0]]) + len(adj[e[1]]))
         batch = {seed[0], seed[1]}
-        used_tops = {records[seed[0]]["top"], records[seed[1]]["top"]}
+        used_tops = {_rec_group_key(records[seed[0]]), _rec_group_key(records[seed[1]])}
 
-        # Expand batch with vertices connected to current batch whose `top` is unused
+        # Expand batch with vertices connected to current batch whose group key is unused
         changed = True
         while changed:
             changed = False
@@ -803,7 +1165,7 @@ def _pack_zero_intra_top_batches(records: list, pairs: list) -> list:
             for u in batch:
                 candidates.update(adj[u])
             for v in candidates:
-                if v in batch or records[v]["top"] in used_tops:
+                if v in batch or _rec_group_key(records[v]) in used_tops:
                     continue
                 hits = sum(1 for u in batch if u in adj[v])
                 if hits > best_hits:
@@ -811,14 +1173,14 @@ def _pack_zero_intra_top_batches(records: list, pairs: list) -> list:
                     best_v = v
             if best_v is not None:
                 batch.add(best_v)
-                used_tops.add(records[best_v]["top"])
+                used_tops.add(_rec_group_key(records[best_v]))
                 changed = True
 
-        # Pack any remaining disjoint cross-top pairs into the same Fusion call (0 intra-top risk)
+        # Pack any remaining disjoint cross-group pairs into the same Fusion call (0 intra-group risk)
         for u, v in list(rem):
             if u in batch and v in batch:
                 continue
-            tu, tv = records[u]["top"], records[v]["top"]
+            tu, tv = _rec_group_key(records[u]), _rec_group_key(records[v])
             if (u in batch or tu not in used_tops) and (v in batch or tv not in used_tops) and tu != tv:
                 if u not in batch:
                     batch.add(u)
@@ -980,7 +1342,7 @@ def _evaluate_brief_clearances(
 ISO_METRIC_BORE_SPECS: Dict[str, Dict[str, Tuple[float, float]]] = {
     "M2":   {"tap_drill": (1.50, 1.72), "clearance": (2.10, 2.55)},
     "M2.5": {"tap_drill": (1.95, 2.18), "clearance": (2.60, 3.05)},
-    "M3":   {"tap_drill": (2.40, 2.65), "clearance": (3.10, 3.70)},
+    "M3":   {"tap_drill": (2.40, 2.65), "clearance": (3.10, 3.80)},
     "M4":   {"tap_drill": (3.20, 3.45), "clearance": (4.15, 4.80)},
     "M5":   {"tap_drill": (4.10, 4.35), "clearance": (5.15, 5.90)},
     "M6":   {"tap_drill": (4.90, 5.15), "clearance": (6.20, 7.00)},
@@ -1021,9 +1383,9 @@ def classify_fdm_face_overhang(
     min_span = min(float(spans_mm[0]), float(spans_mm[1]))
     max_span = max(float(spans_mm[0]), float(spans_mm[1]))
 
-    # Exempt small horizontal cylindrical bores (<= 4.5 mm) BEFORE Branch 1 so a top-crown
+    # Exempt small horizontal cylindrical bores (<= 4.0 mm, per standards.md) BEFORE Branch 1 so a top-crown
     # pointOnFace sample (dot < -0.95) does not falsely trigger `fdm_air_bridged_cavity`.
-    if is_cylindrical_bore and 0.0 < float(bore_dia_mm) <= 4.5:
+    if is_cylindrical_bore and 0.0 < float(bore_dia_mm) <= 4.0:
         return None
 
     # 1. Elevated down-facing horizontal ceiling / step-down cavity
@@ -1266,10 +1628,11 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
     def _make_rec(b, top_name, comp_path, occ_name, is_custom_comp, bb, eager_vol: bool):
         vol_mm3 = round(b.volume * 1000.0, 3) if (is_custom_comp and eager_vol) else None
         is_hw = _is_hardware_leaf(comp_path, b.name, top_name)
-        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split(":")[0]
+        comp_leaf = str(comp_path).rsplit("/", 1)[-1].split("+")[-1].split(":")[0]
         return {
             "body": b,
             "top": top_name,
+            "group_key": top_name,
             "comp": comp_leaf,
             "occ_name": occ_name,
             "path": f"{comp_path}/{b.name}",
@@ -1278,6 +1641,11 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
             "is_hw_leaf": is_hw,
             "is_custom": is_custom_comp,
         }
+
+    def _is_excluded_helper_body(b, comp_path: str) -> bool:
+        bname = getattr(b, "name", "") or ""
+        bmat = _body_material_name(b)
+        return _is_keepout_entity(bname, comp_path) or _is_ref_or_placeholder(bname, comp_path, bmat)
 
     def _walk_collect(occ, top_name, dest: list, parent_is_cots: bool, prune_bb, eager_vol: bool):
         if not occ.isLightBulbOn or not occ.isVisible:
@@ -1298,13 +1666,21 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
             b = bodies.item(bi)
             if not b.isSolid or not b.isVisible:
                 continue
+            if _is_excluded_helper_body(b, cname):
+                continue
             bb = _bbox_tuple(b.boundingBox)
             if prune_bb is not None and not _bboxes_overlap(bb, prune_bb, pad_cm=pad_cm):
                 continue
             dest.append(_make_rec(b, top_name, cname, occ.name, is_custom, bb, eager_vol=eager_vol))
+        is_org_container = (not is_cots) and _is_org_container_occ(occ)
         children = occ.childOccurrences
         for ci in range(children.count):
-            _walk_collect(children.item(ci), top_name, dest, is_cots, prune_bb, eager_vol)
+            ch = children.item(ci)
+            if is_org_container:
+                ch_top = getattr(ch, "fullPathName", None) or f"{top_name}+{ch.name}"
+            else:
+                ch_top = top_name
+            _walk_collect(ch, ch_top, dest, is_cots, prune_bb, eager_vol)
 
     # Phase 1: Collect focus bodies FIRST
     matched_focus_container = False
@@ -1314,7 +1690,7 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
         root_bodies = root.bRepBodies
         for bi in range(root_bodies.count):
             b = root_bodies.item(bi)
-            if b.isSolid and b.isVisible:
+            if b.isSolid and b.isVisible and not _is_excluded_helper_body(b, root.name):
                 focus_records.append(_make_rec(b, "Root", root.name, "Root", True, _bbox_tuple(b.boundingBox), eager_vol=True))
 
     non_focus_top_occs = []
@@ -1354,6 +1730,8 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
             b = root_bodies.item(bi)
             if not b.isSolid or not b.isVisible:
                 continue
+            if _is_excluded_helper_body(b, root.name):
+                continue
             bb = _bbox_tuple(b.boundingBox)
             if _bboxes_overlap(bb, focus_bbox, pad_cm=pad_cm):
                 other_records.append(_make_rec(b, "Root", root.name, "Root", True, bb, eager_vol=False))
@@ -1364,14 +1742,102 @@ def _collect_scoped_solids_for_focus(root, focus_set: set, pad_cm: float = 0.005
     return focus_records + other_records
 
 
+def _normalize_strict_1to1_waivers(waivers: Any) -> List[dict]:
+    """Normalize `strict_1to1_interference_waivers` (list or dict) into a list of canonical pair-waiver dicts."""
+    if not waivers:
+        return []
+    out: List[dict] = []
+    if isinstance(waivers, dict):
+        if isinstance(waivers.get("pairs"), list):
+            return _normalize_strict_1to1_waivers(waivers["pairs"])
+        if isinstance(waivers.get("waivers"), list):
+            return _normalize_strict_1to1_waivers(waivers["waivers"])
+        for k, v in waivers.items():
+            s1, s2 = "", ""
+            if isinstance(k, (tuple, list)) and len(k) == 2:
+                s1, s2 = str(k[0]).strip(), str(k[1]).strip()
+            elif isinstance(k, str):
+                for sep in ("<->", "|", "::"):
+                    if sep in k:
+                        p = k.split(sep, 1)
+                        s1, s2 = p[0].strip(), p[1].strip()
+                        break
+            if isinstance(v, dict):
+                item = dict(v)
+                if s1 and not (item.get("body1") or item.get("top1") or item.get("part1") or item.get("a")):
+                    item["body1"] = s1
+                if s2 and not (item.get("body2") or item.get("top2") or item.get("part2") or item.get("b")):
+                    item["body2"] = s2
+                out.append(item)
+            elif s1 and s2 and isinstance(v, (int, float)):
+                out.append({"body1": s1, "body2": s2, "dirty_volume_mm3": float(v), "reason": "Strict 1:1 Dirty baseline"})
+        return out
+    if isinstance(waivers, (list, tuple, set)):
+        for w in waivers:
+            if isinstance(w, dict):
+                out.append(w)
+    return out
+
+
+def _match_strict_1to1_interference_waiver(entry: dict, waivers: Any) -> Optional[dict]:
+    """Match an interference pair against approved Dirty baseline waivers (strictly `clean <= dirty * 1.10 + 0.02`).
+
+    Returns waiver metadata dict on match, or None for brand-new / grown / unapproved pairs.
+    """
+    norm = _normalize_strict_1to1_waivers(waivers)
+    if not norm:
+        return None
+    b1 = str(entry.get("body1") or "")
+    b2 = str(entry.get("body2") or "")
+    t1 = str(entry.get("top1") or "")
+    t2 = str(entry.get("top2") or "")
+    vol = float(entry.get("volume_mm3") or 0.0)
+    t1_toks = _entity_path_tokens(b1, t1)
+    t2_toks = _entity_path_tokens(b2, t2)
+
+    for w in norm:
+        s1 = str(w.get("body1") or w.get("top1") or w.get("part1") or w.get("a") or "").strip()
+        s2 = str(w.get("body2") or w.get("top2") or w.get("part2") or w.get("b") or "").strip()
+        if not s1 or not s2:
+            continue
+        dirty_raw = w.get("dirty_volume_mm3")
+        if dirty_raw is None:
+            continue
+        try:
+            dirty_v = float(dirty_raw)
+        except Exception:
+            continue
+        if dirty_v < 0.0:
+            continue
+        pair_ok = (
+            (_selector_matches_tokens(s1, t1_toks) and _selector_matches_tokens(s2, t2_toks))
+            or (_selector_matches_tokens(s1, t2_toks) and _selector_matches_tokens(s2, t1_toks))
+        )
+        if not pair_ok:
+            continue
+        max_allowed = dirty_v * 1.10 + 0.02
+        if vol > max_allowed + 1e-9:
+            continue
+        reason = str(w.get("reason") or "Approved Dirty 1:1 baseline interference").strip()
+        return {
+            "reason": reason,
+            "dirty_volume_mm3": round(dirty_v, 4),
+            "max_allowed_mm3": round(max_allowed, 4),
+        }
+    return None
+
+
 def check_interferences(
     design,
     *,
     focus_tops: Optional[Sequence[str]] = None,
     interference_scope: str = "full",
     body_records: Optional[list] = None,
+    strict_1to1_interference_waivers: Optional[Any] = None,
+    waived_cots_collisions: Optional[Sequence[dict]] = None,
+    errors_out: Optional[List[dict]] = None,
 ) -> dict:
-    """Run zero-intra-top B-Rep interference checks (full assembly or scoped to `focus_tops`)."""
+    """Run zero-intra-group B-Rep interference checks (full assembly or scoped to `focus_tops`)."""
     root = design.rootComponent
     focus_set = set(focus_tops) if focus_tops is not None else None
     if body_records is None:
@@ -1385,8 +1851,17 @@ def check_interferences(
         # Filter to pairs touching `focus_set` via focus_idxs x (focus_idxs U other_idxs)
         def _in_focus(rec: dict) -> bool:
             top = str(rec.get("top") or "")
-            comp = str(rec.get("comp") or top.split(":")[0])
-            return (top in focus_set) or (top.split(":")[0] in focus_set) or (comp in focus_set)
+            gk = _rec_group_key(rec)
+            root_top = gk.split("+", 1)[0]
+            comp = str(rec.get("comp") or top.split("+")[-1].split(":")[0])
+            return (
+                (top in focus_set)
+                or (top.split(":")[0] in focus_set)
+                or (gk in focus_set)
+                or (root_top in focus_set)
+                or (root_top.split(":")[0] in focus_set)
+                or (comp in focus_set)
+            )
 
         focus_idxs = []
         other_idxs = []
@@ -1401,18 +1876,18 @@ def check_interferences(
         for a in range(nf):
             i = focus_idxs[a]
             ri = body_records[i]
-            ti = ri["top"]
+            ti = _rec_group_key(ri)
             bi = ri["bbox"]
             for b in range(a + 1, nf):
                 j = focus_idxs[b]
                 rj = body_records[j]
-                if ti == rj["top"]:
+                if ti == _rec_group_key(rj):
                     continue
                 if _bboxes_overlap(bi, rj["bbox"], pad_cm=0.005):
                     edges.append((i, j) if i < j else (j, i))
             for j in other_idxs:
                 rj = body_records[j]
-                if ti == rj["top"]:
+                if ti == _rec_group_key(rj):
                     continue
                 if _bboxes_overlap(bi, rj["bbox"], pad_cm=0.005):
                     edges.append((i, j) if i < j else (j, i))
@@ -1423,27 +1898,34 @@ def check_interferences(
         cand_pairs = _hollow_cavity_prune(body_records, cand_pairs)
         batches = _pack_zero_intra_top_batches(body_records, cand_pairs)
 
-    meta_by_tok = {}
-    for rec in body_records:
-        b = rec["body"]
-        meta_by_tok[b.entityToken] = rec
-        nat = getattr(b, "nativeObject", None)
-        if nat is not None:
-            meta_by_tok.setdefault(nat.entityToken, rec)
+    global_idx = _build_interference_index(body_records)
 
     buckets: Dict[str, list] = {
         "interferences": [],
         "fastener_crash_interferences": [],
         "intended_fit_candidates": [],
         "internal_subassembly_overlaps": [],
+        "waived_cots_collisions": [],
+        "waived_strict_1to1_interferences": [],
     }
+    checked_indices = {idx for batch in batches for idx in batch}
     seen_pairs = set()
+    local_errors: List[dict] = []
+
+    def _rec_err(msg: str) -> None:
+        err_rec = {"check": "interference_analysis", "error": msg}
+        local_errors.append(err_rec)
+        if errors_out is not None:
+            errors_out.append(err_rec)
+
     for batch in batches:
         if len(batch) < 2:
             continue
+        batch_recs = [body_records[idx] for idx in batch]
+        batch_idx = _build_interference_index(batch_recs)
         check_col = adsk.core.ObjectCollection.create()
-        for idx in batch:
-            check_col.add(body_records[idx]["body"])
+        for rec in batch_recs:
+            check_col.add(rec["body"])
         inter_in = design.createInterferenceInput(check_col)
         inter_in.areCoincidentFacesIncluded = False
         results = design.analyzeInterference(inter_in)
@@ -1451,27 +1933,120 @@ def check_interferences(
             continue
         for ri in range(results.count):
             r = results.item(ri)
-            t1 = getattr(r.entityOne, "entityToken", "")
-            t2 = getattr(r.entityTwo, "entityToken", "")
-            pkey = (t1, t2) if t1 <= t2 else (t2, t1)
+            inter_body = getattr(r, "interferenceBody", None)
+            vol_mm3 = _safe_body_volume_mm3(inter_body, digits=3, on_error=None)
+            vol_unreadable = vol_mm3 is None
+            if not vol_unreadable and vol_mm3 <= 0.01:
+                continue
+            inter_bb = _body_bbox_tuple_safe(inter_body)
+            m1 = _resolve_interference_entity(r.entityOne, batch_idx, global_idx, inter_bb=inter_bb)
+            m2 = _resolve_interference_entity(
+                r.entityTwo,
+                batch_idx,
+                global_idx,
+                inter_bb=inter_bb,
+                exclude_path=(m1["path"] if m1 is not None else None),
+            )
+            if m1 is None or m2 is None:
+                e1_name = getattr(r.entityOne, "name", None) if r.entityOne is not None else None
+                e2_name = getattr(r.entityTwo, "name", None) if r.entityTwo is not None else None
+                _rec_err(
+                    f"Unresolved interference entity (entityOne={'ok' if m1 else repr(e1_name)}, "
+                    f"entityTwo={'ok' if m2 else repr(e2_name)}, "
+                    f"volume_mm3={'unknown' if vol_unreadable else vol_mm3})"
+                )
+                p1 = m1["path"] if m1 is not None else f"<unresolved:{e1_name or 'entityOne'}>"
+                p2 = m2["path"] if m2 is not None else f"<unresolved:{e2_name or 'entityTwo'}>"
+                pkey = (p1, p2) if p1 <= p2 else (p2, p1)
+                if pkey not in seen_pairs:
+                    seen_pairs.add(pkey)
+                    entry = {
+                        "body1": p1,
+                        "body2": p2,
+                        "volume_mm3": None if vol_unreadable else vol_mm3,
+                        "unresolved_entity": True,
+                    }
+                    if vol_unreadable:
+                        entry["volume_unreadable"] = True
+                    if inter_bb is not None:
+                        entry["overlap_bbox_mm"] = [round(float(v) * 10.0, 3) for v in inter_bb]
+                    buckets["interferences"].append(entry)
+                continue
+            p1, p2 = m1["path"], m2["path"]
+            pkey = (p1, p2) if p1 <= p2 else (p2, p1)
             if pkey in seen_pairs:
                 continue
             seen_pairs.add(pkey)
-            vol_mm3 = round(r.interferenceBody.volume * 1000.0, 3) if r.interferenceBody else 0.0
-            if vol_mm3 <= 0.01:
-                continue
-            m1 = meta_by_tok.get(t1)
-            m2 = meta_by_tok.get(t2)
-            if m1 is None or m2 is None:
+            if vol_unreadable:
+                _rec_err(f"Unreadable interference volume for {p1} vs {p2}")
+                entry = {
+                    "body1": p1,
+                    "body2": p2,
+                    "top1": _rec_group_key(m1),
+                    "top2": _rec_group_key(m2),
+                    "volume_mm3": None,
+                    "volume_unreadable": True,
+                }
+                if inter_bb is not None:
+                    entry["overlap_bbox_mm"] = [round(float(v) * 10.0, 3) for v in inter_bb]
+                buckets["interferences"].append(entry)
                 continue
             bucket, entry = classify_interference_pair(m1, m2, vol_mm3)
+            if inter_bb is not None:
+                entry["overlap_bbox_mm"] = [round(float(v) * 10.0, 3) for v in inter_bb]
+            if bucket in ("interferences", "fastener_crash_interferences"):
+                involves_custom = bool(m1.get("is_custom", True) or m2.get("is_custom", True))
+                waiver_reason = _match_cots_collision_waiver(entry, involves_custom, waived_cots_collisions)
+                if waiver_reason is not None:
+                    waived_entry = dict(entry)
+                    waived_entry["bucket"] = bucket
+                    waived_entry["waiver_reason"] = waiver_reason
+                    buckets["waived_cots_collisions"].append(waived_entry)
+                    continue
+                if strict_1to1_interference_waivers:
+                    w_match = _match_strict_1to1_interference_waiver(entry, strict_1to1_interference_waivers)
+                    if w_match is not None:
+                        waived_entry = dict(entry)
+                        waived_entry["bucket"] = bucket
+                        waived_entry["waiver_reason"] = w_match["reason"]
+                        waived_entry["dirty_volume_mm3"] = w_match["dirty_volume_mm3"]
+                        waived_entry["max_allowed_mm3"] = w_match["max_allowed_mm3"]
+                        buckets["waived_strict_1to1_interferences"].append(waived_entry)
+                        continue
             buckets[bucket].append(entry)
 
     return {
         "batches": len(batches),
-        "checked_bodies": len(body_records),
+        "checked_bodies": len(checked_indices) if focus_set is None else len(body_records),
+        "check_errors": local_errors,
         **buckets,
     }
+
+
+def _parse_strict_1to1_overrides(brief: Optional[dict]) -> set:
+    """Parse `brief['strict_1to1_overrides']` (list of str/dict or dict) into lowercase part-name tokens."""
+    strict_overrides = set()
+    if not isinstance(brief, dict):
+        return strict_overrides
+    raw_overrides = brief.get("strict_1to1_overrides")
+    if isinstance(raw_overrides, dict):
+        for k in raw_overrides.keys():
+            sk = str(k or "").strip().lower()
+            if sk:
+                strict_overrides.add(sk)
+    elif isinstance(raw_overrides, (list, tuple, set)):
+        for ov in raw_overrides:
+            if isinstance(ov, str):
+                s = ov.strip().lower()
+                if s:
+                    strict_overrides.add(s)
+                    if ":" in s:
+                        strict_overrides.add(s.split(":", 1)[0].strip())
+            elif isinstance(ov, dict):
+                s = str(ov.get("part") or ov.get("name") or "").strip().lower()
+                if s:
+                    strict_overrides.add(s)
+    return strict_overrides
 
 
 def _static_dfm_scan(
@@ -1484,18 +2059,16 @@ def _static_dfm_scan(
     """Run deterministic FDM overhang/cavity/bottom-fillet and CNC tight-internal-corner B-Rep DFM checks from `brief['parts']`."""
     if not brief or not brief.get("parts") or adsk is None:
         return []
+    st_ns = getattr(getattr(adsk, "core", None), "SurfaceTypes", None)
+    if st_ns is None:
+        return []
     parts = brief.get("parts", {})
-    strict_overrides = set()
-    for ov in (brief.get("strict_1to1_overrides") or []):
-        if isinstance(ov, str):
-            strict_overrides.add(ov.lower())
-        elif isinstance(ov, dict):
-            strict_overrides.add(str(ov.get("part") or ov.get("name") or "").lower())
+    strict_overrides = _parse_strict_1to1_overrides(brief)
     focus_set = set(focus_part_names) if focus_part_names else None
     findings = []
-    plane_type = adsk.core.SurfaceTypes.PlaneSurfaceType
-    cyl_type = adsk.core.SurfaceTypes.CylinderSurfaceType
-    torus_type = adsk.core.SurfaceTypes.TorusSurfaceType
+    plane_type = st_ns.PlaneSurfaceType
+    cyl_type = st_ns.CylinderSurfaceType
+    torus_type = st_ns.TorusSurfaceType
 
     def _scan_body(body, part_name: str, spec: dict):
         proc = spec.get("process")
@@ -1646,9 +2219,10 @@ def _static_dfm_scan(
                 findings.append({
                     "part": part_name,
                     "kind": "fdm_down_facing_fillet",
-                    "severity": "ADVISORY",
+                    "severity": "ADVISORY" if waived_1to1 else "FAIL",
+                    "waived_1to1": bool(waived_1to1),
                     "count": bottom_fillet_hits,
-                    "msg": f"{bottom_fillet_hits} tangent fillet edge(s) on down-facing (-print_z) face(s); verify 45° chamfer vs intentional print-proven geometry.",
+                    "msg": f"{bottom_fillet_hits} tangent fillet edge(s) on down-facing (-print_z) face(s); use 45° chamfer on print-bed face or waive in brief['strict_1to1_overrides'].",
                 })
         elif proc == "cnc":
             tool_r = float(spec.get("tool_radius_mm", 1.5))
@@ -1741,143 +2315,12 @@ def _static_dfm_scan(
     return findings
 
 
-def build_concise_report(report: dict) -> dict:
-    """Return a bounded, failure-prioritized concise summary of an audit report (omitting empty failure lists on PASS)."""
-    cs = report.get("custom_scope", {})
-    is_pass = report["verdict"] == "PASS"
 
-    failures_all = list(report.get("failures", []))
-    warnings_all = list(report.get("warnings", []))
-    interferences_all = list(report.get("interferences", []))
-    crashes_all = list(report.get("fastener_crash_interferences", []))
-    keepouts_all = list(report.get("keepout_violations", []))
-    clearances_all = list(report.get("clearance_checks", []))
-    dfm_all = list(report.get("dfm_findings", []))
-
-    clearances_prioritized = sorted(
-        clearances_all,
-        key=lambda c: (0 if isinstance(c, dict) and c.get("status") != "PASS" else 1),
-    )
-    dfm_prioritized = sorted(
-        dfm_all,
-        key=lambda d: (0 if isinstance(d, dict) and d.get("severity") == "FAIL" else 1),
-    )
-
-    cap_failures = 15
-    cap_warnings = 15
-    cap_interferences = 15
-    cap_crashes = 15
-    cap_clearances = 20
-    cap_dfm = 15
-
-    unhealthy_all = report.get("unhealthy_features", [])
-    ungrouped_all = report.get("ungrouped_timeline_items", [])
-    fixed_sk_all = cs.get("fixed_sketch_entities", [])
-    unconstrained_all = cs.get("unconstrained_sketches", [])
-    floating_all = report.get("floating_occurrences", [])
-    unseated_all = report.get("unseated_hardware_occurrences", [])
-    hidden_occs_all = report.get("hidden_occurrences", [])
-    hidden_bodies_all = report.get("hidden_custom_bodies", [])
-    slivers_all = report.get("sliver_or_surface_bodies", [])
-    mats_all = report.get("custom_materials_mass", [])
-    joints_all = report.get("kinematic_joints", [])
-    intended_all = report.get("intended_fit_candidates", [])
-    suspicious_all = report.get("suspicious_fit_candidates", [])
-
-    truncated = (
-        len(failures_all) > cap_failures
-        or len(warnings_all) > cap_warnings
-        or len(interferences_all) > cap_interferences
-        or len(crashes_all) > cap_crashes
-        or len(clearances_all) > cap_clearances
-        or len(dfm_all) > cap_dfm
-        or len(unhealthy_all) > 15
-        or len(ungrouped_all) > 15
-        or len(fixed_sk_all) > 15
-        or len(unconstrained_all) > 10
-        or len(floating_all) > 10
-        or len(unseated_all) > 15
-        or len(hidden_occs_all) > 10
-        or len(hidden_bodies_all) > 10
-        or len(slivers_all) > 10
-        or len(mats_all) > 20
-        or len(joints_all) > 15
-        or len(intended_all) > 8
-        or len(suspicious_all) > 12
-    )
-
-    out = {
-        "response_format": "concise",
-        "truncated": truncated,
-        "verdict": report["verdict"],
-        "document": report["document"],
-        "creation_id": report["creation_id"],
-        "saved_to_project": report["saved_to_project"],
-        "design_type": report["design_type"],
-        "units": report["units"],
-        "design_brief_declared": report["design_brief_declared"],
-        "counts": {
-            "components": report["component_count"],
-            "top_level_occurrences": len(report["top_level_occurrences"]),
-            "rule1_root_bodies": report["rule1_root_bodies"],
-            "timeline_items": report["timeline_count"],
-            "timeline_leaves": report["timeline_leaf_count"],
-            "timeline_groups": report["timeline_groups"],
-            "ungrouped_timeline_items": len(ungrouped_all),
-            "duplicate_timeline_groups": len(report.get("duplicate_timeline_groups", [])),
-            "non_parametric_base_features": len(report.get("non_parametric_base_features", [])),
-            "user_parameters": len(report["user_parameters"]),
-            "sketches_custom": cs.get("sketches_total", 0),
-            "sketches_constrained": cs.get("fully_constrained", 0),
-            "checked_interference_bodies": report["checked_interference_bodies"],
-            "interference_batches": report.get("interference_batches", 0),
-            "kinematic_joints": len(joints_all),
-        },
-        "clean_fingerprint": report.get("clean_fingerprint"),
-        "custom_materials_mass": mats_all[:20],
-        "kinematic_joints": joints_all[:15],
-        "intended_fit_candidates_count": len(intended_all),
-        "verified_hardware_fits_count": report.get("verified_hardware_fits_count", 0),
-        "coaxial_alignment": report.get("coaxial_alignment"),
-        "sketch_placement": cs.get("sketch_placement", {}),
-        "offset_planes_per_comp": cs.get("offset_planes_per_comp", {}),
-        "timeline_hygiene_verdict": (report.get("timeline_hygiene") or {}).get("verdict", "PASS"),
-    }
-
-    for key, val, cap in (
-        ("failures", failures_all, cap_failures),
-        ("warnings", warnings_all, cap_warnings),
-        ("interferences", interferences_all, cap_interferences),
-        ("fastener_crash_interferences", crashes_all, cap_crashes),
-        ("keepout_violations", keepouts_all, 15),
-        ("clearance_checks", clearances_prioritized, cap_clearances),
-        ("dfm_findings", dfm_prioritized, cap_dfm),
-    ):
-        if val or not is_pass:
-            out[key] = val[:cap]
-            out[f"{key}_total_count"] = len(val)
-
-    for key, val, cap in (
-        ("fail_reasons", report.get("fail_reasons", []), None),
-        ("unhealthy_features", unhealthy_all, 15),
-        ("ungrouped_timeline_items", ungrouped_all, 15),
-        ("banned_features", report["banned_features"], None),
-        ("snapshots", report["snapshots"], None),
-        ("fixed_sketch_entities", fixed_sk_all, 15),
-        ("unconstrained_sketches_sample", unconstrained_all, 10),
-        ("floating_occurrences_sample", floating_all, 10),
-        ("unseated_hardware_occurrences", unseated_all, 15),
-        ("hidden_occurrences", hidden_occs_all, 10),
-        ("hidden_custom_bodies", hidden_bodies_all, 10),
-        ("sliver_or_surface_bodies", slivers_all, 10),
-        ("intended_fit_candidates_sample", intended_all, 8),
-        ("suspicious_fit_candidates", suspicious_all, 12),
-        ("brief_material_mismatches", report.get("brief_material_mismatches", []), None),
-    ):
-        if val or not is_pass:
-            out[key] = val if cap is None else val[:cap]
-
-    return out
+from _audit_report import (
+    build_concise_report,
+    classify_cleanup_triage,
+    forensic_triage,
+)
 
 
 def _collect_live_cylinders_for_coaxial(
@@ -2107,747 +2550,190 @@ def _collect_live_cylinders_for_coaxial(
             _scan_body(b, pname, is_cots)
     return custom_cyls, cots_cyls
 
-
-_NON_FASTENER_HOLE_PREFIXES = (
-    "VENT_", "DRAIN_", "PORT_", "OPTIC_", "SENSOR_", "LIGHTENING_",
-    "BOSS_", "BORE_", "BEARING_", "SHAFT_", "CABLE_", "SWITCH_", "BUTTON_", "GROMMET_",
+from _audit_hygiene import (
+    _NON_FASTENER_HOLE_PREFIXES,
+    _NON_FASTENER_NAME_TOKENS,
+    _FASTENER_HOLE_NAME_TOKENS,
+    _LIP_COMBINE_PREFIXES,
+    _AUX_BODY_PREFIXES,
+    _canonical_plane_sig_with_sign,
+    _canonical_plane_sig,
+    _sketch_plane_sig_with_sign,
+    _sketch_plane_sig,
+    _iter_extrude_profiles,
+    _extrude_extent_sig,
+    _extrude_fastener_circle_diameters_mm,
+    _feature_faces_metrics,
+    _collect_custom_components_recursive,
+    _count_budget_features,
+    _PIN_UNPIN_RE,
+    _BLUEPRINT_FACE_ID_RE,
+    _SUSPICIOUS_SHIM_RE,
+    _LATE_ASSEMBLY_GROUP_TOKENS,
+    _EARLY_INFRA_GROUP_TOKENS,
+    _is_late_assembly_group,
+    _is_early_infra_group,
+    _is_non_canonical_assembly_rig,
+    audit_parameter_bindings,
+    _find_unused_master_datums,
+    _check_body_appearance_override,
+    TIMELINE_HYGIENE_LIST_KEYS,
+    audit_timeline_hygiene,
 )
-_NON_FASTENER_NAME_TOKENS = (
-    "BOSS", "BORE", "BEARING", "SHAFT", "CABLE", "SWITCH", "BUTTON",
-    "GROMMET", "VENT", "DRAIN", "PORT", "OPTIC", "LENS", "SENSOR", "LIGHTENING", "POCKET", "RECESS",
-)
-_FASTENER_HOLE_NAME_TOKENS = (
-    "HOLE", "CB", "COUNTERBORE", "CSK", "COUNTERSINK", "FASTEN", "SCREW", "BOLT",
-    "HEATSET", "THREAD", "TAP", "SHCS", "FHCS", "BHCS", "M1", "M2", "M3", "M4", "M5", "M6",
-)
-_LIP_COMBINE_PREFIXES = ("LIP", "LIP_", "CB_LIP")
-_AUX_BODY_PREFIXES = ("REF_", "KEEP_OUT_", "SRF_")
 
 
-def _canonical_plane_sig_with_sign(normal_xyz, origin_cm) -> Tuple[Tuple[float, float, float], float, str, float]:
-    """Canonicalize a 3D plane to `(unit_normal_3tuple, signed_offset_mm, label, flip_sign)`."""
-    nx, ny, nz = float(normal_xyz[0]), float(normal_xyz[1]), float(normal_xyz[2])
-    mag = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if mag < 1e-9:
-        return ((0.0, 0.0, 1.0), 0.0, "n=(0,0,1)@0.00mm", 1.0)
-    ux, uy, uz = nx / mag, ny / mag, nz / mag
-    sign = 1.0
-    for c in (ux, uy, uz):
-        if abs(c) > 1e-4:
-            if c < 0.0:
-                ux, uy, uz = -ux, -uy, -uz
-                sign = -1.0
-            break
-    ox, oy, oz = float(origin_cm[0]), float(origin_cm[1]), float(origin_cm[2])
-    off_mm = (ox * ux + oy * uy + oz * uz) * 10.0
-    n_key = (round(ux, 3), round(uy, 3), round(uz, 3))
-    o_key = round(off_mm, 2)
-    return n_key, o_key, f"n=({n_key[0]:.2f},{n_key[1]:.2f},{n_key[2]:.2f})@{o_key:.2f}mm", sign
+def _match_cots_collision_waiver(
+    entry: dict,
+    involves_custom: bool,
+    waived_cots_collisions: Optional[Sequence[dict]],
+) -> Optional[str]:
+    """Match a COTS-vs-COTS collision against explicit pre-existing Dirty waivers; NEVER waives custom geometry."""
+    if involves_custom or not waived_cots_collisions:
+        return None
+    b1 = str(entry.get("body1") or "")
+    b2 = str(entry.get("body2") or "")
+    t1 = str(entry.get("top1") or "")
+    t2 = str(entry.get("top2") or "")
+    vol = float(entry.get("volume_mm3") or 0.0)
 
+    t1_toks = _entity_path_tokens(b1, t1)
+    t2_toks = _entity_path_tokens(b2, t2)
 
-def _canonical_plane_sig(normal_xyz, origin_cm) -> Tuple[Tuple[float, float, float], float, str]:
-    """Canonicalize a 3D plane to `(unit_normal_3tuple, signed_offset_mm, label)`."""
-    n_key, o_key, label, _ = _canonical_plane_sig_with_sign(normal_xyz, origin_cm)
-    return n_key, o_key, label
-
-
-def _sketch_plane_sig_with_sign(sk) -> Optional[Tuple[Tuple[float, float, float], float, str, float]]:
-    """Extract canonical plane signature + normal flip sign from a Sketch without throwing on `referencePlane`."""
-    try:
-        xd = getattr(sk, "xDirection", None)
-        yd = getattr(sk, "yDirection", None)
-        org = getattr(sk, "origin", None)
-        if xd is not None and yd is not None and org is not None:
-            nx = xd.y * yd.z - xd.z * yd.y
-            ny = xd.z * yd.x - xd.x * yd.z
-            nz = xd.x * yd.y - xd.y * yd.x
-            return _canonical_plane_sig_with_sign((nx, ny, nz), (org.x, org.y, org.z))
-    except Exception:
-        pass
-    try:
-        rp = getattr(sk, "referencePlane", None)
-        geom = getattr(rp, "geometry", None) if rp is not None else None
-        if geom is not None and hasattr(geom, "normal") and hasattr(geom, "origin"):
-            n, o = geom.normal, geom.origin
-            return _canonical_plane_sig_with_sign((n.x, n.y, n.z), (o.x, o.y, o.z))
-    except Exception:
-        pass
-    ps = getattr(sk, "plane_sig", None)
-    if isinstance(ps, tuple) and len(ps) == 3:
-        return (ps[0], ps[1], ps[2], 1.0)
+    for w in waived_cots_collisions:
+        if not isinstance(w, dict):
+            continue
+        if w.get("preexisting_dirty") is False:
+            continue
+        reason = str(w.get("reason") or "").strip()
+        if not reason:
+            continue
+        s1 = str(w.get("body1") or w.get("top1") or w.get("part1") or "").strip()
+        s2 = str(w.get("body2") or w.get("top2") or w.get("part2") or "").strip()
+        if not s1 or not s2:
+            continue
+        pair_ok = (
+            (_selector_matches_tokens(s1, t1_toks) and _selector_matches_tokens(s2, t2_toks))
+            or (_selector_matches_tokens(s1, t2_toks) and _selector_matches_tokens(s2, t1_toks))
+        )
+        if not pair_ok:
+            continue
+        max_v = w.get("max_volume_mm3")
+        if max_v is not None and vol > float(max_v):
+            continue
+        dirty_v = w.get("dirty_volume_mm3")
+        if dirty_v is not None and vol > (float(dirty_v) * 1.15 + 0.5):
+            continue
+        return reason
     return None
 
 
-def _sketch_plane_sig(sk) -> Optional[Tuple[Tuple[float, float, float], float, str]]:
-    """Extract canonical plane signature from a Sketch without calling throwing `referencePlane`."""
-    res = _sketch_plane_sig_with_sign(sk)
-    return (res[0], res[1], res[2]) if res is not None else None
-
-
-def _iter_extrude_profiles(feat) -> list:
-    """Return list of Profile objects attached to an ExtrudeFeature (handles Profile or ObjectCollection)."""
-    try:
-        prof = getattr(feat, "profile", None)
-    except Exception:
+def _scan_out_of_date_references(
+    doc: Any,
+    active_remove_names: Optional[Sequence[str]] = None,
+) -> List[dict]:
+    """Scan `doc.allDocumentReferences` (direct + nested) for `isOutOfDate == True` X-Refs."""
+    if doc is None:
         return []
-    if prof is None:
-        return []
-    if hasattr(prof, "count") and hasattr(prof, "item"):
-        out = []
-        for i in range(prof.count):
-            try:
-                p = prof.item(i)
-                if p is not None:
-                    out.append(p)
-            except Exception:
-                pass
-        return out
-    return [prof]
-
-
-def _extrude_extent_sig(feat) -> Tuple:
-    """Extract a canonical `(op_int, start_mm, start_ent_tok, ext_type, ext1_sig, ext2_sig, taper_deg, part_bodies)` tuple."""
-    op_raw = getattr(feat, "operation", -1)
-    try:
-        op_int = int(op_raw)
-    except Exception:
-        op_map = {"join": 0, "cut": 1, "intersect": 2, "new": 3, "newbody": 3, "newcomponent": 4}
-        op_int = op_map.get(str(op_raw).lower(), -1)
-
-    start_mm = 0.0
-    start_ent_tok = ""
-    try:
-        sd = getattr(feat, "startExtent", None)
-        if sd is not None:
-            if hasattr(sd, "offset") and sd.offset is not None:
-                start_mm = round(float(sd.offset.value) * 10.0, 2)
-            sent = getattr(sd, "entity", None)
-            if sent is not None:
-                start_ent_tok = str(getattr(sent, "entityToken", None) or id(sent))
-    except Exception:
-        pass
-
-    ext_type = -1
-    try:
-        et_raw = getattr(feat, "extentType", -1)
-        if et_raw is not None:
-            ext_type = int(et_raw)
-    except Exception:
-        ext_type = -1
-
-    def _side_sig(ed, fallback_mm=None):
-        if ed is None:
-            if fallback_mm is not None:
-                return ("dist", round(float(fallback_mm), 2), 0, "")
-            return ("none", 0.0, 0, "")
-        et_name = getattr(ed, "objectType", "") or ""
-        dir_val = 0
+    doc_name = str(getattr(doc, "name", "") or "")
+    refs = None
+    for attr_name in ("allDocumentReferences", "documentReferences"):
         try:
-            d_raw = getattr(ed, "direction", None)
-            if d_raw is not None:
-                dir_val = int(d_raw)
+            cand = getattr(doc, attr_name, None)
+            if cand is not None:
+                refs = cand
+                break
         except Exception:
-            dir_val = 0
-        if et_name.endswith("DistanceExtentDefinition") or hasattr(ed, "distance"):
-            dobj = getattr(ed, "distance", None)
-            d_mm = round(float(dobj.value) * 10.0, 2) if dobj is not None else (
-                round(float(fallback_mm), 2) if fallback_mm is not None else 0.0
-            )
-            return ("dist", d_mm, dir_val, "")
-        if et_name.endswith("ThroughAllExtentDefinition"):
-            return ("through_all", 0.0, dir_val, "")
-        if et_name.endswith("ToEntityExtentDefinition"):
-            ent = getattr(ed, "entity", None)
-            tok = str(getattr(ent, "entityToken", None) or (id(ent) if ent is not None else ""))
-            return ("to_entity", 0.0, dir_val, tok)
-        if fallback_mm is not None:
-            return ("dist", round(float(fallback_mm), 2), dir_val, "")
-        return ("unknown", 0.0, dir_val, "")
+            continue
+    if refs is None:
+        return []
 
-    ext1_sig = ("unknown", 0.0, 0, "")
-    ext2_sig = ("none", 0.0, 0, "")
-    taper_deg = 0.0
+    remove_names_low = [str(n).lower() for n in (active_remove_names or ()) if n]
+    seen = set()
+    stale: List[dict] = []
     try:
-        fb = getattr(feat, "extent_mm", None)
-        ext1_sig = _side_sig(getattr(feat, "extentOne", None), fallback_mm=fb)
-        if ext_type == 1 or getattr(feat, "hasTwoSides", False):
-            ext2_sig = _side_sig(getattr(feat, "extentTwo", None))
-        else:
-            try:
-                e2 = getattr(feat, "extentTwo", None)
-                if e2 is not None:
-                    ext2_sig = _side_sig(e2)
-            except Exception:
-                pass
-        ta = getattr(feat, "taperAngleOne", None)
-        if ta is not None and hasattr(ta, "value"):
-            taper_deg = round(math.degrees(float(ta.value)), 2)
+        cnt = int(refs.count) if hasattr(refs, "count") else len(refs)
     except Exception:
-        pass
+        return []
 
-    pb_tokens = ()
-    try:
-        pbs = getattr(feat, "participantBodies", None)
-        if pbs is not None:
-            toks = []
-            for b in pbs:
-                toks.append(str(getattr(b, "entityToken", None) or getattr(b, "name", None) or id(b)))
-            pb_tokens = tuple(sorted(toks))
-    except Exception:
-        pass
-
-    return (op_int, start_mm, start_ent_tok, ext_type, ext1_sig, ext2_sig, taper_deg, pb_tokens)
-
-
-def _extrude_fastener_circle_diameters_mm(feat) -> Optional[List[float]]:
-    """If ALL profiles of a Cut ExtrudeFeature are pure single-loop circles in ISO fastener/CB bore range (1.4..11.5 mm), return sorted diameters."""
-    fname = str(getattr(feat, "name", "") or "").upper()
-    if any(fname.startswith(pfx) for pfx in _NON_FASTENER_HOLE_PREFIXES):
-        return None
-    has_non_fastener_tok = any(tok in fname for tok in _NON_FASTENER_NAME_TOKENS)
-    has_fastener_tok = any(tok in fname for tok in _FASTENER_HOLE_NAME_TOKENS)
-    profs = _iter_extrude_profiles(feat)
-    if not profs:
-        return None
-    diams: List[float] = []
-    circle_type = getattr(getattr(getattr(adsk, "core", None), "Curve3DTypes", None), "Circle3DCurveType", 2)
-    for prof in profs:
-        loops = getattr(prof, "profileLoops", None)
-        if loops is None or loops.count == 0:
-            mock_d = getattr(prof, "circle_diameter_mm", None)
-            if mock_d is not None and 1.4 <= float(mock_d) <= 11.5:
-                diams.append(round(float(mock_d), 3))
-                continue
-            return None
-        # Exclude annular profiles (O-ring grooves / retaining rings have >=2 loops: outer + inner).
-        if loops.count != 1:
-            return None
-        lp = loops.item(0)
-        if not getattr(lp, "isOuter", False):
-            return None
-        curves = getattr(lp, "profileCurves", None)
-        if curves is None or curves.count != 1:
-            return None
-        geom = getattr(curves.item(0), "geometry", None)
-        if geom is None:
-            return None
-        ctype = getattr(geom, "curveType", None)
-        is_circ = (ctype == circle_type) or (getattr(geom, "objectType", "").endswith("Circle3D"))
-        if not is_circ or not hasattr(geom, "radius"):
-            return None
-        d_mm = float(geom.radius) * 20.0
-        if not (1.4 <= d_mm <= 11.5):
-            return None
-        diams.append(round(d_mm, 3))
-    if not diams:
-        return None
-    # Larger single-circle cuts (>6.5 mm) named after bosses/bores/switches/etc. are functional bores, not M2-M5 fastener holes.
-    if max(diams) > 6.5 and has_non_fastener_tok and not has_fastener_tok:
-        return None
-    return sorted(diams)
-
-
-def _feature_faces_metrics(feat) -> Optional[Tuple[Tuple[float, float, float, float, float, float], int, float]]:
-    """Single-pass union 3D bbox (mm), face count, and total face area (cm²) of a feature's live B-Rep faces."""
-    faces = getattr(feat, "faces", None)
-    if faces is None or getattr(faces, "count", 0) == 0:
-        bb = getattr(feat, "bbox_mm", None)
-        if isinstance(bb, (list, tuple)) and len(bb) == 6:
-            fc = int(getattr(feat, "face_count", 0) or 0)
-            fa = float(getattr(feat, "face_area_cm2", 0.0) or 0.0)
-            return (tuple(float(v) for v in bb), fc, fa)
-        return None
-    xs0, ys0, zs0, xs1, ys1, zs1 = [], [], [], [], [], []
-    fcount = 0
-    area_cm2 = 0.0
-    for i in range(faces.count):
+    for i in range(cnt):
         try:
-            f = faces.item(i)
-            bb = f.boundingBox
-            xs0.append(bb.minPoint.x * 10.0)
-            ys0.append(bb.minPoint.y * 10.0)
-            zs0.append(bb.minPoint.z * 10.0)
-            xs1.append(bb.maxPoint.x * 10.0)
-            ys1.append(bb.maxPoint.y * 10.0)
-            zs1.append(bb.maxPoint.z * 10.0)
-            fcount += 1
-            a = getattr(f, "area", None)
-            if a is not None:
-                area_cm2 += float(a)
+            ref = refs.item(i) if hasattr(refs, "item") else refs[i]
+        except Exception:
+            continue
+        try:
+            if not bool(getattr(ref, "isOutOfDate", False)):
+                continue
+        except Exception:
+            continue
+
+        ref_doc_name = ""
+        try:
+            rd = getattr(ref, "referencedDocument", None)
+            if rd is not None:
+                ref_doc_name = str(getattr(rd, "name", "") or "")
         except Exception:
             pass
-    if not xs0:
-        return None
-    return ((min(xs0), min(ys0), min(zs0), max(xs1), max(ys1), max(zs1)), fcount, area_cm2)
+        df = None
+        df_id = None
+        latest_ver = None
+        try:
+            df = getattr(ref, "dataFile", None)
+            if df is not None:
+                if not ref_doc_name:
+                    ref_doc_name = str(getattr(df, "name", "") or "")
+                df_id = str(getattr(df, "id", "") or "") or None
+                lv = getattr(df, "latestVersionNumber", None)
+                if lv is not None:
+                    latest_ver = int(lv)
+        except Exception:
+            pass
+
+        parent_name = doc_name
+        try:
+            pd = getattr(ref, "parentDocument", None)
+            if pd is not None:
+                pn = str(getattr(pd, "name", "") or "")
+                if pn:
+                    parent_name = pn
+        except Exception:
+            pass
+
+        ver = None
+        try:
+            v = getattr(ref, "version", None)
+            if v is not None:
+                ver = int(v)
+        except Exception:
+            pass
+
+        is_direct = (not doc_name) or (parent_name == doc_name)
+        dedup_key = (parent_name, ref_doc_name, ver)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        ref_low = ref_doc_name.lower()
+        hidden_by_remove = bool(
+            is_direct and ref_low and any(ref_low in rn for rn in remove_names_low)
+        )
+        stale.append({
+            "referenced_document": ref_doc_name or "<unnamed>",
+            "parent_document": parent_name,
+            "is_direct": is_direct,
+            "version": ver,
+            "latest_version": latest_ver,
+            "data_file_id": df_id,
+            "hidden_by_remove_feature": hidden_by_remove,
+        })
+    return stale
 
 
-def _feature_faces_bbox_mm(feat) -> Optional[Tuple[float, float, float, float, float, float]]:
-    """Compute union 3D bounding box (mm) of a feature's live B-Rep faces."""
-    m = _feature_faces_metrics(feat)
-    return m[0] if m is not None else None
-
-
-def _collect_custom_components_recursive(root, target_set: Optional[set] = None) -> list:
-    """Walk all custom occurrences recursively (sub-assemblies included) plus Root when single-part or holding custom bodies."""
-    inspected: list = []
-    seen_ids = set()
-
-    def _maybe_add(comp, occ_name: str = ""):
-        if comp is None:
-            return
-        cname = str(getattr(comp, "name", "") or "")
-        oname = str(occ_name or cname)
-        if target_set is not None and (
-            cname not in target_set
-            and oname not in target_set
-            and oname.split(":")[0] not in target_set
-        ):
-            return
-        cid = getattr(comp, "entityToken", None) or id(comp)
-        if cid in seen_ids:
-            return
-        seen_ids.add(cid)
-        inspected.append(comp)
-
-    def _walk(occs):
-        if occs is None:
-            return
-        for oi in range(occs.count):
-            occ = occs.item(oi)
-            if _is_cots_occ(occ):
-                continue
-            comp = getattr(occ, "component", None)
-            if comp is not None and comp is not root:
-                _maybe_add(comp, getattr(occ, "name", "") or "")
-            kids = getattr(occ, "childOccurrences", None)
-            if kids is not None and getattr(kids, "count", 0) > 0:
-                _walk(kids)
-
-    if root is not None:
-        occs = getattr(root, "occurrences", None)
-        if occs is not None and getattr(occs, "count", 0) > 0:
-            _walk(occs)
-        # Also include Root when single-part (no occurrences) OR Root itself owns custom solid bodies.
-        root_has_bodies = False
-        rb = getattr(root, "bRepBodies", None)
-        if rb is not None and getattr(rb, "count", 0) > 0:
-            for bi in range(rb.count):
-                b = rb.item(bi)
-                bname = str(getattr(b, "name", "") or "").upper()
-                if getattr(b, "isSolid", False) and not bname.startswith(_AUX_BODY_PREFIXES):
-                    root_has_bodies = True
-                    break
-        if (occs is None or getattr(occs, "count", 0) == 0) or root_has_bodies:
-            _maybe_add(root, getattr(root, "name", "Root") or "Root")
-    return inspected
-
-
-def _count_budget_features(feats) -> int:
-    """Count custom modeling features excluding HoleFeature & MirrorFeature so native holes/mirrors never penalize budget."""
-    if feats is None:
-        return 0
-    total = int(getattr(feats, "count", 0) or 0)
-    for exempt_attr in ("holeFeatures", "mirrorFeatures"):
-        coll = getattr(feats, exempt_attr, None)
-        if coll is not None:
-            total -= int(getattr(coll, "count", 0) or 0)
-    return max(0, total)
-
-
-def audit_timeline_hygiene(
-    design,
-    part_names: Optional[Sequence[str]] = None,
-    *,
-    packet: Optional[dict] = None,
-    check_global: bool = True,
-) -> dict:
-    """Single source of truth for timeline & modeling economy invariants (fail-closed across all CAD skills)."""
-    root = getattr(design, "rootComponent", None)
-    tl = getattr(design, "timeline", None)
-    imported = _imported_group_names(tl, design=design) if tl is not None else {}
-
-    # Read optional DesignBrief up_axis to avoid false-flagging top/bottom symmetry along vertical axis.
-    up_axis: Optional[str] = None
+def _heal_stdio() -> None:
     try:
-        attrs = getattr(design, "attributes", None)
-        battr = attrs.itemByName(ATTR_GROUP, ATTR_BRIEF) if attrs is not None else None
-        if battr and getattr(battr, "value", None):
-            bdata = json.loads(battr.value)
-            if isinstance(bdata, dict) and bdata.get("up_axis"):
-                up_axis = str(bdata["up_axis"]).strip().upper()
+        from cad_sdk import heal_mcp_stdio
+        heal_mcp_stdio()
     except Exception:
-        up_axis = None
-
-    expanded_groups: List[dict] = []
-    global_unhealthy: List[dict] = []
-    ungrouped_items: List[dict] = []
-    coplanar_duplicate_cuts: List[dict] = []
-    extruded_fastener_holes: List[dict] = []
-    duplicate_construction_planes: List[dict] = []
-    high_plane_ratio_components: List[dict] = []
-    mirror_duplicate_features: List[dict] = []
-    aux_cutter_combines: List[dict] = []
-    feature_budget_exceeded: List[dict] = []
-
-    tl_index_by_tok: Dict[str, int] = {}
-    tl_leaf_count = 0
-    if tl is not None:
-        tgs = getattr(tl, "timelineGroups", None)
-        if check_global and tgs is not None:
-            for gi in range(tgs.count):
-                grp = tgs.item(gi)
-                gname = str(getattr(grp, "name", "") or "")
-                if gname in imported:
-                    continue
-                if getattr(grp, "isCollapsed", True) is False:
-                    expanded_groups.append({"name": gname, "count": int(getattr(grp, "count", 0) or 0)})
-
-        for loc, item, grp_name in _iter_timeline(tl):
-            tl_leaf_count += 1
-            in_custom_scope = grp_name not in imported
-            try:
-                ent = item.entity
-            except Exception:
-                ent = None
-            tok = getattr(ent, "entityToken", None) if ent is not None else None
-            if tok:
-                tl_index_by_tok[tok] = tl_leaf_count
-            if not check_global or not in_custom_scope:
-                continue
-            etype = ent.objectType.split("::")[-1] if (ent is not None and hasattr(ent, "objectType")) else "Unknown"
-            hs = int(getattr(item, "healthState", 0) or 0)
-            if hs not in (0, 3):
-                global_unhealthy.append({
-                    "loc": loc,
-                    "group": grp_name,
-                    "name": getattr(item, "name", ""),
-                    "type": etype,
-                    "health": hs,
-                    "message": getattr(item, "errorOrWarningMessage", ""),
-                })
-            if grp_name is None and getattr(item, "parentGroup", None) is None:
-                ungrouped_items.append({"loc": loc, "name": getattr(item, "name", ""), "type": etype})
-
-        if tl_leaf_count < 6:
-            ungrouped_items = []
-
-    target_set = None
-    if part_names is not None:
-        target_set = {part_names} if isinstance(part_names, str) else {str(p) for p in part_names}
-
-    inspected_comps = _collect_custom_components_recursive(root, target_set=target_set)
-    dirty_feat_budget = packet.get("part_feature_counts") or {} if isinstance(packet, dict) else {}
-
-    # Mirror axes to inspect: horizontal symmetry axes (skip declared vertical up_axis when known).
-    mirror_axes = [
-        (ax_idx, ax_lbl)
-        for ax_idx, ax_lbl in ((0, "X"), (1, "Y"), (2, "Z"))
-        if (up_axis is None and ax_lbl in ("X", "Z")) or (up_axis is not None and ax_lbl != up_axis)
-    ]
-
-    for comp in inspected_comps:
-        cname = str(getattr(comp, "name", "") or "")
-        feats = getattr(comp, "features", None)
-
-        divider_locs: List[int] = []
-        if feats is not None:
-            for coll_attr in ("shellFeatures", "splitBodyFeatures", "combineFeatures"):
-                coll = getattr(feats, coll_attr, None)
-                if coll is not None:
-                    for i in range(coll.count):
-                        tok = getattr(coll.item(i), "entityToken", None)
-                        if tok in tl_index_by_tok:
-                            divider_locs.append(tl_index_by_tok[tok])
-
-        cplanes = getattr(comp, "constructionPlanes", None)
-        local_cp_tokens = set()
-        local_cp_names = set()
-        local_cp_sigs = set()
-        n_cp = int(getattr(cplanes, "count", 0) or 0) if cplanes is not None else 0
-        if cplanes is not None and n_cp > 0:
-            plane_buckets: Dict[Tuple, List[str]] = {}
-            for pi in range(n_cp):
-                cp = cplanes.item(pi)
-                tok = getattr(cp, "entityToken", None)
-                if tok:
-                    local_cp_tokens.add(tok)
-                cp_name = str(getattr(cp, "name", f"Plane{pi}"))
-                local_cp_names.add(cp_name)
-                try:
-                    geom = getattr(cp, "geometry", None)
-                    if geom is not None and hasattr(geom, "normal") and hasattr(geom, "origin"):
-                        n, o = geom.normal, geom.origin
-                        n_key, o_key, _ = _canonical_plane_sig((n.x, n.y, n.z), (o.x, o.y, o.z))
-                        b_key = (n_key, round(o_key * 50.0) / 50.0)
-                        plane_buckets.setdefault(b_key, []).append(cp_name)
-                        if abs(o_key) >= 0.01:
-                            local_cp_sigs.add(b_key)
-                except Exception:
-                    pass
-            for (n_key, o_mm), pnames in plane_buckets.items():
-                if len(pnames) >= 2:
-                    duplicate_construction_planes.append({
-                        "component": cname,
-                        "planes": pnames[:6],
-                        "normal": list(n_key),
-                        "offset_mm": o_mm,
-                    })
-
-        sketches = getattr(comp, "sketches", None)
-        n_sk = int(getattr(sketches, "count", 0) or 0) if sketches is not None else 0
-        local_cp_sk_count = 0
-        if sketches is not None and n_sk > 0 and (local_cp_tokens or local_cp_names or local_cp_sigs):
-            for si in range(n_sk):
-                sk = sketches.item(si)
-                matched_local_cp = False
-                try:
-                    rp = getattr(sk, "referencePlane", None)
-                    if rp is not None:
-                        rtok = getattr(rp, "entityToken", None)
-                        rname = str(getattr(rp, "name", "") or "")
-                        rcomp = getattr(rp, "component", None)
-                        if (rtok and rtok in local_cp_tokens) or (
-                            rname in local_cp_names and (rcomp is None or getattr(rcomp, "name", None) == cname)
-                        ):
-                            matched_local_cp = True
-                except Exception:
-                    pass
-                if not matched_local_cp and local_cp_sigs:
-                    ps = _sketch_plane_sig(sk)
-                    if ps is not None:
-                        b_key = (ps[0], round(ps[1] * 50.0) / 50.0)
-                        if b_key in local_cp_sigs:
-                            matched_local_cp = True
-                if matched_local_cp:
-                    local_cp_sk_count += 1
-        loft_count = 0
-        if feats is not None:
-            lf = getattr(feats, "loftFeatures", None)
-            if lf is not None:
-                loft_count = int(getattr(lf, "count", 0) or 0)
-        cp_limit = 3 + 2 * loft_count
-        if n_cp > cp_limit or (n_sk >= 4 and n_cp >= 3 and (local_cp_sk_count / max(n_sk, 1)) > 0.35):
-            high_plane_ratio_components.append({
-                "component": cname,
-                "construction_planes": n_cp,
-                "plane_limit": cp_limit,
-                "local_cp_sketches": local_cp_sk_count,
-                "sketches": n_sk,
-                "ratio": round(local_cp_sk_count / max(n_sk, 1), 3),
-            })
-
-        mirrored_tokens = set()
-        if feats is not None:
-            mf = getattr(feats, "mirrorFeatures", None)
-            if mf is not None:
-                for mi in range(mf.count):
-                    try:
-                        ents = getattr(mf.item(mi), "inputEntities", None)
-                        if ents is not None and hasattr(ents, "count"):
-                            for ei in range(ents.count):
-                                et = getattr(ents.item(ei), "entityToken", None)
-                                if et:
-                                    mirrored_tokens.add(et)
-                    except Exception:
-                        pass
-
-        exts = getattr(feats, "extrudeFeatures", None) if feats is not None else None
-        if exts is not None and exts.count > 0:
-            coplanar_groups: Dict[Tuple, List[dict]] = {}
-            mirror_candidates: List[dict] = []
-            for ei in range(exts.count):
-                ef = exts.item(ei)
-                if getattr(ef, "isSuppressed", False):
-                    continue
-                fname = str(getattr(ef, "name", f"Extrude{ei + 1}") or "")
-                esig = _extrude_extent_sig(ef)
-                op_int = esig[0]
-                start_mm = esig[1]
-                profs = _iter_extrude_profiles(ef)
-                sk = getattr(profs[0], "parentSketch", None) if profs else None
-                sk_id = (getattr(sk, "entityToken", None) or id(sk)) if sk is not None else f"nosk:{ei}"
-                psig_s = _sketch_plane_sig_with_sign(sk) if sk is not None else None
-                ftok = getattr(ef, "entityToken", None)
-                floc = tl_index_by_tok.get(ftok, ei) if ftok else ei
-
-                if op_int == 1:
-                    diams = _extrude_fastener_circle_diameters_mm(ef)
-                    if diams:
-                        extruded_fastener_holes.append({
-                            "component": cname,
-                            "feature": fname,
-                            "diameters_mm": diams[:8],
-                        })
-
-                if op_int in (0, 1) and psig_s is not None:
-                    n_key, o_key, _plabel, raw_sign = psig_s
-                    o_eff = round(o_key + start_mm * raw_sign, 2)
-                    plabel = f"n=({n_key[0]:.2f},{n_key[1]:.2f},{n_key[2]:.2f})@{o_eff:.2f}mm"
-                    ckey = (op_int, n_key, o_eff, esig[2:])
-                    coplanar_groups.setdefault(ckey, []).append({
-                        "feature": fname,
-                        "sk_id": sk_id,
-                        "loc": floc,
-                        "plane_label": plabel,
-                        "op": "Cut" if op_int == 1 else "Join",
-                    })
-
-                if op_int in (0, 1) and (ftok is None or ftok not in mirrored_tokens):
-                    fm = _feature_faces_metrics(ef)
-                    if fm is not None:
-                        bb, fcount, farea = fm
-                        mirror_candidates.append({
-                            "feature": fname,
-                            "op": op_int,
-                            "sk_id": sk_id,
-                            "esig_shape": (esig[3], esig[4][0], esig[4][1], esig[5][0], esig[5][1], esig[6]),
-                            "fcount": fcount,
-                            "farea": farea,
-                            "dims": (bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]),
-                            "ctr": (0.5 * (bb[0] + bb[3]), 0.5 * (bb[1] + bb[4]), 0.5 * (bb[2] + bb[5])),
-                        })
-
-            for entries in coplanar_groups.values():
-                if len({e["sk_id"] for e in entries}) < 2:
-                    continue
-                epochs: Dict[int, List[dict]] = {}
-                for e in entries:
-                    ep = sum(1 for dl in divider_locs if dl < e["loc"])
-                    epochs.setdefault(ep, []).append(e)
-                for ep_entries in epochs.values():
-                    if len({e["sk_id"] for e in ep_entries}) >= 2:
-                        coplanar_duplicate_cuts.append({
-                            "component": cname,
-                            "op": ep_entries[0]["op"],
-                            "plane_key": ep_entries[0]["plane_label"],
-                            "features": [e["feature"] for e in ep_entries[:8]],
-                            "count": len(ep_entries),
-                        })
-
-            seen_mirror_pairs = set()
-            for i in range(len(mirror_candidates)):
-                a = mirror_candidates[i]
-                for j in range(i + 1, len(mirror_candidates)):
-                    b = mirror_candidates[j]
-                    if a["op"] != b["op"] or a["sk_id"] == b["sk_id"]:
-                        continue
-                    if a["esig_shape"] != b["esig_shape"]:
-                        continue
-                    if a["fcount"] > 0 and b["fcount"] > 0 and a["fcount"] != b["fcount"]:
-                        continue
-                    if a["farea"] > 1e-4 and b["farea"] > 1e-4:
-                        if abs(a["farea"] - b["farea"]) / max(a["farea"], b["farea"]) > 0.02:
-                            continue
-                    if any(abs(a["dims"][k] - b["dims"][k]) > 0.15 for k in range(3)):
-                        continue
-                    ca, cb = a["ctr"], b["ctr"]
-                    matched_axis = None
-                    for ax_idx, ax_lbl in mirror_axes:
-                        others = [k for k in (0, 1, 2) if k != ax_idx]
-                        if (
-                            abs(ca[ax_idx]) >= 2.0
-                            and abs(ca[ax_idx] + cb[ax_idx]) <= 0.15
-                            and all(abs(ca[k] - cb[k]) <= 0.15 for k in others)
-                        ):
-                            matched_axis = ax_lbl
-                            break
-                    if matched_axis is not None:
-                        pk = tuple(sorted((a["feature"], b["feature"])))
-                        if pk not in seen_mirror_pairs:
-                            seen_mirror_pairs.add(pk)
-                            mirror_duplicate_features.append({
-                                "component": cname,
-                                "features": list(pk),
-                                "axis": matched_axis,
-                            })
-
-        bodies = getattr(comp, "bRepBodies", None)
-        vis_solids = 0
-        if bodies is not None:
-            for bi in range(bodies.count):
-                b = bodies.item(bi)
-                bname = str(getattr(b, "name", "") or "").upper()
-                if bname.startswith(_AUX_BODY_PREFIXES):
-                    continue
-                if getattr(b, "isSolid", False) and getattr(b, "isVisible", True):
-                    vis_solids += 1
-        combines = getattr(feats, "combineFeatures", None) if feats is not None else None
-        if (
-            combines is not None
-            and combines.count > 0
-            and vis_solids == 1
-            and not _has_comp_tag(comp, "allow_combine_boolean")
-        ):
-            for ci in range(combines.count):
-                cf = combines.item(ci)
-                if getattr(cf, "isSuppressed", False):
-                    continue
-                cop = getattr(cf, "operation", -1)
-                try:
-                    is_cutter_op = int(cop) in (1, 2)
-                except Exception:
-                    is_cutter_op = str(cop).lower() in ("cut", "intersect")
-                cfname = str(getattr(cf, "name", "") or "")
-                cf_up = cfname.upper()
-                is_lip = any(cf_up.startswith(p) for p in _LIP_COMBINE_PREFIXES) or ("_LIP_" in cf_up)
-                if is_cutter_op and not is_lip:
-                    aux_cutter_combines.append({
-                        "component": cname,
-                        "feature": cfname,
-                        "reason": "Cut/Intersect CombineFeature inside single-body component — use chamfer/draft/direct sketch profile instead of auxiliary cutter body.",
-                    })
-
-        if cname in dirty_feat_budget and feats is not None:
-            dirty_n = int(dirty_feat_budget[cname])
-            if dirty_n > 0:
-                clean_n = _count_budget_features(feats)
-                limit_n = max(12, int(dirty_n * 0.85)) if dirty_n > 25 else max(dirty_n, 8)
-                if clean_n > limit_n:
-                    feature_budget_exceeded.append({
-                        "component": cname,
-                        "clean_features": clean_n,
-                        "dirty_features": dirty_n,
-                        "limit": limit_n,
-                    })
-
-    reasons: List[str] = []
-    if expanded_groups:
-        reasons.append(f"{len(expanded_groups)} expanded TimelineGroup(s): {[g['name'] for g in expanded_groups[:6]]}")
-    if global_unhealthy:
-        reasons.append(f"{len(global_unhealthy)} unhealthy timeline item(s): {[u['name'] for u in global_unhealthy[:5]]}")
-    if ungrouped_items:
-        reasons.append(f"{len(ungrouped_items)} ungrouped custom timeline item(s): {[u['name'] for u in ungrouped_items[:5]]}")
-    if coplanar_duplicate_cuts:
-        reasons.append(f"{len(coplanar_duplicate_cuts)} redundant coplanar sketch+extrude group(s): {[(c['component'], c['features'][:3]) for c in coplanar_duplicate_cuts[:4]]}")
-    if extruded_fastener_holes:
-        h_sample = [h["component"] + "/" + h["feature"] for h in extruded_fastener_holes[:5]]
-        reasons.append(f"{len(extruded_fastener_holes)} extruded circular fastener/CB hole feature(s) (use HoleFeature): {h_sample}")
-    if duplicate_construction_planes:
-        reasons.append(f"{len(duplicate_construction_planes)} duplicate coplanar ConstructionPlane set(s): {[(d['component'], d['planes'][:3]) for d in duplicate_construction_planes[:4]]}")
-    if high_plane_ratio_components:
-        reasons.append(f"{len(high_plane_ratio_components)} component(s) with local ConstructionPlane spam: {[(h['component'], h['construction_planes'], h['plane_limit']) for h in high_plane_ratio_components[:4]]}")
-    if mirror_duplicate_features:
-        reasons.append(f"{len(mirror_duplicate_features)} asymmetric mirror-duplicate feature pair(s) (use MirrorFeature): {[(m['component'], m['features']) for m in mirror_duplicate_features[:4]]}")
-    if aux_cutter_combines:
-        a_sample = [a["component"] + "/" + a["feature"] for a in aux_cutter_combines[:4]]
-        reasons.append(f"{len(aux_cutter_combines)} single-body auxiliary-cutter CombineFeature(s): {a_sample}")
-    if feature_budget_exceeded:
-        reasons.append(f"{len(feature_budget_exceeded)} component(s) exceed Dirty feature budget: {feature_budget_exceeded[:4]}")
-
-    return {
-        "verdict": "PASS" if not reasons else "FAIL",
-        "expanded_groups": expanded_groups,
-        "global_unhealthy": global_unhealthy,
-        "ungrouped_items": ungrouped_items,
-        "coplanar_duplicate_cuts": coplanar_duplicate_cuts,
-        "extruded_fastener_holes": extruded_fastener_holes,
-        "duplicate_construction_planes": duplicate_construction_planes,
-        "high_plane_ratio_components": high_plane_ratio_components,
-        "mirror_duplicate_features": mirror_duplicate_features,
-        "aux_cutter_combines": aux_cutter_combines,
-        "feature_budget_exceeded": feature_budget_exceeded,
-        "reasons": reasons,
-    }
+        pass
 
 
 def audit(
@@ -2856,8 +2742,16 @@ def audit(
     interference_scope: str = "full",
     precollected: Optional[dict] = None,
     packet: Optional[dict] = None,
+    waived_cots_collisions: Optional[Sequence[dict]] = None,
+    waived_keepouts: Optional[Sequence[dict]] = None,
+    strict_1to1_interference_waivers: Optional[Any] = None,
+    strict_param_coverage: bool = False,
+    require_brief: bool = False,
+    require_explicit_materials: bool = False,
+    stress_test_results: Optional[dict] = None,
 ) -> dict:
     """Run the in-process Principal-Engineer CAD audit and return a concise (default) or detailed report dict."""
+    _heal_stdio()
     doc = design.parentDocument
     is_param = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
     root = design.rootComponent
@@ -2883,11 +2777,19 @@ def audit(
         "design_brief_declared": brief is not None,
         "user_parameters": [],
         "unused_user_parameters": [],
+        "parameter_binding_audit": None,
+        "semantic_param_mismatches": [],
+        "suspicious_param_shims": [],
+        "zero_fx_components": [],
+        "unused_master_datums": [],
+        "multiple_grounded_occurrences": [],
         "rule1_root_bodies": root.bRepBodies.count,
         "component_count": design.allComponents.count,
         "custom_materials_mass": [],
         "unassigned_default_material": [],
         "brief_material_mismatches": [],
+        "brief_unmatched_custom_parts": [],
+        "brief_stale_part_keys": [],
         "top_level_occurrences": [],
         "floating_occurrences": [],
         "unseated_hardware_occurrences": [],
@@ -2924,7 +2826,10 @@ def audit(
         "interference_batches": 0,
         "interferences": [],
         "fastener_crash_interferences": [],
+        "waived_cots_collisions": [],
+        "waived_strict_1to1_interferences": [],
         "keepout_violations": [],
+        "waived_keepout_violations": [],
         "keepout_zones_checked": 0,
         "intended_fit_candidates": [],
         "verified_hardware_fits_count": 0,
@@ -2933,14 +2838,17 @@ def audit(
         "coaxial_alignment": None,
         "clearance_checks": [],
         "clearance_violations": [],
+        "out_of_date_references": [],
         "dfm_findings": [],
+        "dfm_advisories": [],
+        "check_errors": [],
         "verdict": "PASS",
         "fail_reasons": [],
         "warnings": [],
     }
     cs = report["custom_scope"]
 
-    # 1. Occurrences, anchoring, visibility & custom material/mass table (Medium accuracy cached per component)
+    # 1. Occurrences, anchoring, visibility & nested custom material/mass table (Medium accuracy cached per component)
     anchored = _anchored_top_occs(root)
     has_moving_names = False
     phys_cache = {}
@@ -2953,8 +2861,15 @@ def audit(
             if not _is_ref_or_placeholder(occ.name, getattr(occ.component, "name", "")):
                 report["hidden_occurrences"].append(occ.name)
             continue
-        bb = occ.boundingBox
-        is_anchored = occ.entityToken in anchored
+        try:
+            bb = occ.boundingBox
+            occ_bb_mm = {
+                "min": [round(bb.minPoint.x * 10, 2), round(bb.minPoint.y * 10, 2), round(bb.minPoint.z * 10, 2)],
+                "max": [round(bb.maxPoint.x * 10, 2), round(bb.maxPoint.y * 10, 2), round(bb.maxPoint.z * 10, 2)],
+            }
+        except Exception:
+            occ_bb_mm = None
+        is_anchored = (_safe_entity_token(occ) or id(occ)) in anchored
         report["top_level_occurrences"].append({
             "name": occ.name,
             "linked": occ.isReferencedComponent,
@@ -2962,75 +2877,150 @@ def audit(
             "anchored": is_anchored,
             "direct_bodies": occ.bRepBodies.count,
             "child_occs": occ.childOccurrences.count,
-            "bbox_mm": {
-                "min": [round(bb.minPoint.x * 10, 2), round(bb.minPoint.y * 10, 2), round(bb.minPoint.z * 10, 2)],
-                "max": [round(bb.maxPoint.x * 10, 2), round(bb.maxPoint.y * 10, 2), round(bb.maxPoint.z * 10, 2)],
-            },
+            "bbox_mm": occ_bb_mm,
         })
         if not is_anchored:
             report["floating_occurrences"].append(occ.name)
-        if not occ.isReferencedComponent and occ.bRepBodies.count > 0:
-            comp = occ.component
-            mat = comp.material
-            mname = mat.name if mat else "None"
-            ctok = comp.entityToken
-            cached_pp = phys_cache.get(ctok)
-            if cached_pp is None:
-                try:
-                    pp = comp.getPhysicalProperties(adsk.fusion.CalculationAccuracy.MediumCalculationAccuracy)
-                except Exception:
-                    pp = comp.physicalProperties
+
+    # R7: Walk ALL visible nested custom occurrences top-down (pruning linked/local COTS subtrees)
+    live_custom_part_names: List[str] = []
+    seen_custom_part_names = set()
+    brief_parts = brief.get("parts", {}) if (isinstance(brief, dict) and isinstance(brief.get("parts"), dict)) else {}
+    matched_brief_keys = set()
+
+    for occ in _walk_custom_occs(root, visible_only=True):
+        occ_bodies = getattr(occ, "bRepBodies", None)
+        if occ_bodies is None or occ_bodies.count == 0:
+            continue
+        comp = occ.component
+        cname = comp.name
+        mat = getattr(comp, "material", None)
+        mname = mat.name if mat else "None"
+        ctok = _safe_entity_token(comp) or id(comp)
+        cached_pp = phys_cache.get(ctok)
+        if cached_pp is None:
+            try:
+                pp = comp.getPhysicalProperties(adsk.fusion.CalculationAccuracy.MediumCalculationAccuracy)
+            except Exception:
+                pp = getattr(comp, "physicalProperties", None)
+            if pp is not None:
                 cached_pp = (round(pp.mass * 1000.0, 2), pp.centerOfMass.copy())
-                phys_cache[ctok] = cached_pp
-            mass_g, local_com = cached_pp
+            else:
+                cached_pp = (0.0, None)
+            phys_cache[ctok] = cached_pp
+        mass_g, local_com = cached_pp
+        if local_com is not None:
             com = local_com.copy()
-            com.transformBy(occ.transform2)
-            report["custom_materials_mass"].append({
-                "component": comp.name,
-                "material": mname,
-                "mass_g": mass_g,
-                "com_mm": [round(com.x * 10.0, 2), round(com.y * 10.0, 2), round(com.z * 10.0, 2)],
-            })
-            if mname == "Steel" and not _is_ref_or_placeholder(comp.name, occ.name, mname):
-                report["unassigned_default_material"].append(comp.name)
+            t2 = getattr(occ, "transform2", None)
+            if t2 is not None:
+                com.transformBy(t2)
+            com_mm = [round(com.x * 10.0, 2), round(com.y * 10.0, 2), round(com.z * 10.0, 2)]
+        else:
+            com_mm = [0.0, 0.0, 0.0]
+        report["custom_materials_mass"].append({
+            "component": cname,
+            "material": mname,
+            "mass_g": mass_g,
+            "com_mm": com_mm,
+        })
+        is_ref_part = _is_ref_or_placeholder(cname, occ.name, mname)
+        if mname == "Steel" and not is_ref_part and cname not in report["unassigned_default_material"]:
+            report["unassigned_default_material"].append(cname)
+        if not is_ref_part and cname not in seen_custom_part_names:
+            seen_custom_part_names.add(cname)
+            live_custom_part_names.append(cname)
+            if brief_parts:
+                occ_base = occ.name.split(":")[0]
+                matched_key = cname if cname in brief_parts else (occ_base if occ_base in brief_parts else None)
+                if matched_key is not None:
+                    matched_brief_keys.add(matched_key)
+                    pspec = brief_parts[matched_key]
+                    if isinstance(pspec, dict) and pspec.get("material"):
+                        expected_mat = str(pspec["material"]).strip()
+                        actual_mat = mname.strip()
+                        if actual_mat.lower() != expected_mat.lower() and expected_mat.lower() not in actual_mat.lower():
+                            report["brief_material_mismatches"].append({
+                                "component": cname,
+                                "expected_material": expected_mat,
+                                "actual_material": actual_mat,
+                            })
+                else:
+                    report["brief_unmatched_custom_parts"].append(cname)
 
-    # Walk ALL visible custom occurrences top-down (pruning linked COTS subtrees) to enforce `brief["parts"][p]["material"]`
-    if brief and brief.get("parts"):
-        seen_mat_comps = set()
-        brief_parts = brief.get("parts", {})
-        for occ in _walk_custom_occs(root, visible_only=True):
-            if occ.bRepBodies.count == 0:
+    # Also match single-part Root bodies against brief_parts before computing stale keys
+    if brief_parts:
+        for bi in range(root.bRepBodies.count):
+            rb = root.bRepBodies.item(bi)
+            rb_name = getattr(rb, "name", "") or ""
+            if rb_name in brief_parts:
+                matched_brief_keys.add(rb_name)
+        if getattr(root, "name", "") in brief_parts and root.bRepBodies.count > 0:
+            matched_brief_keys.add(root.name)
+        for bk in brief_parts.keys():
+            if bk not in matched_brief_keys:
+                report["brief_stale_part_keys"].append(bk)
+
+    # Kinematic joint summary across root and all sub-assembly components
+    seen_joint_keys = set()
+    joint_comps = []
+    seen_jcomp_ids = set()
+
+    def _add_jcomp(c) -> None:
+        if c is None:
+            return
+        cid = id(c)
+        if cid not in seen_jcomp_ids:
+            seen_jcomp_ids.add(cid)
+            joint_comps.append(c)
+
+    _add_jcomp(root)
+    all_comps_for_joints = getattr(design, "allComponents", None)
+    if all_comps_for_joints is not None:
+        for ci in range(all_comps_for_joints.count):
+            _add_jcomp(all_comps_for_joints.item(ci))
+
+    def _walk_occ_comps(occ_coll) -> None:
+        if occ_coll is None:
+            return
+        for oi in range(occ_coll.count):
+            o = occ_coll.item(oi)
+            _add_jcomp(getattr(o, "component", None))
+            _walk_occ_comps(getattr(o, "childOccurrences", None))
+
+    _walk_occ_comps(getattr(root, "occurrences", None))
+
+    for jcomp in joint_comps:
+        jc_name = getattr(jcomp, "name", "") or "Root"
+        is_root_jcomp = jcomp is root
+        for coll_name in ("joints", "asBuiltJoints"):
+            coll = getattr(jcomp, coll_name, None)
+            if coll is None:
                 continue
-            comp = occ.component
-            cname = comp.name
-            if cname in seen_mat_comps:
-                continue
-            seen_mat_comps.add(cname)
-            pspec = brief_parts.get(cname) or brief_parts.get(occ.name.split(":")[0])
-            if pspec and pspec.get("material"):
-                expected_mat = str(pspec["material"]).strip()
-                actual_mat = (comp.material.name if comp.material else "None").strip()
-                if actual_mat.lower() != expected_mat.lower() and expected_mat.lower() not in actual_mat.lower():
-                    report["brief_material_mismatches"].append({
-                        "component": cname,
-                        "expected_material": expected_mat,
-                        "actual_material": actual_mat,
-                    })
+            for ji in range(coll.count):
+                j = coll.item(ji)
+                if bool(getattr(j, "isSuppressed", False)):
+                    continue
+                jtok = _safe_entity_token(j) or id(j)
+                if jtok in seen_joint_keys:
+                    continue
+                seen_joint_keys.add(jtok)
+                jm = getattr(j, "jointMotion", None)
+                mtype = jm.objectType.split("::")[-1] if jm else "Unknown"
+                if "Rigid" not in mtype:
+                    o1 = getattr(j, "occurrenceOne", None)
+                    o2 = getattr(j, "occurrenceTwo", None)
+                    jentry = {
+                        "name": j.name,
+                        "motion": mtype,
+                        "pair": f"{o1.name if o1 else jc_name} <-> {o2.name if o2 else jc_name}",
+                    }
+                    if not is_root_jcomp:
+                        jentry["component"] = jc_name
+                    report["kinematic_joints"].append(jentry)
 
-    # Kinematic joint summary
-    for coll in (root.joints, root.asBuiltJoints):
-        for ji in range(coll.count):
-            j = coll.item(ji)
-            jm = j.jointMotion
-            mtype = jm.objectType.split("::")[-1] if jm else "Unknown"
-            if "Rigid" not in mtype:
-                report["kinematic_joints"].append({
-                    "name": j.name,
-                    "motion": mtype,
-                    "pair": f"{j.occurrenceOne.name if j.occurrenceOne else 'Root'} <-> {j.occurrenceTwo.name if j.occurrenceTwo else 'Root'}",
-                })
-
-    # 2. Parameters & Timeline audit
+    # 2. Parameters & Timeline audit (single timeline walk cached for audit_timeline_hygiene!)
+    timeline_cache: Optional[dict] = None
+    active_remove_item_names: List[str] = []
     if is_param:
         user_param_names = set()
         ups = design.userParameters
@@ -3049,15 +3039,34 @@ def audit(
         report["imported_history_groups"] = imported
         feat_counts = Counter()
         offset_planes = Counter()
+        tl_index_by_tok: Dict[str, int] = {}
+        hygiene_global_unhealthy: List[dict] = []
+        custom_tl_items: List[Tuple[str, str, Optional[str], str, bool, Optional[str]]] = []
+        group_first_leaf_idx: Dict[str, int] = {}
+        master_datum_toks: set = set()
+        master_datum_names: set = set()
 
         for loc, item, grp_name in _iter_timeline(tl):
             report["timeline_leaf_count"] += 1
+            if grp_name is not None and grp_name not in group_first_leaf_idx:
+                group_first_leaf_idx[grp_name] = report["timeline_leaf_count"]
             try:
                 ent = item.entity
             except Exception:
                 ent = None
+            tok = _safe_entity_token(ent)
+            if tok:
+                tl_index_by_tok[tok] = report["timeline_leaf_count"]
             etype = ent.objectType.split("::")[-1] if ent else "Unknown"
             in_custom_scope = grp_name not in imported
+            try:
+                _it_name_rm = str(getattr(item, "name", "") or "")
+                if not bool(getattr(item, "isSuppressed", False)) and (
+                    etype == "RemoveFeature" or "removeinstance" in _it_name_rm.lower()
+                ):
+                    active_remove_item_names.append(_it_name_rm)
+            except Exception:
+                pass
 
             hs = int(item.healthState)
             if hs not in (0, 3):
@@ -3070,11 +3079,29 @@ def audit(
                     "state": HEALTH_LABELS.get(hs, str(hs)),
                     "message": item.errorOrWarningMessage,
                 })
+                if in_custom_scope:
+                    hygiene_global_unhealthy.append({
+                        "loc": loc,
+                        "group": grp_name,
+                        "name": getattr(item, "name", ""),
+                        "type": etype,
+                        "health": hs,
+                        "message": getattr(item, "errorOrWarningMessage", ""),
+                    })
 
             if not in_custom_scope:
                 continue
 
-            if grp_name is None and getattr(item, "parentGroup", None) is None:
+            iname_raw = str(getattr(item, "name", "") or "")
+            pg_is_none = (grp_name is None and getattr(item, "parentGroup", None) is None)
+            custom_tl_items.append((loc, iname_raw, grp_name, etype, pg_is_none, tok))
+            if grp_name and "master" in str(grp_name).lower() and "datum" in str(grp_name).lower():
+                if tok:
+                    master_datum_toks.add(tok)
+                if iname_raw.strip():
+                    master_datum_names.add(iname_raw.strip())
+
+            if pg_is_none:
                 report["ungrouped_timeline_items"].append({"loc": loc, "name": item.name, "type": etype})
 
             feat_counts[etype] += 1
@@ -3084,15 +3111,19 @@ def audit(
             # Banned vs context-aware direct edits
             if etype == "Snapshot":
                 report["snapshots"].append({"loc": loc, "name": item.name})
-            elif etype == "DeleteFaceFeature":
+            elif etype in _ALWAYS_BANNED_DIRECT_EDIT_TYPES:
                 report["banned_features"].append({
                     "loc": loc, "type": etype, "name": item.name,
-                    "reason": "DeleteFace banned on custom geometry — fix upstream sketch/feature.",
+                    "reason": f"{etype} banned on custom geometry — fix upstream sketch/feature.",
                 })
             elif etype == "OffsetFacesFeature" and ent:
                 of = adsk.fusion.OffsetFacesFeature.cast(ent)
-                expr = of.distance.expression if (of and of.distance) else ""
-                val_mm = abs(of.distance.value * 10.0) if (of and of.distance) else 999.0
+                try:
+                    expr = of.distance.expression if (of and of.distance) else ""
+                    val_mm = abs(float(of.distance.value) * 10.0) if (of and of.distance) else 999.0
+                except Exception:
+                    expr = ""
+                    val_mm = 999.0
                 uses_fx = not user_param_names.isdisjoint(_IDENT_RE.findall(expr))
                 if uses_fx and val_mm <= 1.0 + 1e-4:
                     report["parameterized_offset_faces"].append({
@@ -3151,11 +3182,45 @@ def audit(
 
         cs["feature_summary"] = dict(feat_counts.most_common())
         cs["offset_planes_per_comp"] = dict(offset_planes)
+        timeline_cache = {
+            "imported": imported,
+            "tl_index_by_tok": tl_index_by_tok,
+            "tl_leaf_count": report["timeline_leaf_count"],
+            "global_unhealthy": hygiene_global_unhealthy,
+            "ungrouped_items": list(report["ungrouped_timeline_items"]),
+            "custom_tl_items": custom_tl_items,
+            "group_first_leaf_idx": group_first_leaf_idx,
+            "master_datum_toks": master_datum_toks,
+            "master_datum_names": master_datum_names,
+        }
+        # R4 + R5: Per-part fx binding floor & semantic parameter role lint
+        if ups.count > 0:
+            pb = audit_parameter_bindings(design)
+            report["parameter_binding_audit"] = pb
+            report["semantic_param_mismatches"] = pb["semantic_param_mismatches"]
+            report["suspicious_param_shims"] = pb["suspicious_param_shims"]
+            report["zero_fx_components"] = pb["zero_fx_components"]
 
     # 3. Exact zero-intra-COTS B-Rep interference (occurrence-AABB + sweep-and-prune + Jordan-Brouwer cavity filter)
     keepout_records = []
     if precollected and precollected.get("body_records") is not None:
         records = precollected["body_records"]
+        # R25: Upgrade precollected records inside top-level organizational containers so intra-container pairs are checked
+        org_containers = {
+            root_occs.item(oi).name
+            for oi in range(root_occs.count)
+            if _is_org_container_occ(root_occs.item(oi))
+        }
+        if org_containers:
+            for rec in records:
+                if rec.get("group_key"):
+                    continue
+                if rec.get("top") in org_containers and "+" in str(rec.get("path") or ""):
+                    occ_segs = str(rec["path"]).split("/", 1)[0].split("+")
+                    if len(occ_segs) >= 2:
+                        gk = "+".join(occ_segs[:2])
+                        rec["group_key"] = gk
+                        rec["top"] = gk
         keepout_records = list(precollected.get("keepout_records") or [])
         if precollected.get("hidden_custom_bodies"):
             report["hidden_custom_bodies"].extend(precollected["hidden_custom_bodies"])
@@ -3164,56 +3229,41 @@ def audit(
     else:
         records = _collect_all_solids(root, report, keepout_out=keepout_records)
     report["keepout_zones_checked"] = len(keepout_records)
-    report["keepout_violations"] = check_keepout_violations(design, records, keepout_records)
-    cand_pairs = _find_cross_top_pairs(records, custom_only=(interference_scope == "custom_vs_all"))
-    cand_pairs = _hollow_cavity_prune(records, cand_pairs)
-    batches = _pack_zero_intra_top_batches(records, cand_pairs)
-
-    checked_indices = {idx for batch in batches for idx in batch}
-    report["checked_interference_bodies"] = len(checked_indices)
-    report["interference_batches"] = len(batches)
-
-    if batches:
-        meta_by_tok = {}
-        for idx in checked_indices:
-            rec = records[idx]
-            b = rec["body"]
-            meta_by_tok[b.entityToken] = rec
-            nat = getattr(b, "nativeObject", None)
-            if nat is not None:
-                meta_by_tok.setdefault(nat.entityToken, rec)
-        seen_result_pairs = set()
-        try:
-            for batch in batches:
-                if len(batch) < 2:
-                    continue
-                check_col = adsk.core.ObjectCollection.create()
-                for idx in batch:
-                    check_col.add(records[idx]["body"])
-                inter_in = design.createInterferenceInput(check_col)
-                inter_in.areCoincidentFacesIncluded = False
-                results = design.analyzeInterference(inter_in)
-                if results is None:
-                    continue
-                for ri in range(results.count):
-                    r = results.item(ri)
-                    t1 = getattr(r.entityOne, "entityToken", "")
-                    t2 = getattr(r.entityTwo, "entityToken", "")
-                    pkey = (t1, t2) if t1 <= t2 else (t2, t1)
-                    if pkey in seen_result_pairs:
-                        continue
-                    seen_result_pairs.add(pkey)
-                    vol_mm3 = round(r.interferenceBody.volume * 1000.0, 3) if r.interferenceBody else 0.0
-                    if vol_mm3 <= 0.01:
-                        continue
-                    m1 = meta_by_tok.get(t1)
-                    m2 = meta_by_tok.get(t2)
-                    if m1 is None or m2 is None:
-                        continue
-                    bucket, entry = classify_interference_pair(m1, m2, vol_mm3)
-                    report[bucket].append(entry)
-        except Exception as e:
-            report["warnings"].append(f"Interference check skipped: {e}")
+    try:
+        report["keepout_violations"] = check_keepout_violations(
+            design,
+            records,
+            keepout_records,
+            waived_keepouts=waived_keepouts,
+            waived_out=report["waived_keepout_violations"],
+            errors_out=report["check_errors"],
+        )
+    except Exception as e:
+        report["keepout_violations"] = []
+        report["check_errors"].append({"check": "keepout_analysis", "error": str(e)})
+    try:
+        ci_res = check_interferences(
+            design,
+            interference_scope=interference_scope,
+            body_records=records,
+            strict_1to1_interference_waivers=strict_1to1_interference_waivers,
+            waived_cots_collisions=waived_cots_collisions,
+            errors_out=report["check_errors"],
+        )
+        report["checked_interference_bodies"] = ci_res["checked_bodies"]
+        report["interference_batches"] = ci_res["batches"]
+        for bk in (
+            "interferences",
+            "fastener_crash_interferences",
+            "intended_fit_candidates",
+            "internal_subassembly_overlaps",
+            "waived_cots_collisions",
+            "waived_strict_1to1_interferences",
+        ):
+            report[bk].extend(ci_res.get(bk) or ())
+    except Exception as e:
+        report["check_errors"].append({"check": "interference_analysis", "error": str(e)})
+        report["warnings"].append(f"Interference check failed (fail-closed): {e}")
 
     # 3b. Enforce declared `brief["clearances"]`, seated hardware contact-graph check & static DFM scan
     _mm_mgr = adsk.core.Application.get().measureManager if adsk is not None else None
@@ -3224,11 +3274,16 @@ def audit(
         res = _mm_mgr.measureMinimumDistance(r1["body"], r2["body"])
         return float(res.value) if res is not None else None
 
-    report["unseated_hardware_occurrences"] = find_unseated_hardware(
-        records,
-        measure_min_dist_cm=_measure_rec_dist_cm,
-        pad_cm=0.05,
-    )
+    try:
+        report["unseated_hardware_occurrences"] = find_unseated_hardware(
+            records,
+            measure_min_dist_cm=_measure_rec_dist_cm,
+            pad_cm=0.05,
+            errors_out=report["check_errors"],
+        )
+    except Exception as e:
+        report["unseated_hardware_occurrences"] = []
+        report["check_errors"].append({"check": "unseated_hardware", "error": str(e)})
     custom_recs = [r for r in records if r.get("is_custom")]
     report["clean_fingerprint"] = _compute_clean_fingerprint_from_records(
         doc.name,
@@ -3253,14 +3308,54 @@ def audit(
     try:
         c_cyls, hw_cyls = _collect_live_cylinders_for_coaxial(root, body_records=records)
         report["coaxial_alignment"] = build_coaxial_alignment_matrix(c_cyls, cots_cylinders=hw_cyls)
-    except Exception:
+    except Exception as e:
         report["coaxial_alignment"] = None
+        report["check_errors"].append({"check": "coaxial_alignment", "error": str(e)})
 
-    clr_checks, clr_violations = _evaluate_brief_clearances(root, brief)
+    try:
+        clr_checks, clr_violations = _evaluate_brief_clearances(root, brief)
+    except Exception as e:
+        clr_checks, clr_violations = [], []
+        report["check_errors"].append({"check": "brief_clearances", "error": str(e)})
     report["clearance_checks"] = clr_checks
     report["clearance_violations"] = clr_violations
     report["dfm_findings"] = _static_dfm_scan(root, brief, body_records=records)
-    report["timeline_hygiene"] = audit_timeline_hygiene(design, packet=packet, check_global=True) if is_param else {"verdict": "PASS", "reasons": []}
+
+    # R31: Always preserve waived/advisory DFM findings in `dfm_advisories` and flag blanket 100% overrides
+    dfm_advisories = [
+        dict(f)
+        for f in report["dfm_findings"]
+        if f.get("waived_1to1") or f.get("severity") == "ADVISORY"
+    ]
+    strict_overrides_set = _parse_strict_1to1_overrides(brief)
+    if strict_overrides_set and live_custom_part_names:
+        covered_parts = []
+        for pname in live_custom_part_names:
+            pspec = brief_parts.get(pname) if isinstance(brief_parts, dict) else None
+            if (pname.lower() in strict_overrides_set) or (
+                isinstance(pspec, dict) and bool(pspec.get("waive_fdm_overhangs", False))
+            ):
+                covered_parts.append(pname)
+        if len(covered_parts) == len(live_custom_part_names):
+            dfm_advisories.append({
+                "kind": "blanket_strict_1to1_override",
+                "severity": "ADVISORY",
+                "covered_parts": sorted(covered_parts),
+                "total_custom_parts": len(live_custom_part_names),
+                "msg": (
+                    f"strict_1to1_overrides blankets 100% of custom parts "
+                    f"({len(covered_parts)}/{len(live_custom_part_names)}); verify per-part waivers are genuinely Dirty-baseline 1:1 geometry."
+                ),
+            })
+    report["dfm_advisories"] = dfm_advisories
+
+    report["timeline_hygiene"] = (
+        audit_timeline_hygiene(design, packet=packet, check_global=True, timeline_cache=timeline_cache)
+        if is_param
+        else {"verdict": "PASS", "reasons": []}
+    )
+    report["unused_master_datums"] = list((report["timeline_hygiene"] or {}).get("unused_master_datums") or [])
+    report["multiple_grounded_occurrences"] = list((report["timeline_hygiene"] or {}).get("multiple_grounded_occurrences") or [])
     # Flag default-named custom solid bodies (e.g. "Body1") in cs["default_named"]
     for rec in records:
         if rec.get("is_custom"):
@@ -3268,6 +3363,8 @@ def audit(
             bname = str(getattr(body_obj, "name", "") or rec.get("path", "").rsplit("/", 1)[-1])
             if bname and DEFAULT_NAME_RE.match(bname):
                 cs["default_named"].append(f"{rec.get('occ_name', '')}/{bname}")
+
+    report["out_of_date_references"] = _scan_out_of_date_references(doc, active_remove_item_names)
 
     # 4. Harmonized FAIL gates (both structured `failures` with remediation + summary `fail_reasons`)
     fr = report["fail_reasons"]
@@ -3291,6 +3388,16 @@ def audit(
         _fail("timeline_health", n, 0,
               f"{n} unhealthy custom timeline item(s).",
               "Repair Warning/Error timeline nodes and verify with sdk.assert_healthy().")
+    if report["out_of_date_references"]:
+        n = len(report["out_of_date_references"])
+        sample = [
+            f"{r['referenced_document']} (v{r['version']} in {r['parent_document']}"
+            f"{', RemoveInstance-hidden' if r.get('hidden_by_remove_feature') else ''})"
+            for r in report["out_of_date_references"][:4]
+        ]
+        _fail("out_of_date_references", n, 0,
+              f"{n} out-of-date linked X-Ref(s): {sample}.",
+              "Run cad_cleanup.update_out_of_date_references(design) (temporarily suppressing matching RemoveInstance features when needed; update & save stale nested child X-Ref docs first).")
     if report["timeline_leaf_count"] >= 6 and report["ungrouped_timeline_items"]:
         n = len(report["ungrouped_timeline_items"])
         sample = [u["name"] for u in report["ungrouped_timeline_items"][:6]]
@@ -3311,7 +3418,7 @@ def audit(
     if report["banned_features"]:
         n = len(report["banned_features"])
         _fail("banned_direct_edits", n, 0,
-              f"{n} banned direct-edit feature(s) (DeleteFace or unparameterized/>1mm OffsetFaces).",
+              f"{n} banned direct-edit feature(s) (DeleteFace/DirectEdit/ReplaceFace or unparameterized/>1mm OffsetFaces).",
               "Fix upstream sketches/features; use sdk.add_interlocking_lip() or sdk.offset_faces_param() (<=1mm fx-bound).")
     if report["snapshots"]:
         n = len(report["snapshots"])
@@ -3380,6 +3487,22 @@ def audit(
         _fail("brief_material_mismatch", n, 0,
               f"{n} material mismatch(es) vs DesignBrief: {sample}.",
               "Assign materials via sdk.assign_material(..., strict=True).")
+    if report["brief_unmatched_custom_parts"] or report["brief_stale_part_keys"]:
+        n = len(report["brief_unmatched_custom_parts"]) + len(report["brief_stale_part_keys"])
+        _fail("brief_part_name_mismatch", n, 0,
+              f"DesignBrief['parts'] mismatch: unmatched live custom parts={report['brief_unmatched_custom_parts'][:4]}, stale brief keys={report['brief_stale_part_keys'][:4]}.",
+              "Keep DesignBrief['parts'] keys synchronized with live custom component names so DFM/material gates never silently skip renamed parts.")
+    if report["semantic_param_mismatches"]:
+        n = len(report["semantic_param_mismatches"])
+        sample = [f"{m['component']}:{m['user_param']}->{m['created_by_type']}({m['role']})" for m in report["semantic_param_mismatches"][:4]]
+        _fail("semantic_param_mismatches", n, 0,
+              f"{n} semantic fx parameter role mismatch(es): {sample}.",
+              "Bind fillet params only to fillet/radius roles, chamfer params only to chamfer roles, and wall_t only to structural thickness/extrude roles.")
+    if strict_param_coverage and report["zero_fx_components"]:
+        n = len(report["zero_fx_components"])
+        _fail("zero_fx_components", n, 0,
+              f"{n} custom component(s) have 0 fx-bound model parameters: {report['zero_fx_components'][:6]}.",
+              "Drive key custom-part dimensions from userParameters via fx expressions.")
     hard_dfm = [f for f in report["dfm_findings"] if f.get("severity") == "FAIL"]
     if hard_dfm:
         n = len(hard_dfm)
@@ -3438,6 +3561,81 @@ def audit(
         _fail("feature_budget_exceeded", n, 0,
               f"{n} component(s) exceed feature budget: {sample}.",
               "Consolidate coplanar sketches, mirror symmetric features, and avoid per-feature offset planes.")
+    if hyg.get("timeline_group_order_violations"):
+        n = len(hyg["timeline_group_order_violations"])
+        sample = [(v["group"], v["appears_after"]) for v in hyg["timeline_group_order_violations"][:4]]
+        _fail("timeline_group_order_violations", n, 0,
+              f"{n} custom-part timeline group(s) appear after assembly/COTS stage: {sample}.",
+              "Order timeline groups: Master Datums -> Sub-Assemblies -> Custom Parts -> Purchased Hardware -> Assembly Fasteners -> Assembly Joints.")
+    if hyg.get("pin_unpin_transients"):
+        n = len(hyg["pin_unpin_transients"])
+        sample = [p["name"] for p in hyg["pin_unpin_transients"][:5]]
+        _fail("pin_unpin_transients", n, 0,
+              f"{n} Pin/Unpin transient timeline item(s): {sample}.",
+              "Keep at most 1 grounded base occurrence pin inside its group; remove Unpin and extra Pin transients.")
+    if hyg.get("multiple_grounded_occurrences"):
+        n = len(hyg["multiple_grounded_occurrences"])
+        _fail("multiple_grounded_occurrences", n, 1,
+              f"{n} grounded root occurrence(s) (max 1): {hyg['multiple_grounded_occurrences'][:5]}.",
+              "Ground ONLY the single base occurrence and anchor all other occurrences via RigidGroup / AsBuiltJoint / Joint.")
+    if hyg.get("untrimmed_timeline_names"):
+        n = len(hyg["untrimmed_timeline_names"])
+        sample = [u["name"] for u in hyg["untrimmed_timeline_names"][:5]]
+        _fail("untrimmed_timeline_names", n, 0,
+              f"{n} timeline/group name(s) have leading/trailing whitespace: {sample}.",
+              "Trim leading and trailing spaces from all timeline group and feature names.")
+    if hyg.get("non_canonical_group_names"):
+        n = len(hyg["non_canonical_group_names"])
+        sample = [g["name"] for g in hyg["non_canonical_group_names"][:4]]
+        _fail("non_canonical_group_names", n, 0,
+              f"{n} non-canonical timeline group name(s): {sample}.",
+              "Rename 'Assembly Rig' to canonical 'Assembly Joints'.")
+    if hyg.get("blueprint_face_id_names"):
+        n = len(hyg["blueprint_face_id_names"])
+        sample = [b["name"] for b in hyg["blueprint_face_id_names"][:5]]
+        _fail("blueprint_face_id_names", n, 0,
+              f"{n} feature/timeline name(s) expose raw blueprint face IDs (F##): {sample}.",
+              "Use semantic engineering feature names instead of raw blueprint face IDs.")
+    if hyg.get("feature_name_type_mismatches"):
+        n = len(hyg["feature_name_type_mismatches"])
+        sample = [f"{m['component']}/{m['feature']}" for m in hyg["feature_name_type_mismatches"][:4]]
+        _fail("feature_name_type_mismatches", n, 0,
+              f"{n} feature name vs type mismatch(es): {sample}.",
+              "Use native ChamferFeature/FilletFeature or explicitly annotate emulated cuts with 'Emul'/'Cut'.")
+    if hyg.get("body_appearance_overrides"):
+        n = len(hyg["body_appearance_overrides"])
+        sample = [f"{a['component']}/{a['body']}" for a in hyg["body_appearance_overrides"][:4]]
+        _fail("body_appearance_overrides", n, 0,
+              f"{n} custom body(ies) override material appearance: {sample}.",
+              "Clear body-level appearance overrides so bodies inherit their assigned physical material appearance.")
+    if report["check_errors"]:
+        n = len(report["check_errors"])
+        sample = [f"{ce['check']}: {ce['error'][:80]}" for ce in report["check_errors"][:4]]
+        _fail("audit_check_errors", n, 0,
+              f"{n} core audit check(s) raised runtime errors (fail-closed): {sample}.",
+              "Inspect failing geometry/API exception and re-run audit until every check executes cleanly.")
+    if report["suspicious_fit_candidates"]:
+        n = len(report["suspicious_fit_candidates"])
+        sample = [f"{s.get('body1')} vs {s.get('body2')} ({s.get('overlap_frac')})" for s in report["suspicious_fit_candidates"][:4]]
+        _fail("suspicious_fit_candidates", n, 0,
+              f"{n} suspicious hardware fit overlap(s) (>18% overlap fraction): {sample}.",
+              "Verify clearance/tap hole sizing or seat hardware accurately so unintended overlap is eliminated.")
+    if require_brief and not report["design_brief_declared"]:
+        _fail("missing_design_brief", 0, 1,
+              "DesignBrief is missing (required for sign-off).",
+              "Call sdk.declare_brief() in Stage 0 with parts, materials, processes, and clearances.")
+    if require_explicit_materials and report["unassigned_default_material"]:
+        n = len(report["unassigned_default_material"])
+        _fail("unassigned_default_material", n, 0,
+              f"{n} custom part(s) still have default 'Steel' material: {report['unassigned_default_material'][:6]}.",
+              "Assign explicit physical materials via sdk.assign_material(..., strict=True).")
+    if isinstance(stress_test_results, dict):
+        st_verdict = str(stress_test_results.get("verdict") or "").upper()
+        st_fails = stress_test_results.get("failures") or stress_test_results.get("failed_cases") or []
+        if (st_verdict and st_verdict != "PASS") or st_fails:
+            _fail("param_stress_test_failed", len(st_fails) or st_verdict, 0,
+                  f"Parameter stress test failed (verdict={st_verdict or 'FAIL'}, failures={len(st_fails)}).",
+                  "Fix fragile sketch/feature dependencies so ±15% parameter sweeps regenerate cleanly.")
     report["failures"] = failures
 
     # 5. Harmonized WARN list
@@ -3446,6 +3644,8 @@ def audit(
         w.append("No DesignBrief persisted (call sdk.declare_brief in Stage 0).")
     if report["dfm_findings"]:
         w.append(f"{len(report['dfm_findings'])} static B-Rep DFM finding(s).")
+    if any(a.get("kind") == "blanket_strict_1to1_override" for a in report["dfm_advisories"]):
+        w.append("strict_1to1_overrides blankets 100% of custom parts; verify per-part waivers.")
     if cs["default_named"]:
         w.append(f"{len(cs['default_named'])} default-named timeline/body item(s).")
     if report["parameterized_offset_faces"]:
@@ -3456,6 +3656,12 @@ def audit(
         w.append(f"{len(report['move_or_copy_features'])} custom MoveFeature/CopyPasteBody item(s).")
     if report["unused_user_parameters"]:
         w.append(f"{len(report['unused_user_parameters'])} unused fx param(s): {report['unused_user_parameters'][:8]}.")
+    if report["suspicious_param_shims"]:
+        w.append(f"{len(report['suspicious_param_shims'])} fx expression(s) contain >=3-decimal shim offsets.")
+    if (not strict_param_coverage) and report["zero_fx_components"]:
+        w.append(f"{len(report['zero_fx_components'])} custom component(s) have 0 fx-bound parameters: {report['zero_fx_components'][:6]}.")
+    if report["unused_master_datums"]:
+        w.append(f"{len(report['unused_master_datums'])} unused root Master Datum plane(s): {[d['name'] for d in report['unused_master_datums'][:6]]}.")
     if report["unassigned_default_material"]:
         w.append(f"Default 'Steel' on custom part(s): {report['unassigned_default_material']}.")
     if has_moving_names and not report["kinematic_joints"]:
@@ -3464,6 +3670,12 @@ def audit(
         w.append(f"{len(report['imported_history_groups'])} local-insert history group(s); prefer linked inserts.")
     if report["imported_unhealthy_features"]:
         w.append(f"{len(report['imported_unhealthy_features'])} unhealthy item(s) in imported COTS history.")
+    if report["waived_cots_collisions"]:
+        w.append(f"{len(report['waived_cots_collisions'])} pre-existing COTS-vs-COTS collision(s) waived.")
+    if report["waived_strict_1to1_interferences"]:
+        w.append(f"{len(report['waived_strict_1to1_interferences'])} Dirty-baseline 1:1 interference(s) waived.")
+    if report["waived_keepout_violations"]:
+        w.append(f"{len(report['waived_keepout_violations'])} keep-out zone intrusion(s) waived.")
 
     if fr:
         report["verdict"] = "FAIL"
@@ -3475,149 +3687,10 @@ def audit(
     return report
 
 
-def classify_cleanup_triage(report: dict) -> dict:
-    """Classify a design report into `CLEAN`, `SURGICAL_REWRITE`, or `CLEAN_SHEET_REMASTER`."""
-    hard_triggers = []
-    surgical_targets = []
-
-    if report.get("design_type") != "Parametric":
-        hard_triggers.append("direct_modeling_no_timeline")
-
-    imported_groups = report.get("imported_history_groups") or {}
-    imported_leaves = sum(imported_groups.values()) if isinstance(imported_groups, dict) else 0
-    if imported_leaves >= 25 or len(imported_groups) >= 3:
-        hard_triggers.append(f"unlinked_cots_history_bloat({len(imported_groups)} groups, {imported_leaves} leaves)")
-    elif imported_groups:
-        surgical_targets.append(f"replace_{len(imported_groups)}_local_cots_import_with_linked")
-
-    snaps = report.get("snapshots") or []
-    moves = report.get("move_or_copy_features") or []
-    if snaps:
-        hard_triggers.append(f"position_snapshots({len(snaps)})")
-    if len(moves) >= 2:
-        hard_triggers.append(f"multiple_move_or_copy_features({len(moves)})")
-    elif moves:
-        surgical_targets.append(f"replace_{len(moves)}_move_or_copy_feature")
-
-    dup_grps = report.get("duplicate_timeline_groups") or []
-    if dup_grps:
-        hard_triggers.append(f"duplicate_or_overlapping_timeline_groups({len(dup_grps)})")
-
-    base_feats = report.get("non_parametric_base_features") or []
-    if base_feats:
-        hard_triggers.append(f"non_parametric_base_features({len(base_feats)})")
-
-    rule1 = int(report.get("rule1_root_bodies", 0) or 0)
-    top_occs = report.get("top_level_occurrences") or []
-    if rule1 > 0 and len(top_occs) >= 1:
-        hard_triggers.append(f"rule1_stray_root_bodies({rule1})")
-
-    banned = report.get("banned_features") or []
-    if len(banned) >= 3:
-        hard_triggers.append(f"widespread_banned_direct_edits({len(banned)})")
-    elif banned:
-        surgical_targets.append(f"remove_{len(banned)}_banned_direct_edits")
-
-    cs = report.get("custom_scope") or {}
-    hyg = report.get("timeline_hygiene") or {}
-    if hyg.get("verdict") == "FAIL":
-        hyg_issues = (
-            len(hyg.get("coplanar_duplicate_cuts") or [])
-            + len(hyg.get("extruded_fastener_holes") or [])
-            + len(hyg.get("duplicate_construction_planes") or [])
-            + len(hyg.get("high_plane_ratio_components") or [])
-            + len(hyg.get("mirror_duplicate_features") or [])
-            + len(hyg.get("aux_cutter_combines") or [])
-            + len(hyg.get("expanded_groups") or [])
-        )
-        if hyg_issues >= 5:
-            hard_triggers.append(f"timeline_hygiene_bloat({hyg_issues} violations)")
-        elif hyg_issues > 0:
-            surgical_targets.append(f"fix_{hyg_issues}_timeline_hygiene_violations")
-    unhealthy = report.get("unhealthy_features") or []
-    unconstrained = cs.get("unconstrained_sketches") or []
-    fixed_sk = cs.get("fixed_sketch_entities") or []
-    sk_total = int(cs.get("sketches_total", 0) or 0)
-    floating = report.get("floating_occurrences") or []
-    interferences = report.get("interferences") or []
-    crashes = report.get("fastener_crash_interferences") or []
-    ungrouped = report.get("ungrouped_timeline_items") or []
-    hidden_occs = report.get("hidden_occurrences") or []
-    hidden_bodies = report.get("hidden_custom_bodies") or []
-    slivers = report.get("sliver_or_surface_bodies") or []
-    user_params = report.get("user_parameters") or []
-    default_named = cs.get("default_named") or []
-
-    # High unconstrained sketch fraction or widespread timeline red/yellow
-    if len(unhealthy) >= 5:
-        hard_triggers.append(f"widespread_unhealthy_features({len(unhealthy)})")
-    elif unhealthy:
-        surgical_targets.append(f"repair_{len(unhealthy)}_unhealthy_features")
-
-    if sk_total >= 4 and (len(unconstrained) / max(1, sk_total)) >= 0.50:
-        hard_triggers.append(f"majority_unconstrained_sketches({len(unconstrained)}/{sk_total})")
-    elif unconstrained:
-        surgical_targets.append(f"constrain_{len(unconstrained)}_sketches")
-
-    if fixed_sk:
-        if len(fixed_sk) >= 3:
-            hard_triggers.append(f"widespread_isFixed_cheats({len(fixed_sk)})")
-        else:
-            surgical_targets.append(f"replace_{len(fixed_sk)}_isFixed_sketches")
-
-    if sk_total >= 4 and len(user_params) == 0:
-        hard_triggers.append("zero_fx_parameters_on_complex_model")
-
-    if floating:
-        surgical_targets.append(f"anchor_{len(floating)}_floating_occurrences")
-    if interferences or crashes:
-        surgical_targets.append(f"resolve_{len(interferences)}_interferences_{len(crashes)}_crashes")
-    if ungrouped and int(report.get("timeline_leaf_count", 0) or 0) >= 6:
-        surgical_targets.append(f"group_{len(ungrouped)}_ungrouped_timeline_items")
-    if hidden_occs or hidden_bodies:
-        surgical_targets.append(f"triage_{len(hidden_occs)}_hidden_occs_{len(hidden_bodies)}_hidden_bodies")
-    if slivers:
-        surgical_targets.append(f"clean_{len(slivers)}_slivers_or_surfaces")
-    if len(default_named) >= 10:
-        surgical_targets.append(f"rename_{len(default_named)}_default_features")
-
-    failures = report.get("failures") or []
-    if hard_triggers:
-        verdict = "CLEAN_SHEET_REMASTER"
-    elif failures or surgical_targets:
-        verdict = "SURGICAL_REWRITE"
-    else:
-        verdict = "CLEAN"
-
-    return {
-        "verdict": verdict,
-        "hard_triggers": hard_triggers,
-        "surgical_targets": surgical_targets,
-        "metrics": {
-            "timeline_leaves": int(report.get("timeline_leaf_count", 0) or 0),
-            "imported_cots_leaves": imported_leaves,
-            "user_parameters": len(user_params),
-            "sketches_total": sk_total,
-            "unconstrained_sketches": len(unconstrained),
-            "unhealthy_custom": len(unhealthy),
-            "snapshots": len(snaps),
-            "move_or_copy": len(moves),
-            "banned_features": len(banned),
-            "base_features": len(base_feats),
-            "interferences": len(interferences),
-            "fastener_crashes": len(crashes),
-            "hidden_items": len(hidden_occs) + len(hidden_bodies),
-        },
-    }
-
-
-def forensic_triage(design, report=None) -> dict:
-    """Run (or reuse) full audit and return deterministic CLEAN / SURGICAL_REWRITE / CLEAN_SHEET_REMASTER triage."""
-    rep = report if report is not None else audit(design, detailed=True)
-    return rep.get("cleanup_triage") or classify_cleanup_triage(rep)
 
 
 def run(_context: str = "", detailed: bool = False):
+    _heal_stdio()
     app = adsk.core.Application.get()
     doc = app.activeDocument
     if not doc:

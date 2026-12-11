@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-
-def _dot3(a: Sequence[float], b: Sequence[float]) -> float:
-    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2])
+from _geom_math import v_dot as _dot3
 
 
 def _project_pt_uv(pt_mm: Sequence[float], frame: dict) -> Tuple[float, float]:
@@ -560,7 +558,6 @@ def build_compact_blueprint_digest(bp: dict) -> dict:
         "non_primary_cylinders": bp.get("non_primary_cylinders", [])[:12],
         "primary_cylinders": bp.get("primary_cylinders", [])[:12],
         "slices": slices_2d,
-        "svg_path": bp.get("svg_path"),
         "blueprint_path": bp.get("blueprint_path"),
     }
 
@@ -594,15 +591,18 @@ def _map_loop2d_to_origin_plane(
     sy: Tuple[float, float, float],
 ) -> List[list]:
     """Transform chained 2D `(u, v)` blueprint segments into Fusion origin-plane `(sketch_x, sketch_y)` mm coordinates."""
-    u_ax = frame.get("u_axis") or (1.0, 0.0, 0.0)
-    v_ax = frame.get("v_axis") or (0.0, 1.0, 0.0)
-    ux_x = u_ax[0] * sx[0] + u_ax[1] * sx[1] + u_ax[2] * sx[2]
-    vx_x = v_ax[0] * sx[0] + v_ax[1] * sx[1] + v_ax[2] * sx[2]
-    ux_y = u_ax[0] * sy[0] + u_ax[1] * sy[1] + u_ax[2] * sy[2]
-    vx_y = v_ax[0] * sy[0] + v_ax[1] * sy[1] + v_ax[2] * sy[2]
+    ori = frame.get("origin_mm") or (0.0, 0.0, 0.0)
+    u_ax = frame.get("u1") or frame.get("u_axis") or (1.0, 0.0, 0.0)
+    v_ax = frame.get("u2") or frame.get("v_axis") or (0.0, 1.0, 0.0)
+    ori_x = float(ori[0]) * sx[0] + float(ori[1]) * sx[1] + float(ori[2]) * sx[2]
+    ori_y = float(ori[0]) * sy[0] + float(ori[1]) * sy[1] + float(ori[2]) * sy[2]
+    ux_x = float(u_ax[0]) * sx[0] + float(u_ax[1]) * sx[1] + float(u_ax[2]) * sx[2]
+    vx_x = float(v_ax[0]) * sx[0] + float(v_ax[1]) * sx[1] + float(v_ax[2]) * sx[2]
+    ux_y = float(u_ax[0]) * sy[0] + float(u_ax[1]) * sy[1] + float(u_ax[2]) * sy[2]
+    vx_y = float(v_ax[0]) * sy[0] + float(v_ax[1]) * sy[1] + float(v_ax[2]) * sy[2]
 
     def _pt(u: float, v: float) -> Tuple[float, float]:
-        return (round(u * ux_x + v * vx_x, 4), round(u * ux_y + v * vx_y, 4))
+        return (round(ori_x + u * ux_x + v * vx_x, 4), round(ori_y + u * ux_y + v * vx_y, 4))
 
     out = []
     for s in segs:
@@ -625,6 +625,171 @@ def _map_loop2d_to_origin_plane(
     return out
 
 
+_VALID_COMPILER_OPS = frozenset((
+    "extrude", "extrude_through_all", "extrude_to_face",
+    "holes", "counterbored_holes", "tapped_holes",
+    "mirror", "circular_pattern", "revolve", "shell",
+    "draft", "pocket", "loft", "split_body", "fillet", "chamfer",
+))
+_VALID_EXTRUDE_OPERATIONS = frozenset((
+    "new_body", "join", "cut", "intersect", "new_component",
+    "newbody", "newcomponent",
+))
+_VALID_FACE_MODES = frozenset((
+    "max", "min", "target", "largest",
+))
+
+
+def _parse_numeric_mm(val, param_values: Optional[Dict[str, float]] = None) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    if param_values and s in param_values:
+        return float(param_values[s])
+    low = s.lower()
+    if low.endswith("mm"):
+        try:
+            return float(low[:-2].strip())
+        except ValueError:
+            return None
+    if low.endswith("cm"):
+        try:
+            return float(low[:-2].strip()) * 10.0
+        except ValueError:
+            return None
+    try:
+        return float(low)
+    except ValueError:
+        return None
+
+
+def validate_part_spec(
+    spec: dict,
+    *,
+    user_params: Optional[Sequence[str]] = None,
+    strict_hygiene: bool = True,
+    allow_micro_fillet: bool = False,
+    allow_blend_chamfer: bool = False,
+    expected_material: Optional[str] = None,
+    param_values: Optional[Dict[str, float]] = None,
+) -> dict:
+    """Preflight validator for `compile_part()` specs (checks op kinds, face modes, material, param collisions, micro-fillets, blend chamfers, and cut stock bounds)."""
+    errors: List[dict] = []
+    hygiene_errors: List[dict] = []
+    warnings: List[dict] = []
+
+    if not isinstance(spec, dict):
+        errors.append({"code": "SPEC_NOT_DICT", "message": "spec must be a dict"})
+        return {"ok": False, "errors": errors, "hygiene_errors": hygiene_errors, "warnings": warnings}
+
+    # 1. Material consistency check when expected_material is known
+    spec_mat = str(spec.get("material") or "").strip()
+    exp_mat = str(expected_material or "").strip()
+    if exp_mat and spec_mat:
+        if spec_mat.lower() != exp_mat.lower() and spec_mat.lower() not in exp_mat.lower() and exp_mat.lower() not in spec_mat.lower():
+            errors.append({
+                "code": "SPEC_MATERIAL_MISMATCH",
+                "message": f"spec material {spec_mat!r} does not match expected baseline material {exp_mat!r}",
+            })
+
+    # 2. Param name collision check against existing shared user_params
+    shared_set = {str(n) for n in (user_params or ()) if n}
+    raw_params = spec.get("params")
+    if strict_hygiene and shared_set and raw_params:
+        if isinstance(raw_params, dict):
+            own_names = list(raw_params.keys())
+        elif isinstance(raw_params, (list, tuple)):
+            own_names = [str(p["name"]) for p in raw_params if isinstance(p, dict) and p.get("name")]
+        else:
+            own_names = []
+        for pn in own_names:
+            if pn in shared_set:
+                hygiene_errors.append({
+                    "code": "HYGIENE_PARAM_COLLISION",
+                    "message": f"Part param {pn!r} collides with existing shared UserParameter.",
+                })
+
+    # 3. Op-level structural & hygiene checks
+    ops = spec.get("ops") or []
+    stock_z_lo: Optional[float] = None
+    stock_z_hi: Optional[float] = None
+    for idx, op in enumerate(ops):
+        if not isinstance(op, dict):
+            continue
+        op_name = str(op.get("name") or f"op_{idx}")
+        if op.get("fn") is not None:
+            continue
+        kind = str(op.get("op") or "").strip().lower()
+        if kind and kind not in _VALID_COMPILER_OPS:
+            hygiene_errors.append({
+                "code": "HYGIENE_INVALID_OP_KIND",
+                "op": op_name,
+                "message": f"Unsupported op kind {kind!r} on {op_name!r}.",
+            })
+            continue
+        fm = op.get("face_mode")
+        if fm is not None and str(fm).strip().lower() not in _VALID_FACE_MODES:
+            errors.append({
+                "code": "OP_INVALID_FACE_MODE",
+                "op": op_name,
+                "message": f"Invalid face_mode={fm!r} on {op_name!r}.",
+            })
+        if kind in ("extrude", "extrude_through_all", "extrude_to_face"):
+            ex_op = str(op.get("operation") or op.get("mode") or "new_body").strip().lower()
+            if ex_op and ex_op not in _VALID_EXTRUDE_OPERATIONS:
+                errors.append({
+                    "code": "OP_INVALID_FACE_MODE",
+                    "op": op_name,
+                    "message": f"Invalid extrude operation={ex_op!r} on {op_name!r}.",
+                })
+            # Track explicit numeric Z intervals on default xy plane to detect cuts missing stock
+            plane_s = str(op.get("plane") or "xy").strip().lower()
+            if plane_s == "xy":
+                zr = op.get("z_range")
+                if isinstance(zr, (list, tuple)) and len(zr) == 2:
+                    z0 = _parse_numeric_mm(zr[0], param_values)
+                    z1 = _parse_numeric_mm(zr[1], param_values)
+                    if z0 is not None and z1 is not None:
+                        lo, hi = min(z0, z1), max(z0, z1)
+                        if ex_op in ("new_body", "newbody", "join", "new_component", "newcomponent"):
+                            stock_z_lo = lo if stock_z_lo is None else min(stock_z_lo, lo)
+                            stock_z_hi = hi if stock_z_hi is None else max(stock_z_hi, hi)
+                        elif ex_op == "cut" and stock_z_lo is not None and stock_z_hi is not None:
+                            if hi < stock_z_lo - 1.0 or lo > stock_z_hi + 1.0:
+                                errors.append({
+                                    "code": "OP_CUT_MISSES_STOCK",
+                                    "op": op_name,
+                                    "message": f"Cut {op_name!r} z_range=[{lo}, {hi}] misses stock [{stock_z_lo}, {stock_z_hi}] mm.",
+                                })
+        elif kind == "fillet" and strict_hygiene and not allow_micro_fillet:
+            r_val = _parse_numeric_mm(op.get("radius") if op.get("radius") is not None else op.get("radius_mm"), param_values)
+            if r_val is not None and r_val < 0.25:
+                hygiene_errors.append({
+                    "code": "HYGIENE_MICRO_FILLET",
+                    "op": op_name,
+                    "message": f"Fillet {op_name!r} radius={r_val} mm < 0.25 mm (pass allow_micro_fillet=True if intentional).",
+                })
+        elif kind == "chamfer" and strict_hygiene and not allow_blend_chamfer:
+            d_val = _parse_numeric_mm(op.get("dist") if op.get("dist") is not None else op.get("dist_mm"), param_values)
+            if op.get("blend") is True or (d_val is not None and d_val > 6.0):
+                hygiene_errors.append({
+                    "code": "HYGIENE_BLEND_CHAMFER",
+                    "op": op_name,
+                    "message": f"Chamfer {op_name!r} distance={d_val} mm looks like a structural blend chamfer (use sketch geometry or pass allow_blend_chamfer=True).",
+                })
+
+    return {
+        "ok": not errors and (not hygiene_errors if strict_hygiene else True),
+        "errors": errors,
+        "hygiene_errors": hygiene_errors,
+        "warnings": warnings,
+    }
+
+
 def spec_from_digest(
     digest_or_path,
     *,
@@ -645,7 +810,9 @@ def spec_from_digest(
     part_name = str(name or digest.get("component") or "Part")
     mat = material if material is not None else digest.get("material")
     frame = digest.get("frame") or {}
-    w_ax = frame.get("w_axis") or (0.0, 0.0, 1.0)
+    w_ax = frame.get("u3") or frame.get("w_axis") or frame.get("primary_axis") or (0.0, 0.0, 1.0)
+    if isinstance(w_ax, str):
+        w_ax = _resolve_frame_primary_vec(frame) or (0.0, 0.0, 1.0)
     plane_match = _match_origin_plane(w_ax)
     bbox = digest.get("bbox_mm")
     ops: List[dict] = []
@@ -683,10 +850,43 @@ def spec_from_digest(
                 shape = outer_shapes[0]
                 for extra_o in outer_shapes[1:]:
                     shape = shape | extra_o
+                matched_hole_circles: List[Tuple[float, float, List[float]]] = []
+                if include_holes:
+                    for h in (digest.get("hole_ops") or []):
+                        hm = _match_origin_plane(h.get("axis") or (0, 0, 1))
+                        if hm is None or hm[0] != pname:
+                            continue
+                        radii: List[float] = []
+                        for r_key in ("dia_mm", "cb_dia_mm"):
+                            if h.get(r_key) is not None:
+                                try:
+                                    rv = float(h[r_key]) * 0.5
+                                    if rv > 0.0:
+                                        radii.append(rv)
+                                except (TypeError, ValueError):
+                                    pass
+                        if not radii:
+                            continue
+                        for org in (h.get("origins_mm") or []):
+                            if len(org) < 3:
+                                continue
+                            ox, oy, oz = float(org[0]), float(org[1]), float(org[2])
+                            hx = ox * sx[0] + oy * sx[1] + oz * sx[2]
+                            hy = ox * sy[0] + oy * sy[1] + oz * sy[2]
+                            matched_hole_circles.append((hx, hy, radii))
                 for hole_s in inner_shapes:
-                    # Skip small fastener circles (those belong in native HoleFeatures below)
+                    # Skip small fastener circles ONLY when include_holes=True and matched by a hole_ops entry
                     cspec = hole_s._circle_spec() if isinstance(hole_s, s2d.Loop2D) else None
-                    if cspec is not None and 0.7 <= cspec[2] <= 5.75:
+                    if (
+                        include_holes
+                        and cspec is not None
+                        and 0.7 <= cspec[2] <= 5.75
+                        and any(
+                            math.hypot(cspec[0] - hx, cspec[1] - hy) <= 0.35
+                            and any(abs(cspec[2] - hr) <= 0.35 for hr in hradii)
+                            for hx, hy, hradii in matched_hole_circles
+                        )
+                    ):
                         continue
                     shape = shape - hole_s
 

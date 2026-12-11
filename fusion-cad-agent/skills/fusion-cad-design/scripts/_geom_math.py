@@ -10,6 +10,11 @@ MM = 0.1  # Fusion internal unit is cm (1 mm = 0.1 cm)
 REF_PREFIX_RE = re.compile(r"^(REF_|ENV_|KEEP_OUT_|SRF_)", re.IGNORECASE)
 KEEP_OUT_RE = re.compile(r"(?:^KEEP_OUT_|keep[\s_-]*out|no[\s_-]*go|cutaway|(?<![A-Za-z0-9])fov(?![A-Za-z0-9]))", re.IGNORECASE)
 PLACEHOLDER_RE = re.compile(r"(?:^(?:REF_|ENV_|SRF_)|(?<![A-Za-z0-9])placeholder(?![A-Za-z0-9]))", re.IGNORECASE)
+ALWAYS_BANNED_DIRECT_EDIT_TYPES = frozenset({
+    "DeleteFaceFeature",
+    "DirectEditFeature",
+    "ReplaceFaceFeature",
+})
 
 
 def is_keepout_entity(name: str = "", comp_name: str = "") -> bool:
@@ -31,6 +36,23 @@ _UI_GLYPH_ATTRS = (
     "isConstructionFolderLightBulbOn",
     "isSketchFolderLightBulbOn",
 )
+
+
+def v_dot(a: Sequence[float], b: Sequence[float]) -> float:
+    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2])
+
+
+def v_cross(a: Sequence[float], b: Sequence[float]) -> Tuple[float, float, float]:
+    return (
+        float(a[1]) * float(b[2]) - float(a[2]) * float(b[1]),
+        float(a[2]) * float(b[0]) - float(a[0]) * float(b[2]),
+        float(a[0]) * float(b[1]) - float(a[1]) * float(b[0]),
+    )
+
+
+def v_norm(v: Sequence[float]) -> Tuple[float, float, float]:
+    ln = math.sqrt(float(v[0]) ** 2 + float(v[1]) ** 2 + float(v[2]) ** 2)
+    return (0.0, 0.0, 1.0) if ln < 1e-12 else (float(v[0]) / ln, float(v[1]) / ln, float(v[2]) / ln)
 
 
 def matrix_pose_delta(m1: Sequence[float], m2: Sequence[float]) -> Tuple[float, float]:

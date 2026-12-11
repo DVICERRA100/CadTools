@@ -4,9 +4,42 @@
     "preToolUse": [
       {
         "command": "./hooks/fusion-cad-guard.py",
-        "matcher": "fusion_mcp_execute",
+        "matcher": "fusion_mcp_execute|CallDynamicTool",
         "timeout": 10,
         "failClosed": true
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "./hooks/cad-telemetry.py",
+        "matcher": "fusion_mcp_.*|CallDynamicTool|Task",
+        "timeout": 5
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "./hooks/cad-timeout-guard.py",
+        "matcher": "fusion_mcp_.*|CallDynamicTool",
+        "timeout": 5
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "./hooks/cad-after-edit-test.py",
+        "timeout": 10
+      }
+    ],
+    "subagentStart": [
+      {
+        "command": "./hooks/cad-round-budget.py",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "./hooks/cad-verdict-gate.py",
+        "timeout": 5,
+        "loop_limit": 2
       }
     ]
   }

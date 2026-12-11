@@ -20,7 +20,7 @@ If unstated, infer from refs (inserts/`0.2–0.4 mm` clr/`45°` ramps→FDM; too
 | **Heat-Set Inserts** | Bore = measured OD `- 0.1–0.3 mm`; depth `L + 1.0 mm`; wall `>= 1.6 mm` | Bolt pulls insert **into** boss (opposite insertion face); `~Ø10 mm` tapered iron-tip cone clr |
 | **Self-Tapping** | M2.5 `Ø2.20–2.25`; M3 `Ø2.70–2.80 mm`; depth `>= 2.5× D` | Prefer inserts for repeated disassembly |
 | **SHCS Clearance** | M2.5 `Ø2.8–3.0`; M3 `Ø3.3–3.5` (`Ø3.8` long); M4 `Ø4.4–4.5 mm` | CB depth `head_h + 0.3–0.5 mm` |
-| **HDT & Wear** | Calibrated density (`PA6-CF 50% 6-wall` `~1.0–1.2 g/cm³`, never Steel); `PETG-CF` ~75 °C | `PA12-CF`/`PET-CF` near hot BLDC stators; pair CF with POM/unfilled gears (no CF-on-CF dry wear) |
+| **HDT & Wear** | Calibrated density (`PA6-CF 50% 6-wall` `~0.65 g/cm³` printed infill vs `~1.13 g/cm³` solid stock; never Steel); `PETG-CF` ~75 °C | On cleanup, match baseline `material_density_g_cm3` via `assign_material(..., density_g_cm3=...)` (unit-aware `structural_Density` calibration `<=1%`; Layer 4 verifies physical `mass/volume` density `<=2%`, preventing `1.74×` solid-stock drift); `PA12-CF`/`PET-CF` near hot BLDC stators; pair CF with POM/unfilled gears |
 
 ## 3. CNC Milling & Turning (Aluminum 6061/7075, Steel, Delrin/POM, Brass)
 | Feature | Standard | Rule |
@@ -51,13 +51,13 @@ If unstated, infer from refs (inserts/`0.2–0.4 mm` clr/`45°` ramps→FDM; too
 
 ## 7. Bearings, 3-2-1 Exact Constraint & Bolted Joints
 - **Fixed–Floating (CRITICAL):** Never axially capture both bearings on a 2-bearing shaft (thermal/stack-up seizure). Fixed captures both races `±axis`; Floating captures one race (inner on shaft) and slides on outer in housing—or preloaded O/X angular-contact pair with defined shim/wave-washer preload. Seal radial clr `>= 0.15–0.20 mm`; match datasheet shoulders.
-- **3-2-1 Constraint:** No double-locating (tight spigot + 2 dowels + tight bolts). Plane `A` (3 DOF), Axis/Spigot `B` (2 DOF), Clocking `C` (1 DOF), clearance elsewhere.
+- **3-2-1 Constraint & Assembly Joints:** No double-locating (spigot + 2 dowels + tight bolts). Plane `A` (3 DOF), Axis `B` (2 DOF), Clocking `C` (1 DOF), clearance elsewhere. Ground **1** base occ; anchor custom parts/sub-assemblies via named `AsBuiltJoint`s in `"Assembly Joints"` (`RigidGroup` strictly for static COTS/fasteners).
 - **Shear vs Preload:** Screws clamp only; shear via spigots, dowels, precision shoulder screws + flanged bushings (double-shear clevis), or keys.
 - **Plastic Creep:** Washers or brass/steel compression limiters on structural clamped thermoplastics.
-- **Lengths & Access:** Stocked metric lengths (M3×6,8,10,12,14,16,20,25,30,35…), `>= 1.5–2.0 mm` blind tip clr, straight-line hex-key access, `>= 1.2×` screw-length drop-in, wrench swing arcs.
+- **Lengths, Access & Bore Params:** Stocked metric lengths (M3×6,8,10,12,14,16,20,25,30,35…), `>= 1.5–2.0 mm` blind tip clr, straight-line hex-key access, `>= 1.2×` screw-length drop-in, wrench swing arcs. Fastener bore-table params (`m3_clr_d`, `m3_tap_d`, `m3_cb_d`, etc.) and `Master Datums` are auto-promoted and **exempt** from the `5–12` functional `fx` knob cap.
 
 ## 8. Stack-Up, Kinematics, Thermal & Packaging
-- **1D Stack-Up:** Parametric formulas (`clevis_gap = t_center + 2*t_flange + clr_axial`). For `N >= 3` stacked FDM parts (`±0.15 mm`/ea), add compliance (wave washer/shim/single-part datum).
+- **1D Stack-Up & Collision Relief:** Parametric formulas (`clevis_gap = t_center + 2*t_flange + clr_axial`). Relieve real solid collisions & hardware crashes via named clearance params (Bucket 1 default = fix & waive; never passively preserve colliding geometry 1:1). For `N >= 3` stacked FDM parts (`±0.15 mm`/ea), add compliance (wave washer/shim/single-part datum).
 - **Hybrid Interfaces:** Size cross-process fits for looser process; datum on most accurate part.
-- **Kinematics/Toggle:** If transmission angle `μ < 25°`, add compliant stop (`TPU 95A` bumper) before dead-center/collision; verify 5 poses (`0/25/50/75/100%`).
+- **Kinematics/Toggle:** If transmission angle `μ < 25°`, add compliant stop (`TPU 95A` bumper) before dead-center/collision; verify 5 poses (`0/25/50/75/100%`, `auto_sweep=True`).
 - **Keep-Outs:** Model `KEEP_OUT_*` / `NO GO` / `CUTAWAY` / `FOV` (or `Air`-material) volumes for connectors, unplug pull (`+8–15 mm`), cable bend `>= 5×` OD, antennas, and hot motor/FET zones (`audit_design.py` enforces intrusions even when hidden).

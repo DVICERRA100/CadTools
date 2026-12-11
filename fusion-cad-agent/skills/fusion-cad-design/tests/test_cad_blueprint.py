@@ -466,8 +466,8 @@ class TestCadParityOptimizations(unittest.TestCase):
         import cad_parity as cp
         import cad_sdk
 
-        # Verify default parameter contracts (Items 1, 2, 15)
-        self.assertIs(inspect.signature(cp.extract_forensic_packet).parameters["include_part_blueprints"].default, False)
+        # Verify default parameter contracts
+        self.assertNotIn("include_part_blueprints", inspect.signature(cp.extract_forensic_packet).parameters)
         self.assertEqual(inspect.signature(cp.extract_forensic_packet).parameters["tile_size"].default, 320)
         self.assertEqual(inspect.signature(cp.capture_locked_ortho_views).parameters["tile_size"].default, 320)
         self.assertEqual(inspect.signature(cp.verify_cad_parity).parameters["tile_size"].default, 320)
@@ -529,50 +529,26 @@ class TestCadParityOptimizations(unittest.TestCase):
 
         fake_adsk, _ = _make_parity_fake_adsk(lambda _p: [_make_fake_box_tb("MountBody")])
         with ff.patch_adsk([cp, audit_design, cad_sdk], fake_adsk), tempfile.TemporaryDirectory() as td:
-            # 1. Default include_part_blueprints=False -> skips eager slicing even on CLEAN_SHEET_REMASTER
+            # 1. Default extract_forensic_packet skips eager slicing and omits removed keys
+            body.faces.item_reads = 0
             with mock.patch.object(
                 audit_design, "audit", return_value={"cleanup_triage": {"verdict": "CLEAN_SHEET_REMASTER"}}
             ), mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
                 res_default = cp.extract_forensic_packet(design, out_dir=os.path.join(td, "d1"), include_locked_pngs=False)
-                self.assertEqual(res_default["counts"]["part_blueprints"], 0)
-
-            # 2. include_part_blueprints=True on SURGICAL_REWRITE -> STILL skips eager slicing!
-            with mock.patch.object(
-                audit_design, "audit", return_value={"cleanup_triage": {"verdict": "SURGICAL_REWRITE"}}
-            ), mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
-                res_surg = cp.extract_forensic_packet(
-                    design, out_dir=os.path.join(td, "d2"), include_locked_pngs=False, include_part_blueprints=True
-                )
-                self.assertEqual(res_surg["counts"]["part_blueprints"], 0)
-
-            # 3. include_part_blueprints=True on CLEAN_SHEET_REMASTER -> writes .json AND minified .digest.json + single-pass faces!
-            body.faces.item_reads = 0
-            out_remaster = os.path.join(td, "d3")
-            with mock.patch.object(
-                audit_design, "audit", return_value={"cleanup_triage": {"verdict": "CLEAN_SHEET_REMASTER"}}
-            ), mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
-                res_rem = cp.extract_forensic_packet(
-                    design, out_dir=out_remaster, include_locked_pngs=False, include_part_blueprints=True
-                )
-            self.assertEqual(res_rem["counts"]["part_blueprints"], 1)
-            with open(res_rem["spec_packet_path"], "r", encoding="utf-8") as fh:
+            self.assertNotIn("part_blueprints", res_default["counts"])
+            self.assertNotIn("feature_recipes", res_default["counts"])
+            with open(res_default["spec_packet_path"], "r", encoding="utf-8") as fh:
                 pkt = json.load(fh)
-            entry = pkt["part_blueprints"][0]
-            self.assertTrue(os.path.isfile(entry["blueprint_path"]))
-            self.assertTrue(entry["digest_path"].endswith(".digest.json"))
-            self.assertTrue(os.path.isfile(entry["digest_path"]))
-            # Verify minified separators=(",", ":") in digest file
-            with open(entry["digest_path"], "r", encoding="utf-8") as fh:
-                raw_digest_txt = fh.read()
-            self.assertNotIn("\n", raw_digest_txt)
-            digest_obj = json.loads(raw_digest_txt)
-            self.assertEqual(digest_obj["digest_path"], entry["digest_path"])
-            self.assertEqual(digest_obj["blueprint_path"], entry["blueprint_path"])
-            # Verify extract_part_blueprint walks tb.faces in a SINGLE pass (2 faces read once, not twice!)
-            self.assertEqual(body.faces.item_reads, 4)  # 2 from live Tier-1 + 2 from single-pass extract_part_blueprint
+            self.assertNotIn("part_blueprints", pkt)
+            self.assertNotIn("feature_recipes", pkt)
+            self.assertEqual(pkt["part_feature_counts"], {})
+            self.assertEqual(body.faces.item_reads, 2)  # Only live Tier-1 walk, no eager slicing
+
+            # 2. Verify extract_part_blueprint walks tb.faces in a SINGLE pass (2 faces read once, not twice!)
             tb_single = _make_fake_box_tb("SinglePass")
-            cp.extract_part_blueprint(fake_adsk.fusion.TemporaryBRepManager.get(), tb_single, {"smt_index": 0})
+            bp_single = cp.extract_part_blueprint(fake_adsk.fusion.TemporaryBRepManager.get(), tb_single, {"smt_index": 0})
             self.assertEqual(tb_single.faces.item_reads, 2)
+            self.assertNotIn("svg_path", bp_single)
 
     def test_smt_cache_hit_invalidation_lru_and_copy_before_transform(self):
         import os
@@ -1149,6 +1125,873 @@ class TestCadParityOptimizations(unittest.TestCase):
             self.assertEqual(res["verdict"], "PASS", f"Unexpected fail: {res['failed_layers']}")
             # Only (A, B) should be measured — NOT (A, C) or (B, C)!
             self.assertEqual(measured, [("A", "B")])
+
+
+class TestMode2DeduplicationIntentAndVisuals(unittest.TestCase):
+    def setUp(self):
+        import cad_parity as cp
+        cp._SMT_CACHE.clear()
+        cp._PACKET_CACHE.clear()
+
+    def tearDown(self):
+        import cad_parity as cp
+        cp._SMT_CACHE.clear()
+        cp._PACKET_CACHE.clear()
+
+    @staticmethod
+    def _make_visual_fake_adsk(smt_bodies_factory):
+        """Extend parity fake adsk with CustomGraphics, Color, Camera, Viewport, and SaveImageFileOptions."""
+        base, tbm = _make_parity_fake_adsk(smt_bodies_factory)
+        records = {
+            "cg_groups": [],
+            "cam_extents": [],
+            "saved_tiles": [],
+            "color_effects": [],
+            "opacity_calls": [],
+            "camera_restored": False,
+        }
+
+        class _FakeCGBody:
+            def __init__(self, tb):
+                self.body = tb
+                self.color = None
+
+            def setOpacity(self, op, is_unique=True):
+                records["opacity_calls"].append((float(op), bool(is_unique)))
+
+        class _FakeCGGroup:
+            def __init__(self):
+                self.bodies = []
+                self.deleted = False
+
+            def addBRepBody(self, tb):
+                b = _FakeCGBody(tb)
+                self.bodies.append(b)
+                return b
+
+            def deleteMe(self):
+                self.deleted = True
+                return True
+
+        class _FakeCGGroups:
+            def add(self):
+                g = _FakeCGGroup()
+                records["cg_groups"].append(g)
+                return g
+
+        class _FakeCamera:
+            def __init__(self, tag="cur"):
+                self.tag = tag
+                self.cameraType = 0
+                self.isSmoothTransition = True
+                self.isFitView = True
+                self.target = ff.FakePoint3D(0, 0, 0)
+                self.eye = ff.FakePoint3D(0, 0, 10)
+                self.upVector = ff.FakeVector3D(0, 1, 0)
+                self.viewExtents = 5.0
+
+        orig_cam = _FakeCamera("orig")
+
+        class _FakeViewport:
+            def __init__(self):
+                self._cam = orig_cam
+
+            @property
+            def camera(self):
+                return self._cam
+
+            @camera.setter
+            def camera(self, c):
+                if c is orig_cam:
+                    records["camera_restored"] = True
+                else:
+                    records["cam_extents"].append(float(c.viewExtents))
+                self._cam = c
+
+            def refresh(self):
+                return True
+
+            def saveAsImageFileWithOptions(self, opts):
+                records["saved_tiles"].append((opts.filename, opts.width, opts.height))
+                # Write a minimal valid 2x2 24-bit BMP (valid image for CoreGraphics / PIL / fallback)
+                with open(opts.filename, "wb") as fh:
+                    # 2x2 uncompressed BMP
+                    import struct
+                    px = b"\x80\x80\x80\x80\x80\x80\x00\x00" * 2
+                    fh.write(struct.pack("<2sIHHI", b"BM", 54 + len(px), 0, 0, 54))
+                    fh.write(struct.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, len(px), 2835, 2835, 0, 0))
+                    fh.write(px)
+                return True
+
+        class _FakeSaveOpts:
+            def __init__(self, filename):
+                self.filename = filename
+                self.width = 0
+                self.height = 0
+                self.isAntiAliased = False
+
+        base.core.Color = types.SimpleNamespace(create=lambda r, g, b, a: (r, g, b, a))
+        base.core.CameraTypes = types.SimpleNamespace(OrthographicCameraType=0, PerspectiveCameraType=1)
+        base.core.SaveImageFileOptions = types.SimpleNamespace(create=lambda fn: _FakeSaveOpts(fn))
+        base.fusion.CustomGraphicsBasicMaterialColorEffect = types.SimpleNamespace(
+            create=lambda dif, amb, spc, emi, gloss, op: (
+                records["color_effects"].append({"dif": dif, "amb": amb, "emi": emi, "opacity": float(op)})
+                or {"dif": dif, "amb": amb, "emi": emi, "opacity": float(op)}
+            )
+        )
+        base.fusion.DesignTypes = types.SimpleNamespace(DirectDesignType=0, ParametricDesignType=1)
+        base.fusion.FeatureHealthStates = types.SimpleNamespace(
+            HealthyFeatureHealthState=0, WarningFeatureHealthState=1, ErrorFeatureHealthState=2, SuppressedFeatureHealthState=3
+        )
+        app = base.core.Application.get()
+        app.activeViewport = _FakeViewport()
+        return base, tbm, records, _FakeCGGroups
+
+    def test_is_trivial_axisymmetric_and_parts_deduplication(self):
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        import audit_design
+        import cad_parity as cp
+        import cad_sdk
+
+        # 1. Pure-Python is_trivial_axisymmetric checks
+        bushing_rec = {
+            "tier1": {
+                "face_count": 4,
+                "area_by_surface_type_mm2": {"Cylinder": 420.0, "Plane": 180.0},
+                "cylinders": [
+                    {"diameter_mm": 12.0, "origin_mm": [0.0, 0.0, 0.0], "center_mm": [0.0, 0.0, 5.0], "axis": [0.0, 0.0, 1.0]},
+                    {"diameter_mm": 6.0, "origin_mm": [0.0, 0.0, 2.0], "center_mm": [0.0, 0.0, 5.0], "axis": [0.0, 0.0, 1.0]},
+                ],
+            }
+        }
+        self.assertTrue(cp.is_trivial_axisymmetric(bushing_rec))
+
+        # Multi-hole prismatic link (non-coaxial cylinders) -> False
+        prismatic_link = {
+            "tier1": {
+                "face_count": 10,
+                "area_by_surface_type_mm2": {"Cylinder": 300.0, "Plane": 500.0},
+                "cylinders": [
+                    {"diameter_mm": 5.0, "center_mm": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+                    {"diameter_mm": 5.0, "center_mm": [20.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0]},
+                ],
+            }
+        }
+        self.assertFalse(cp.is_trivial_axisymmetric(prismatic_link))
+
+        # NURBS face present -> False
+        nurbs_rec = {
+            "tier1": {
+                "face_count": 4,
+                "area_by_surface_type_mm2": {"Cylinder": 400.0, "Plane": 100.0, "Nurbs": 1.0},
+                "cylinders": [],
+            }
+        }
+        self.assertFalse(cp.is_trivial_axisymmetric(nurbs_rec))
+
+        # 2. Instanced component grouped into 1 part_id while root-body soup stays separate + blueprint deduplication
+        native_link = types.SimpleNamespace(entityToken="tok-native-link")
+        b_inst1 = _make_fake_box_tb("LinkBody", min_cm=(0, 0, 0), max_cm=(2, 2, 1))
+        b_inst2 = _make_fake_box_tb("LinkBody", min_cm=(5, 0, 0), max_cm=(7, 2, 1))
+        b_inst1.nativeObject = native_link
+        b_inst2.nativeObject = native_link
+        b_inst1.entityToken, b_inst2.entityToken = "tok-p1", "tok-p2"
+
+        comp_link = types.SimpleNamespace(
+            id="c-link", name="ArmLink", entityToken="tok-comp-link", attributes=ff.FakeAttributes(),
+            sketches=ff.FakeCollection([]), meshBodies=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+            bRepBodies=ff.FakeCollection([b_inst1]),
+        )
+        b_inst1.parentComponent = comp_link
+        b_inst2.parentComponent = comp_link
+
+        occ1 = types.SimpleNamespace(
+            name="ArmLink:1", fullPathName="ArmLink:1", isReferencedComponent=False,
+            isVisible=True, isLightBulbOn=True, assemblyContext=None, transform2=ff.FakeMatrix3D(),
+            component=comp_link, bRepBodies=ff.FakeCollection([b_inst1]), childOccurrences=ff.FakeCollection([]),
+        )
+        occ2 = types.SimpleNamespace(
+            name="ArmLink:2", fullPathName="ArmLink:2", isReferencedComponent=False,
+            isVisible=True, isLightBulbOn=True, assemblyContext=None,
+            transform2=ff.FakeMatrix3D([1, 0, 0, 5.0, 0, 1, 0, 0.0, 0, 0, 1, 0.0, 0, 0, 0, 1]),
+            component=comp_link, bRepBodies=ff.FakeCollection([b_inst2]), childOccurrences=ff.FakeCollection([]),
+        )
+
+        # Two root soup bodies must stay separate
+        r_body1 = _make_fake_box_tb("SoupA", min_cm=(0, 5, 0), max_cm=(1, 6, 1))
+        r_body2 = _make_fake_box_tb("SoupB", min_cm=(2, 5, 0), max_cm=(3, 6, 1))
+        r_body1.entityToken, r_body2.entityToken = "tok-soup-a", "tok-soup-b"
+
+        root = types.SimpleNamespace(
+            id="c-root", name="Root", entityToken="tok-root",
+            bRepBodies=ff.FakeCollection([r_body1, r_body2]),
+            occurrences=ff.FakeCollection([occ1, occ2]),
+            allOccurrences=ff.FakeCollection([occ1, occ2]),
+            joints=ff.FakeCollection([]), asBuiltJoints=ff.FakeCollection([]),
+            sketches=ff.FakeCollection([]), meshBodies=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+        )
+        r_body1.parentComponent = root
+        r_body2.parentComponent = root
+        doc = types.SimpleNamespace(name="InstDoc", creationId="dirty-inst", dataFile=None, documentReferences=ff.FakeCollection([]))
+        design = types.SimpleNamespace(
+            rootComponent=root, parentDocument=doc, designType=1,
+            allComponents=ff.FakeCollection([root, comp_link]), timeline=ff.FakeTimeline([]),
+        )
+
+        fake_adsk, tbm = _make_parity_fake_adsk(lambda _p: [r_body1, r_body2, b_inst1, b_inst2])
+        with ff.patch_adsk([cp, audit_design, cad_sdk], fake_adsk), tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(audit_design, "audit", return_value={"cleanup_triage": {"verdict": "CLEAN_SHEET_REMASTER"}}), \
+                 mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
+                res = cp.extract_forensic_packet(design, out_dir=td, include_locked_pngs=False)
+
+            self.assertEqual(res["counts"]["custom_visible_bodies"], 4)
+            self.assertEqual(res["counts"]["unique_parts"], 3)
+            with open(res["spec_packet_path"], "r", encoding="utf-8") as fh:
+                pkt = json.load(fh)
+            self.assertEqual(len(pkt["custom_bodies"]), 4)
+            self.assertEqual(len(pkt["parts"]), 3)
+
+            arm_part = next(p for p in pkt["parts"] if p["component"] == "ArmLink")
+            self.assertEqual(arm_part["instance_count"], 2)
+            self.assertEqual(arm_part["smt_indices"], [2, 3])
+            self.assertEqual(arm_part["canonical_smt_index"], 2)
+            self.assertFalse(arm_part["is_root_body"])
+            self.assertTrue(os.path.isfile(arm_part["intent_path"]))
+
+            root_parts = [p for p in pkt["parts"] if p["is_root_body"]]
+            self.assertEqual(len(root_parts), 2)
+            self.assertEqual({p["body_name"] for p in root_parts}, {"SoupA", "SoupB"})
+
+            # inspect_part_blueprints deduplicates ArmLink into 1 blueprint under parts/<part_id>/blueprint.json
+            bp_res = cp.inspect_part_blueprints(res["spec_packet_path"])
+            self.assertEqual(bp_res["count"], 3)
+            arm_bp = os.path.join(arm_part["part_dir"], "blueprint.json")
+            arm_dg = os.path.join(arm_part["part_dir"], "blueprint.digest.json")
+            self.assertTrue(os.path.isfile(arm_bp))
+            self.assertTrue(os.path.isfile(arm_dg))
+
+    def test_bounded_intent_json_direct_parametric_hacks_and_feature_counts(self):
+        import json
+        import os
+        import tempfile
+        from unittest import mock
+
+        import audit_design
+        import cad_parity as cp
+        import cad_sdk
+
+        # 1. Pure-Python packer guarantees <= 1536 bytes under huge synthetic timeline
+        huge_intent = {
+            "part_id": "giant_housing",
+            "design_type": "parametric",
+            "ordered_ops": [
+                {"op": "ExtrudeFeature", "name": f"Extrude_Long_Feature_Name_{i}", "exprs": [f"wall_t * {i} + 12.345 mm", "45.0 deg", "10.0 mm"]}
+                for i in range(60)
+            ],
+            "fx_expressions": {f"d{i}": f"wall_t * {i + 1} + clearance_mm" for i in range(30)},
+            "dirty_hack_flags": ["offset_faces", "split_body"],
+            "trust_brep_over_timeline": True,
+        }
+        packed = cp._pack_part_intent_json(huge_intent, max_bytes=1536)
+        self.assertLessEqual(len(json.dumps(packed, separators=(",", ":")).encode("utf-8")), 1536)
+        self.assertTrue(packed.get("ops_truncated"))
+
+        # 2. Parametric timeline pass with body attribution, ModelParameter.createdBy (incl. non-numeric text param!),
+        #    throwing Joint.entityToken, dirty_hack_flags, and part_feature_counts in one single pass
+        comp_a = types.SimpleNamespace(
+            id="c-a", name="BracketA", entityToken="tok-comp-a", attributes=ff.FakeAttributes(),
+            sketches=ff.FakeCollection([]), meshBodies=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+        )
+        comp_base = types.SimpleNamespace(
+            id="c-b", name="ImportedB", entityToken="tok-comp-b", attributes=ff.FakeAttributes(),
+            sketches=ff.FakeCollection([]), meshBodies=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+        )
+        b_a = _make_fake_box_tb("BodyA")
+        b_a.entityToken, b_a.parentComponent = "tok-body-a", comp_a
+        b_b = _make_fake_box_tb("BodyB")
+        b_b.entityToken, b_b.parentComponent = "tok-body-b", comp_base
+        r_s1 = _make_fake_box_tb("Soup1")
+        r_s2 = _make_fake_box_tb("Soup2")
+        r_s1.entityToken, r_s2.entityToken = "tok-rs1", "tok-rs2"
+
+        occ_a = types.SimpleNamespace(
+            name="BracketA:1", fullPathName="BracketA:1", isReferencedComponent=False,
+            isVisible=True, isLightBulbOn=True, assemblyContext=None, transform2=ff.FakeMatrix3D(),
+            component=comp_a, bRepBodies=ff.FakeCollection([b_a]), childOccurrences=ff.FakeCollection([]),
+        )
+        occ_b = types.SimpleNamespace(
+            name="ImportedB:1", fullPathName="ImportedB:1", isReferencedComponent=False,
+            isVisible=True, isLightBulbOn=True, assemblyContext=None, transform2=ff.FakeMatrix3D(),
+            component=comp_base, bRepBodies=ff.FakeCollection([b_b]), childOccurrences=ff.FakeCollection([]),
+        )
+        root = types.SimpleNamespace(
+            id="c-root", name="Root", entityToken="tok-root",
+            bRepBodies=ff.FakeCollection([r_s1, r_s2]),
+            occurrences=ff.FakeCollection([occ_a, occ_b]),
+            allOccurrences=ff.FakeCollection([occ_a, occ_b]),
+            joints=ff.FakeCollection([]), asBuiltJoints=ff.FakeCollection([]),
+            sketches=ff.FakeCollection([]), meshBodies=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+        )
+        r_s1.parentComponent = root
+        r_s2.parentComponent = root
+
+        # Throwing Joint entity & non-numeric text ModelParameter (Empirical Finding #3)
+        class _ThrowingJoint:
+            objectType = "adsk::fusion::Joint"
+            name = "Joint1"
+            parentComponent = root
+
+            @property
+            def entityToken(self):
+                raise RuntimeError("InternalValidationError: Joint has no entityToken")
+
+        class _TextModelParam:
+            name = "d_text"
+            expression = "M3x0.5"
+            createdBy = None
+
+            @property
+            def value(self):
+                raise RuntimeError("Parameter is not numeric type")
+
+        ent_sk = types.SimpleNamespace(objectType="adsk::fusion::Sketch", name="Sk1", entityToken="tok-sk1", parentComponent=comp_a)
+        ent_ext = types.SimpleNamespace(
+            objectType="adsk::fusion::ExtrudeFeature", name="PadMain", entityToken="tok-ext1",
+            parentComponent=comp_a, bodies=ff.FakeCollection([b_a]),
+        )
+        ent_hole = types.SimpleNamespace(
+            objectType="adsk::fusion::HoleFeature", name="MountHole", entityToken="tok-hole1",
+            parentComponent=comp_a, participantBodies=ff.FakeCollection([b_a]),
+        )
+        ent_fil = types.SimpleNamespace(
+            objectType="adsk::fusion::FilletFeature", name="EdgeFillet", entityToken="tok-fil1",
+            parentComponent=comp_a, bodies=ff.FakeCollection([b_a]),
+        )
+        ent_base = types.SimpleNamespace(
+            objectType="adsk::fusion::BaseFeature", name="BaseFeature1", entityToken="tok-bf1",
+            parentComponent=comp_base, bodies=ff.FakeCollection([b_b]),
+        )
+        ent_df = types.SimpleNamespace(
+            objectType="adsk::fusion::DeleteFaceFeature", name="DeleteFace1", entityToken="tok-df1",
+            parentComponent=root, bodies=ff.FakeCollection([r_s1]),
+        )
+        ent_r2 = types.SimpleNamespace(
+            objectType="adsk::fusion::ExtrudeFeature", name="Soup2Pad", entityToken="tok-r2ext",
+            parentComponent=root, bodies=ff.FakeCollection([r_s2]),
+        )
+
+        def _tlo(idx, ent, sup=False, health=0):
+            return types.SimpleNamespace(
+                index=idx, isGroup=False, parentGroup=None, entity=ent,
+                name=getattr(ent, "name", f"Op{idx}"), isSuppressed=sup, healthState=health,
+            )
+
+        tl_items = [
+            _tlo(0, ent_sk),
+            _tlo(1, ent_ext),
+            _tlo(2, ent_hole),   # HoleFeature excluded from part_feature_counts
+            _tlo(3, ent_fil),
+            _tlo(4, ent_base),   # BaseFeature omits ImportedB from part_feature_counts & sets base_feature hack
+            _tlo(5, ent_df, health=2),  # DeleteFace + unhealthy on Soup1 ONLY (not Soup2!)
+            _tlo(6, ent_r2),     # Clean extrude on Soup2 ONLY
+            _tlo(7, _ThrowingJoint()),
+        ]
+        tp = _TextModelParam()
+        tp.createdBy = ent_ext
+        all_params = [
+            types.SimpleNamespace(name="d1", expression="wall_t + 2 mm", createdBy=ent_ext),
+            types.SimpleNamespace(name="d2", expression="0.0 deg", createdBy=ent_ext),  # trivial, skipped
+            types.SimpleNamespace(name="d3", expression="3 mm", createdBy=ent_fil),
+            tp,  # non-numeric .value must NOT crash!
+        ]
+        user_params = [types.SimpleNamespace(name="wall_t", expression="4 mm")]
+
+        doc = types.SimpleNamespace(name="ParamDoc", creationId="dirty-param", dataFile=None, documentReferences=ff.FakeCollection([]))
+        design = types.SimpleNamespace(
+            rootComponent=root, parentDocument=doc, designType=1,
+            allComponents=ff.FakeCollection([root, comp_a, comp_base]),
+            timeline=ff.FakeTimeline(tl_items),
+            allParameters=ff.FakeCollection(all_params),
+            userParameters=ff.FakeCollection(user_params),
+        )
+
+        fake_adsk, _, _, _ = self._make_visual_fake_adsk(lambda _p: [r_s1, r_s2, b_a, b_b])
+        with ff.patch_adsk([cp, audit_design, cad_sdk], fake_adsk), tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(audit_design, "audit", return_value={"cleanup_triage": {"verdict": "CLEAN_SHEET_REMASTER"}}), \
+                 mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
+                res = cp.extract_forensic_packet(design, out_dir=td, include_locked_pngs=False)
+
+            with open(res["spec_packet_path"], "r", encoding="utf-8") as fh:
+                pkt = json.load(fh)
+
+            # part_feature_counts computed in same single pass: BracketA has Extrude+Fillet=2 (Sketch & Hole excluded); ImportedB excluded (BaseFeature)
+            self.assertEqual(pkt["part_feature_counts"], {"BracketA": 2})
+
+            by_pid = {}
+            for p in pkt["parts"]:
+                with open(p["intent_path"], "r", encoding="utf-8") as fh:
+                    by_pid[p["part_id"]] = json.load(fh)
+            int_a = by_pid["bracketa"]
+            self.assertEqual(int_a["design_type"], "parametric")
+            self.assertEqual(int_a["fx_expressions"], {"d1": "wall_t + 2 mm"})
+            self.assertFalse(int_a["trust_brep_over_timeline"])
+            ext_op = next(o for o in int_a["ordered_ops"] if o["op"] == "ExtrudeFeature")
+            self.assertIn("wall_t + 2 mm", ext_op["exprs"])
+            self.assertNotIn("0.0 deg", ext_op["exprs"])
+
+            int_b = by_pid["importedb"]
+            self.assertIn("base_feature", int_b["dirty_hack_flags"])
+            self.assertTrue(int_b["trust_brep_over_timeline"])
+
+            # Root-body soup cleanly isolated between Soup1 (DeleteFace+unhealthy) and Soup2 (Extrude only)
+            int_s1, int_s2 = by_pid["soup1"], by_pid["soup2"]
+            self.assertIn("delete_face", int_s1["dirty_hack_flags"])
+            self.assertIn("unhealthy_feature", int_s1["dirty_hack_flags"])
+            self.assertIn("root_body_soup", int_s1["dirty_hack_flags"])
+            self.assertTrue(int_s1["trust_brep_over_timeline"])
+            self.assertNotIn("delete_face", int_s2["dirty_hack_flags"])
+            self.assertEqual([o["op"] for o in int_s2["ordered_ops"]], ["ExtrudeFeature"])
+
+            # 3. Direct Modeling fallback when designType == DirectDesignType (0)
+            design.designType = 0
+            with mock.patch.object(audit_design, "audit", return_value={"cleanup_triage": {"verdict": "CLEAN_SHEET_REMASTER"}}), \
+                 mock.patch.object(cad_sdk, "load_brief", return_value={"up_axis": [0, 0, 1]}):
+                res_dm = cp.extract_forensic_packet(design, out_dir=os.path.join(td, "dm"), include_locked_pngs=False)
+            with open(res_dm["spec_packet_path"], "r", encoding="utf-8") as fh:
+                pkt_dm = json.load(fh)
+            self.assertEqual(pkt_dm["part_feature_counts"], {})
+            for p in pkt_dm["parts"]:
+                with open(p["intent_path"], "r", encoding="utf-8") as fh:
+                    d_int = json.load(fh)
+                self.assertEqual(d_int["design_type"], "direct")
+                self.assertEqual(d_int["dirty_hack_flags"], ["direct_modeling"])
+                self.assertTrue(d_int["trust_brep_over_timeline"])
+
+    def test_render_part_reference_skip_cache_safety_extents_and_cleanup(self):
+        import json
+        import os
+        import tempfile
+
+        import _part_visuals as pv
+        import cad_parity as cp
+        import cad_sdk
+
+        # Tiny 0.5 mm (0.05 cm) cube to verify 2 mm (0.2 cm) extents floor!
+        bushing_tb = _make_fake_box_tb("BushingBody", min_cm=(0.0, 0.0, 0.0), max_cm=(1.0, 1.0, 1.0))
+        tiny_tb = _make_fake_box_tb("TinyPart", min_cm=(0.0, 0.0, 0.0), max_cm=(0.05, 0.05, 0.05))
+        fake_adsk, tbm, records, FakeCGGroups = self._make_visual_fake_adsk(lambda _p: [bushing_tb, tiny_tb])
+
+        lit_occ = types.SimpleNamespace(name="Existing:1", isLightBulbOn=True, isValid=True)
+        lit_body = types.SimpleNamespace(name="RootSolid", isLightBulbOn=True, isValid=True)
+        off_occ = types.SimpleNamespace(name="Hidden:1", isLightBulbOn=False, isValid=True)
+        root = types.SimpleNamespace(
+            name="Root",
+            occurrences=ff.FakeCollection([lit_occ, off_occ]),
+            bRepBodies=ff.FakeCollection([lit_body]),
+            customGraphicsGroups=FakeCGGroups(),
+        )
+        clean_design = types.SimpleNamespace(
+            rootComponent=root,
+            parentDocument=types.SimpleNamespace(name="CleanDoc", creationId="clean-777"),
+        )
+        dirty_design = types.SimpleNamespace(
+            rootComponent=root,
+            parentDocument=types.SimpleNamespace(name="DirtyDoc", creationId="dirty-111"),
+        )
+
+        with ff.patch_adsk([cp, pv, cad_sdk], fake_adsk), tempfile.TemporaryDirectory() as td:
+            smt_path = os.path.join(td, "baseline.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"SMT_V1")
+            bushing_dir = os.path.join(td, "parts", "bushing")
+            bracket_dir = os.path.join(td, "parts", "tiny_bracket")
+            pkt = {
+                "meta": {"document_name": "DirtyDoc", "creation_id": "dirty-111"},
+                "smt_path": smt_path,
+                "custom_bodies": [
+                    {"key": "Bushing:1/B1", "component": "Bushing", "body_name": "B1", "smt_index": 0, "is_visible": True},
+                    {"key": "TinyBracket:1/TinyPart", "component": "TinyBracket", "body_name": "TinyPart", "smt_index": 1, "is_visible": True},
+                ],
+                "parts": [
+                    {
+                        "part_id": "bushing", "component": "Bushing", "body_name": "B1",
+                        "canonical_smt_index": 0, "smt_indices": [0], "instance_count": 1,
+                        "is_visible": True, "is_trivial_axisymmetric": True, "part_dir": bushing_dir,
+                    },
+                    {
+                        "part_id": "tiny_bracket", "component": "TinyBracket", "body_name": "TinyPart",
+                        "canonical_smt_index": 1, "smt_indices": [1], "instance_count": 1,
+                        "is_visible": True, "is_trivial_axisymmetric": False, "part_dir": bracket_dir,
+                    },
+                ],
+            }
+            pkt_path = os.path.join(td, "spec_packet.json")
+            with open(pkt_path, "w", encoding="utf-8") as fh:
+                json.dump(pkt, fh)
+
+            # 1. Refuses same document as Dirty unless allow_same_document=True
+            with self.assertRaises(RuntimeError):
+                cp.render_part_reference(dirty_design, pkt_path, "tiny_bracket")
+
+            # 2. Skips trivial axisymmetric unless force=True
+            r_skip = cp.render_part_reference(clean_design, pkt_path, "bushing")
+            self.assertTrue(r_skip["skipped"])
+            self.assertEqual(r_skip["reason"], "trivial_axisymmetric")
+            self.assertIsNone(r_skip["sheet_path"])
+            self.assertEqual(tbm.create_from_file_calls, 0)
+
+            # 3. Renders non-trivial part, enforces 2 mm (0.2 cm) extents floor, cleans up CG group & restores light bulbs
+            r1 = cp.render_part_reference(clean_design, pkt_path, "tiny_bracket")
+            self.assertFalse(r1["skipped"])
+            self.assertFalse(r1["cache_hit"])
+            self.assertTrue(os.path.isfile(r1["sheet_path"]))
+            self.assertEqual(len(records["saved_tiles"]), 4)
+            self.assertTrue(all(e >= 0.2 - 1e-9 for e in records["cam_extents"]))
+            self.assertTrue(all(g.deleted for g in records["cg_groups"]))
+            self.assertTrue(lit_occ.isLightBulbOn)
+            self.assertTrue(lit_body.isLightBulbOn)
+            self.assertFalse(off_occ.isLightBulbOn)
+            self.assertTrue(records["camera_restored"])
+
+            # 4. Cache hit on repeat call makes ZERO additional Fusion / viewport calls
+            n_tiles_before = len(records["saved_tiles"])
+            r2 = cp.render_part_reference(clean_design, pkt_path, "tiny_bracket")
+            self.assertTrue(r2["cache_hit"])
+            self.assertEqual(r2["sheet_path"], r1["sheet_path"])
+            self.assertEqual(len(records["saved_tiles"]), n_tiles_before)
+
+            # 5. Cache invalidates when .smt size changes, and force=True overrides skip on trivial axisymmetric
+            with open(smt_path, "wb") as fh:
+                fh.write(b"SMT_V2_LONGER")
+            r3 = cp.render_part_reference(clean_design, pkt_path, "tiny_bracket")
+            self.assertFalse(r3["cache_hit"])
+            self.assertEqual(len(records["saved_tiles"]), n_tiles_before + 4)
+
+            r_force = cp.render_part_reference(clean_design, pkt_path, "bushing", force=True)
+            self.assertFalse(r_force["skipped"])
+            self.assertTrue(os.path.isfile(r_force["sheet_path"]))
+
+    def test_verify_part_parity_xor_overlay_only_on_fail(self):
+        import json
+        import os
+        import tempfile
+
+        import _part_visuals as pv
+        import audit_design
+        import cad_parity as cp
+        import cad_sdk
+
+        old_tb = _make_fake_box_tb("Plate", min_cm=(0, 0, 0), max_cm=(2, 2, 1), vol_cm3=4.0)
+        new_body = _make_fake_box_tb("Plate", min_cm=(0, 0, 0), max_cm=(2, 2, 1), vol_cm3=4.0)
+        fake_adsk, tbm, records, FakeCGGroups = self._make_visual_fake_adsk(lambda _p: [old_tb])
+
+        comp = types.SimpleNamespace(
+            id="c-plate", name="Plate", attributes=ff.FakeAttributes(),
+            sketches=ff.FakeCollection([]),
+            features=types.SimpleNamespace(count=0, item=lambda i: None, threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+        )
+        new_body.parentComponent = comp
+        occ = types.SimpleNamespace(
+            name="Plate:1", fullPathName="Plate:1", isReferencedComponent=False,
+            isVisible=True, isLightBulbOn=True, isValid=True, assemblyContext=None,
+            transform2=ff.FakeMatrix3D(), component=comp,
+            bRepBodies=ff.FakeCollection([new_body]), childOccurrences=ff.FakeCollection([]),
+        )
+        root = types.SimpleNamespace(
+            id="c-root", name="Root",
+            bRepBodies=ff.FakeCollection([]),
+            occurrences=ff.FakeCollection([occ]),
+            features=types.SimpleNamespace(threadFeatures=ff.FakeCollection([]), holeFeatures=ff.FakeCollection([])),
+            customGraphicsGroups=FakeCGGroups(),
+        )
+        clean_design = types.SimpleNamespace(
+            rootComponent=root,
+            parentDocument=types.SimpleNamespace(name="CleanDoc", creationId="clean-ov"),
+        )
+
+        with ff.patch_adsk([cp, pv, audit_design, cad_sdk], fake_adsk), tempfile.TemporaryDirectory() as td:
+            smt_path = os.path.join(td, "baseline.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"SMT_OV")
+            part_dir = os.path.join(td, "parts", "plate")
+            os.makedirs(part_dir, exist_ok=True)
+            pkt = {
+                "meta": {"document_name": "DirtyDoc", "creation_id": "dirty-ov"},
+                "smt_path": smt_path,
+                "custom_bodies": [{
+                    "key": "Plate:1/Plate", "component": "Plate", "body_name": "Plate", "smt_index": 0,
+                    "is_visible": True, "is_ref": False, "material": "Aluminum 6061",
+                    "volume_mm3": 4000.0, "area_mm2": 1600.0, "bbox_mm": [0, 0, 0, 20, 20, 10], "com_mm": [10, 10, 5],
+                }],
+                "parts": [{
+                    "part_id": "plate", "component": "Plate", "body_name": "Plate",
+                    "canonical_smt_index": 0, "smt_indices": [0], "instance_count": 1,
+                    "is_visible": True, "is_trivial_axisymmetric": False, "part_dir": part_dir,
+                }],
+            }
+            pkt_path = os.path.join(td, "spec_packet.json")
+            with open(pkt_path, "w", encoding="utf-8") as fh:
+                json.dump(pkt, fh)
+
+            # 1. PASS -> xor_overlay_path is None, no CustomGraphics group created
+            res_pass = cp.verify_part_parity(
+                clean_design, "Plate", pkt_path, check_neighbors=False, check_dfm=False, check_coaxial=False, check_hygiene=False,
+            )
+            self.assertEqual(res_pass["verdict"], "PASS")
+            self.assertIsNone(res_pass["xor_overlay_path"])
+            self.assertEqual(records["cg_groups"], [])
+            self.assertNotIn("_missing_body", res_pass)
+            self.assertNotIn("_extra_body", res_pass)
+
+            # 2. FAIL with XOR missing & extra lumps -> renders translucent gray + opaque red + opaque cyan overlay!
+            big_lump = types.SimpleNamespace(
+                volume=0.1, area=1.2,
+                boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, 0.0), (0.5, 0.5, 0.4)),
+                faces=ff.FakeCollection([types.SimpleNamespace(area=1.2, centroid=ff.FakePoint3D(0.25, 0.25, 0.2), geometry=types.SimpleNamespace(surfaceType=0))]),
+            )
+
+            def _diff_fail(target, tool, op):
+                if op == 2:
+                    target.lumps = ff.FakeCollection([big_lump])
+                    target.volume = 0.1
+                return True
+
+            tbm.booleanOperation = _diff_fail
+            res_fail = cp.verify_part_parity(
+                clean_design, "Plate", pkt_path, check_neighbors=False, check_dfm=False, check_coaxial=False, check_hygiene=False,
+            )
+            self.assertEqual(res_fail["verdict"], "FAIL")
+            self.assertEqual(res_fail["xor_overlay_path"], os.path.join(part_dir, "xor_overlay.jpg"))
+            self.assertTrue(os.path.isfile(res_fail["xor_overlay_path"]))
+            self.assertNotIn("_missing_body", res_fail)
+            self.assertNotIn("_extra_body", res_fail)
+            self.assertEqual(len(records["cg_groups"]), 1)
+            self.assertTrue(records["cg_groups"][0].deleted)
+            self.assertIn((0.32, True), records["opacity_calls"])
+            difs = [e["dif"] for e in records["color_effects"]]
+            self.assertIn((170, 176, 184, 255), difs)
+            self.assertIn((235, 45, 45, 255), difs)
+            self.assertIn((0, 200, 235, 255), difs)
+            self.assertTrue(occ.isLightBulbOn)
+
+    def test_patch_c_spec_from_digest_preserves_unmatched_small_holes(self):
+        base_digest = {
+            "component": "MountPlate",
+            "material": "Aluminum 6061",
+            "frame": {
+                "origin_mm": [0.0, 0.0, 0.0],
+                "u1": [1.0, 0.0, 0.0],
+                "u2": [0.0, 1.0, 0.0],
+                "u3": [0.0, 0.0, 1.0],
+            },
+            "bbox_mm": [0.0, 0.0, 0.0, 50.0, 30.0, 6.0],
+            "slices": [{
+                "coord_mm": 0.0,
+                "faces": [{
+                    "area_mm2": 1400.0,
+                    "loops": [
+                        {
+                            "outer": True,
+                            "loops_2d": [[
+                                ["L", 0.0, 0.0, 50.0, 0.0],
+                                ["L", 50.0, 0.0, 50.0, 30.0],
+                                ["L", 50.0, 30.0, 0.0, 30.0],
+                                ["L", 0.0, 30.0, 0.0, 0.0],
+                            ]],
+                        },
+                        {"outer": False, "loops_2d": [[["C", 10.0, 15.0, 2.0]]]},
+                        {"outer": False, "loops_2d": [[["C", 35.0, 15.0, 2.0]]]},
+                    ],
+                }],
+            }],
+            "hole_ops": [],
+        }
+
+        # 1. Empty hole_ops -> BOTH r=2 through-holes stay subtracted in the base shape
+        spec_empty = cb.spec_from_digest(base_digest, include_holes=True)
+        sh_empty = spec_empty["ops"][0]["shape"]
+        self.assertTrue(sh_empty.contains(25.0, 15.0))
+        self.assertFalse(sh_empty.contains(10.0, 15.0))
+        self.assertFalse(sh_empty.contains(35.0, 15.0))
+
+        # 2. hole_ops matches only (10, 15) -> (10, 15) promoted to HoleFeature; unmatched (35, 15) stays cut!
+        digest_one = dict(base_digest, hole_ops=[{
+            "op": "holes", "axis": [0, 0, 1], "dia_mm": 4.0, "origins_mm": [[10.0, 15.0, 0.0]],
+        }])
+        spec_one = cb.spec_from_digest(digest_one, include_holes=True)
+        sh_one = spec_one["ops"][0]["shape"]
+        self.assertTrue(sh_one.contains(10.0, 15.0))
+        self.assertFalse(sh_one.contains(35.0, 15.0))
+        hole_ops_emitted = [op for op in spec_one["ops"] if op["op"] == "holes"]
+        self.assertEqual(len(hole_ops_emitted), 1)
+        self.assertEqual(hole_ops_emitted[0]["points"], [(10.0, 15.0)])
+
+        # 3. include_holes=False -> BOTH r=2 holes stay cut in base shape even when hole_ops lists one
+        spec_no_holes = cb.spec_from_digest(digest_one, include_holes=False)
+        sh_no_holes = spec_no_holes["ops"][0]["shape"]
+        self.assertFalse(sh_no_holes.contains(10.0, 15.0))
+        self.assertFalse(sh_no_holes.contains(35.0, 15.0))
+        self.assertEqual([op for op in spec_no_holes["ops"] if op["op"] == "holes"], [])
+
+    def test_patch_c_extract_unlinks_blueprint_digest_and_verify_rejects_stale_blueprint(self):
+        import json
+        import os
+        import tempfile
+        import types
+        from unittest import mock
+        import cad_parity as cp
+        fake_adsk = ff.build_fake_adsk()
+
+        with tempfile.TemporaryDirectory() as td:
+            part_dir = os.path.join(td, "parts", "plate")
+            os.makedirs(part_dir, exist_ok=True)
+            smt_path = os.path.join(td, "baseline.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"fake-smt-v2")
+            st = os.stat(smt_path)
+
+            # 1. verify_part_parity rejects stale cross-model blueprint.json (mismatched creation_id)
+            stale_bp_path = os.path.join(part_dir, "blueprint.json")
+            stale_bp = {
+                "schema_version": "1.2",
+                "creation_id": "OTHER-DOC-STALE",
+                "smt_mtime_ns": int(st.st_mtime_ns),
+                "smt_size": int(st.st_size),
+                "frame": {"origin_mm": [0, 0, 0], "u1": [1, 0, 0], "u2": [0, 1, 0], "u3": [0, 0, 1]},
+                "hole_stacks": [],
+                "planar_levels": [],
+            }
+            with open(stale_bp_path, "w", encoding="utf-8") as fh:
+                json.dump(stale_bp, fh)
+
+            pkt = {
+                "meta": {"creation_id": "CURRENT-DOC-1", "up_axis": [0, 0, 1]},
+                "smt_path": smt_path,
+                "custom_bodies": [{
+                    "key": "Plate:1/Plate", "component": "Plate", "body_name": "Plate", "smt_index": 0,
+                    "is_visible": True, "is_ref": False, "material": "Aluminum 6061",
+                    "volume_mm3": 4000.0, "area_mm2": 1600.0, "bbox_mm": [0, 0, 0, 20, 20, 10], "com_mm": [10, 10, 5],
+                }],
+                "parts": [{
+                    "part_id": "plate", "component": "Plate", "body_name": "Plate",
+                    "canonical_smt_index": 0, "smt_indices": [0], "instance_count": 1,
+                    "is_visible": True, "is_trivial_axisymmetric": False, "part_dir": part_dir,
+                }],
+            }
+            pkt_path = os.path.join(td, "spec_packet.json")
+            with open(pkt_path, "w", encoding="utf-8") as fh:
+                json.dump(pkt, fh)
+
+            plate_comp = types.SimpleNamespace(
+                id="c1", name="Plate", sketches=ff.FakeCollection([]), features=ff.FakeCollection([]),
+            )
+            live_body = types.SimpleNamespace(
+                name="Plate", isSolid=True, isVisible=True, volume=4.0, area=16.0,
+                boundingBox=ff.FakeBoundingBox3D((0.0, 0.0, 0.0), (2.0, 2.0, 1.0)),
+                faces=ff.FakeCollection([]), edges=ff.FakeCollection([]),
+                material=types.SimpleNamespace(name="Aluminum 6061"),
+                parentComponent=plate_comp,
+            )
+            plate_occ = types.SimpleNamespace(
+                name="Plate:1", fullPathName="Plate:1", isVisible=True, isLightBulbOn=True,
+                isReferencedComponent=False, component=plate_comp,
+                bRepBodies=ff.FakeCollection([live_body]),
+                childOccurrences=ff.FakeCollection([]),
+            )
+            live_rec = dict(pkt["custom_bodies"][0])
+            clean_design = types.SimpleNamespace(
+                parentDocument=types.SimpleNamespace(name="CleanPlate", creationId="clean-1"),
+                rootComponent=types.SimpleNamespace(
+                    occurrences=ff.FakeCollection([plate_occ]),
+                    bRepBodies=ff.FakeCollection([]),
+                ),
+            )
+            fake_cmp = {
+                "status": "FAIL", "parity_method": "asm_xor", "missing_vol_mm3": 50.0,
+                "extra_vol_mm3": 0.0, "sliver_noise_mm3": 0.0, "hausdorff_mm": 0.0,
+                "unwaived_defects": 1, "waived_defects": 0, "shifted_pairs": [],
+                "defects": [{"severity": "FAIL", "kind": "missing_material", "center_mm": [5, 5, 5], "bbox_mm": [4, 4, 4, 6, 6, 6], "volume_mm3": 50.0}],
+                "problem_faces": [{"kind": "missing_material", "vol_mm3": 50.0}],
+                "reasons": ["1 unwaived XOR defect lump(s)"],
+            }
+            def _export_smt(bodies, p):
+                with open(p, "wb") as _ef:
+                    _ef.write(b"smt")
+                return True
+
+            tbm = types.SimpleNamespace(
+                copy=lambda b: types.SimpleNamespace(volume=4.0),
+                exportToFile=_export_smt,
+            )
+            fake_adsk.fusion.TemporaryBRepManager = types.SimpleNamespace(get=lambda: tbm)
+            with (
+                ff.patch_adsk([cp], fake_adsk),
+                mock.patch.object(cp, "_load_smt_bodies_cached", return_value=[types.SimpleNamespace(volume=4.0)]),
+                mock.patch.object(cp, "_compare_body_group_xor", return_value=dict(fake_cmp)),
+                mock.patch.object(cp, "_attribute_xor_defects", side_effect=lambda d, b: d) as m_attr,
+            ):
+                cp.verify_part_parity(
+                    clean_design, "Plate", pkt_path,
+                    check_neighbors=False, check_dfm=False, check_coaxial=False, check_hygiene=False,
+                    render_overlay_on_fail=False,
+                )
+                self.assertEqual(m_attr.call_count, 0)
+
+                # Updating blueprint.json to match current creation_id / smt_mtime_ns / smt_size allows attribution
+                fresh_bp = dict(stale_bp, creation_id="CURRENT-DOC-1")
+                with open(stale_bp_path, "w", encoding="utf-8") as fh:
+                    json.dump(fresh_bp, fh)
+                cp.verify_part_parity(
+                    clean_design, "Plate", pkt_path,
+                    check_neighbors=False, check_dfm=False, check_coaxial=False, check_hygiene=False,
+                    render_overlay_on_fail=False,
+                )
+                self.assertEqual(m_attr.call_count, 1)
+
+            # 2. extract_forensic_packet unlinks stale blueprint.digest.json as well as blueprint.json & digest.json
+            stale_files = [
+                os.path.join(part_dir, "blueprint.json"),
+                os.path.join(part_dir, "blueprint.digest.json"),
+                os.path.join(part_dir, "digest.json"),
+            ]
+            for sf in stale_files:
+                with open(sf, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+
+            doc = types.SimpleNamespace(name="DirtyPlate", creationId="CURRENT-DOC-1", dataFile=None)
+            dirty_design = types.SimpleNamespace(parentDocument=doc, rootComponent=types.SimpleNamespace(occurrences=ff.FakeCollection([])))
+            parts_idx = [{
+                "part_id": "plate", "component": "Plate", "body_name": "Plate",
+                "canonical_smt_index": 0, "smt_indices": [0], "instance_count": 1,
+                "is_visible": True, "is_trivial_axisymmetric": False,
+                "part_dir": part_dir, "intent_path": os.path.join(part_dir, "intent.json"),
+            }]
+            import audit_design as _ad_mod
+            with (
+                ff.patch_adsk([cp], fake_adsk),
+                mock.patch.object(_ad_mod, "audit", return_value={"verdict": "PASS", "interferences": [], "fastener_crash_interferences": [], "unhealthy_features": [], "sliver_or_surface_bodies": []}),
+                mock.patch.object(_ad_mod, "classify_cleanup_triage", return_value={"recommended_mode": "mode2_remaster"}),
+                mock.patch.object(cp, "_collect_live_custom_and_cots", return_value=([(live_body, live_rec)], [], [], [])),
+                mock.patch.object(cp, "_extract_thread_metadata", return_value=[]),
+                mock.patch.object(cp, "_extract_kinematic_joints", return_value=[]),
+                mock.patch.object(cp, "_extract_neighbor_clearances", return_value=[]),
+                mock.patch.object(cp, "_extract_coaxial_stacks", return_value=[]),
+                mock.patch.object(cp, "_detect_special_features", return_value=[]),
+                mock.patch.object(cp, "_build_parts_index", return_value=(parts_idx, {}, {}, {}, {})),
+                mock.patch.object(cp, "_extract_parts_intent_and_counts", return_value=({"plate": {}}, {})),
+            ):
+                cp.extract_forensic_packet(dirty_design, out_dir=td, include_locked_pngs=False, up_axis=(0, 0, 1))
+            for sf in stale_files:
+                self.assertFalse(os.path.exists(sf), f"stale file should be unlinked: {sf}")
 
 
 if __name__ == "__main__":
