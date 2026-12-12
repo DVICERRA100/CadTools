@@ -16,4 +16,5 @@ When a prismatic/mechanical prototype has deep structural timeline debt (root-le
 - 1-call forensic extraction (`spec_packet.json` + `baseline.smt` + ortho views) with mtime/size/document freshness guards
 - Direct **1-part-per-call** `compile_part()` rebuild with per-part gate verification and fail-closed purge/packet checks
 - Plane/`ProfileOffset`-hosted 100%-constrained sketches, real `fx` parameters, clean COTS + `AsBuiltJoint`s
+- Phase 0 `suspected_local_fasteners` triage + spatial custom-to-linked upgrade path: dirty dummy screw cylinders can be upgraded directly to linked `Standard Components` fasteners (`insert_standard_fastener()` + `approved_cots_replacements`) and verified spatially within `5 mm` across parity Layers 1 & 2
 - 7-layer parity verification with self-healing per-group `.parity_xor_cache.json` (keyed by volume, area, bbox, CoM, radius of gyration, and topology), exact B-Rep surface refinement on ASM Boolean XOR fallbacks, and 3x4 locked-camera visual diff triptychs

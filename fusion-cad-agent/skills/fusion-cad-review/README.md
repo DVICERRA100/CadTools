@@ -37,7 +37,7 @@ flowchart LR
 | Category | Any Single Item Below Forces `FAIL` |
 |---|---|
 | **Parity & Honesty** | Any failing parity layer; stale or mismatched audit vs. parity data; unwaived volume error `> 0.01%`; shifted hardware sub-part (`> 0.15 mm`); brand-new or grown collision; unjustified waiver. |
-| **Mechanical & DFM** | Any solid or fastener collision; unwaived DFM failure; down-facing FDM fillets; over-constrained double-captured 2-bearing shafts; intrusion into `KEEP_OUT` / `NO GO` / `FOV` envelopes (even if hidden); skipped motion sweep on a moving mechanism; default `Steel` or wrong material density. |
+| **Mechanical & DFM** | Any solid or fastener collision; unwaived hand-modeled standard fasteners (`hand_modeled_fasteners` — local catalog screws/bolts/nuts/washers or unwaived external `≤ M12` threads instead of linked `Standard Components`, or unjustified `custom_fastener` waivers); unwaived DFM failure; down-facing FDM fillets; over-constrained double-captured 2-bearing shafts; intrusion into `KEEP_OUT` / `NO GO` / `FOV` envelopes (even if hidden); skipped motion sweep on a moving mechanism; default `Steel` or wrong material density. |
 | **Parametric Depth** | Any dead or air-cutting user parameter; mis-wired parameter role (e.g., fillet param driving plate thickness); custom part with zero `fx` links; unconstrained sketches or non-origin `Fix` locks. |
 | **Tree & Timeline** | Loose bodies at root; expanded or unhealthy timeline groups; custom parts placed after Purchased Hardware or Joints; `> 1` grounded base; `> 3` local construction planes per part; raw `_F##` face-ID names; banned direct-edit features or `Position Snapshot`s. |
 

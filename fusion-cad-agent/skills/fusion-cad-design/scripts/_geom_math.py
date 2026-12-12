@@ -16,6 +16,48 @@ ALWAYS_BANNED_DIRECT_EDIT_TYPES = frozenset({
     "ReplaceFaceFeature",
 })
 
+_STANDARD_FASTENER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"DIN[\s_-]*(?:912|931|933|934|985|125|127|7991|7380|91[3-6]|965)(?![0-9])"
+    r"|ISO[\s_-]*(?:4762|4014|4017|4032|4035|7045|7089|7380|10642|14581|14583)(?![0-9])"
+    r"|ASME[\s_-]*B18(?:\.\d+)*(?![0-9])"
+    r"|(?:SHCS|BHCS|FHCS)(?![A-Za-z])"
+    r"|(?:socket[\s_-]+head|cap[\s_-]+screws?|machine[\s_-]+screws?|set[\s_-]+screws?|grub[\s_-]+screws?"
+    r"|hex(?:agon)?[\s_-]+bolts?|hex(?:agon)?[\s_-]+nuts?|lock[\s_-]+nuts?|nylocs?|flange[\s_-]+nuts?"
+    r"|flat[\s_-]+washers?|spring[\s_-]+washers?|fender[\s_-]+washers?)(?![A-Za-z])"
+    r"|(?:screws?|bolts?|nuts?|washers?)(?![A-Za-z])"
+    r")",
+    re.IGNORECASE,
+)
+_NON_FASTENER_HARDWARE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"inserts?|heat[\s_-]*set|bearings?|bushings?|dowels?|retaining|standoffs?|magnets?|motors?"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_STRUCTURAL_EXCLUSION_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"boss(?:es)?|flanges|flange(?![\s_-]+(?:nuts?|bolts?|screws?)(?![A-Za-z]))"
+    r"|seats?|traps?|pockets?|holes?|bores?|brackets?|mounts?|plates?|housings?|covers?|frames?"
+    r"|clamps?|spacers?|collars?|shafts?|lead[\s_-]*screws?|ball[\s_-]*screws?|spindles?|adapters?|knobs?|thumb[\s_-]*screws?"
+    r"|nozzles?|barrels?|blocks?|carriers?|shells?|enclosures?|lids?|bases?|arms?|links?"
+    r"|chassis|shrouds?|gearbox(?:es)?|panels?|handles?|retainers?|guides?"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def is_standard_fastener_name(name: str) -> bool:
+    """True when `name` identifies a standard catalog fastener, excluding structural hosts and non-fastener COTS."""
+    s = str(name or "").strip()
+    if not s:
+        return False
+    if _NON_FASTENER_HARDWARE_RE.search(s):
+        return False
+    if _STRUCTURAL_EXCLUSION_RE.search(s):
+        return False
+    return bool(_STANDARD_FASTENER_RE.search(s))
+
 
 def is_keepout_entity(name: str = "", comp_name: str = "") -> bool:
     """True for keep-out / no-go / cutaway / FOV volumes (enforced even when hidden)."""

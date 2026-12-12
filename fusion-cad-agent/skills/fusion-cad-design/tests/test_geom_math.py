@@ -166,6 +166,94 @@ class TestGeomMath(unittest.TestCase):
         self.assertEqual(fp_full["custom_body_count"], 1)
         self.assertAlmostEqual(fp_full["custom_total_vol_mm3"], 12000.0, places=3)
 
+    def test_is_standard_fastener_name_classifies_catalog_fasteners_and_excludes_hosts_and_non_fastener_cots(self):
+        positives = [
+            "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 6 Steel 4.6 Plain",
+            "Hexagon Nut ISO 4032 - M4 x 0.7 Steel Plain",
+            "Plain Washer ISO 7089 - 3 - 200 HV",
+            "DIN 985 M5 Lock Nut",
+            "DIN916 M3 Set Screw",
+            "ISO 14581 M3 Flat Head",
+            "ASME B18.3 1/4-20 SHCS",
+            "M3_SHCS_12mm",
+            "M4_BHCS",
+            "M2.5_FHCS",
+            "M3 Flange Nut",
+            "M3_Flange_Bolt",
+            "M4_Nyloc",
+            "M3_Grub_Screw",
+            "M4_Spring_Washer",
+            "M5_Fender_Washer",
+            "M3_Flat_Washer",
+            "M3_Cap_Screw",
+            "M3_Machine_Screw",
+            "M6_Hex_Bolt",
+            "Bolt1",
+            "Screw2",
+            "Nut1",
+            "Washer3",
+            "M3_SHCS1",
+        ]
+        for name in positives:
+            with self.subTest(positive=name):
+                self.assertTrue(gm.is_standard_fastener_name(name), f"Expected True for {name!r}")
+
+        structural_exclusions = [
+            "Bolt_Boss",
+            "Motor_Flange",
+            "Mounting_Flanges",
+            "Captive_Nut_Trap",
+            "M3_Nut_Pocket",
+            "Washer_Seat",
+            "Screw_Hole",
+            "Bolt_Bore",
+            "Motor_Bracket",
+            "Bolt_Mount",
+            "Screw_Plate",
+            "Fastener_Housing",
+            "Bolt_Cover",
+            "Screw_Frame",
+            "Bolt_Clamp",
+            "Bolt_Spacer",
+            "Screw_Collar",
+            "Bolt_Shaft",
+            "Z_Leadscrew",
+            "Z_Lead_Screw",
+            "Ball_Screw",
+            "Thumbscrew",
+            "Thumb_Screw",
+            "Screw_Spindle",
+            "Bolt_Adapter",
+            "Screw_Knob",
+            "Nozzle_Nut",
+            "Barrel_Nut",
+        ]
+        for name in structural_exclusions:
+            with self.subTest(structural=name):
+                self.assertFalse(gm.is_standard_fastener_name(name), f"Expected False for structural {name!r}")
+
+        non_fastener_cots_and_other = [
+            "M3_Heat_Set_Insert",
+            "Heat-Set Insert",
+            "Brass_Insert",
+            "608_Bearing",
+            "Flanged_Bushing",
+            "Dowel_Pin_3x12",
+            "DIN_471_Retaining_Ring",
+            "M3_Hex_Standoff",
+            "N52_Magnet",
+            "BLDC_Motor",
+            "Chassis_Body",
+            "Walnut",
+            "Screwdriver",
+            "M3x10",
+            "",
+            "   ",
+        ]
+        for name in non_fastener_cots_and_other:
+            with self.subTest(non_fastener=name):
+                self.assertFalse(gm.is_standard_fastener_name(name), f"Expected False for {name!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

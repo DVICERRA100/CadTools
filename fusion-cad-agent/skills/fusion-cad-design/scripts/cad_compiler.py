@@ -1262,6 +1262,10 @@ def compile_part(
     elif occ is None:
         occ = sdk.create_component(target_parent, name)
     comp = occ.component
+    raw_allow_cf = spec.get("allow_custom_fastener")
+    if isinstance(raw_allow_cf, str) and raw_allow_cf.strip():
+        if getattr(comp, "attributes", None) is not None and hasattr(sdk, "tag_component"):
+            sdk.tag_component(comp, "custom_fastener", raw_allow_cf.strip())
     ctx: Dict[str, Any] = {"occ": occ, "comp": comp, "design": design, "root": root, "parent_comp": target_parent, "features": {}, "offset_planes": {}}
 
     def _plane_cache_key(base_pl, off_expr: str) -> tuple:

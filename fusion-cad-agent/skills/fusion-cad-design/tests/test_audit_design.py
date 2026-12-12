@@ -3454,6 +3454,134 @@ class TestAuditDesignP0P1Hardening(unittest.TestCase):
         self.assertEqual(concise["ungrouped_timeline_items_total_count"], 25)
         self.assertEqual(concise["counts"]["ungrouped_timeline_items"], 25)
 
+    def test_hand_modeled_fasteners_hygiene_and_audit_hard_fail_with_waivers(self):
+        fake_adsk = ff.build_fake_adsk()
+
+        def _mk_pt(x, y, z):
+            pt = types.SimpleNamespace(x=x, y=y, z=z)
+            pt.copy = lambda: _mk_pt(x, y, z)
+            pt.transformBy = lambda m: None
+            return pt
+
+        def _mk_body(name, tok, xmin=0.0):
+            return types.SimpleNamespace(
+                name=name, isSolid=True, isVisible=True, isLightBulbOn=True,
+                entityToken=tok, volume=0.5, area=4.0,
+                boundingBox=types.SimpleNamespace(minPoint=_mk_pt(xmin, 0, 0), maxPoint=_mk_pt(xmin + 1.0, 1.0, 1.0)),
+                material=types.SimpleNamespace(name="Steel"),
+                appearance=None, faces=ff.FakeCollection([]),
+            )
+
+        def _mk_thread(is_internal, designation, *, suppressed=False, thread_type="ISO Metric profile"):
+            return types.SimpleNamespace(
+                name=f"TH_{designation}", isSuppressed=suppressed,
+                threadInfo=types.SimpleNamespace(
+                    isInternal=is_internal, threadDesignation=designation,
+                    threadSize=designation, threadType=thread_type,
+                ),
+            )
+
+        def _mk_comp(cid, name, bodies, *, attrs=None, threads=None):
+            return types.SimpleNamespace(
+                id=cid, name=name, entityToken=f"ctok_{cid}",
+                material=types.SimpleNamespace(name="Steel"),
+                physicalProperties=types.SimpleNamespace(mass=0.05, centerOfMass=_mk_pt(0.5, 0.5, 0.5)),
+                attributes=attrs if attrs is not None else ff.FakeAttributes(),
+                constructionPlanes=ff.FakeCollection([]),
+                sketches=ff.FakeCollection([]),
+                features=types.SimpleNamespace(
+                    count=1, extrudeFeatures=ff.FakeCollection([]), combineFeatures=ff.FakeCollection([]),
+                    mirrorFeatures=ff.FakeCollection([]), loftFeatures=ff.FakeCollection([]),
+                    shellFeatures=ff.FakeCollection([]), splitBodyFeatures=ff.FakeCollection([]),
+                    threadFeatures=ff.FakeCollection(threads or []),
+                ),
+                bRepBodies=ff.FakeCollection(bodies),
+                joints=ff.FakeCollection([]), asBuiltJoints=ff.FakeCollection([]),
+            )
+
+        def _mk_occ(comp, idx, *, is_cots=False, grounded=False):
+            bb = comp.bRepBodies.item(0).boundingBox if comp.bRepBodies.count > 0 else types.SimpleNamespace(
+                minPoint=_mk_pt(0, 0, 0), maxPoint=_mk_pt(0, 0, 0)
+            )
+            return types.SimpleNamespace(
+                name=f"{comp.name}:1", fullPathName=f"{comp.name}:1", entityToken=f"otok_{idx}",
+                isLightBulbOn=True, isVisible=True, isReferencedComponent=is_cots, isGrounded=grounded,
+                assemblyContext=None, component=comp, transform2=ff.FakeMatrix3D(),
+                boundingBox=bb, bRepBodies=comp.bRepBodies, childOccurrences=ff.FakeCollection([]),
+            )
+
+        # Components exercising every branch:
+        # 1. Named standard fastener -> FLAGGED
+        c_shcs = _mk_comp("c1", "M3_SHCS_12mm", [_mk_body("Body1", "b1", 0.0)])
+        # 2. Neutral comp name, all solid body names are fasteners -> FLAGGED
+        c_body_fastener = _mk_comp("c2", "Part_A", [_mk_body("DIN912_M3x10", "b2", 5.0)])
+        # 3. Neutral comp name owning active external <= M12 ThreadFeature -> FLAGGED
+        c_ext_m4 = _mk_comp("c3", "Custom_Pin_1", [_mk_body("Body1", "b3", 10.0)], threads=[_mk_thread(False, "M4x0.7")])
+        # 4. Empty container subassembly named "Fasteners" (0 visible solid bodies) -> SKIPPED
+        c_empty = _mk_comp("c4", "Fasteners", [])
+        # 5. Structural host with external M8 thread & fastener-named body -> NOT flagged
+        c_shaft = _mk_comp("c5", "Main_Shaft", [_mk_body("M8_Bolt", "b5", 15.0)], threads=[_mk_thread(False, "M8x1.25")])
+        # 6. Neutral comp with internal M3 thread & external M16 thread & suppressed M3 thread -> NOT flagged
+        c_ok_threads = _mk_comp(
+            "c6", "Lead_Hub", [_mk_body("Body1", "b6", 20.0)],
+            threads=[
+                _mk_thread(True, "M3x0.5"),
+                _mk_thread(False, "M16x2"),
+                _mk_thread(False, "M3x0.5", suppressed=True),
+            ],
+        )
+        # 7. Tagged custom_fastener via component attribute -> WAIVED
+        c_tagged = _mk_comp(
+            "c7", "M3_SHCS_CustomTi", [_mk_body("Body1", "b7", 25.0)],
+            attrs=ff.FakeAttributes({("senior_cad", "custom_fastener"): "Custom left-hand Ti shoulder bolt"}),
+        )
+        # 8. Brief-waived non-empty string -> WAIVED; empty string -> STILL FLAGGED
+        c_brief_ok = _mk_comp("c8", "M4_Hex_Bolt", [_mk_body("Body1", "b8", 30.0)])
+        c_brief_empty = _mk_comp("c9", "M5_Hex_Nut", [_mk_body("Body1", "b9", 35.0)])
+
+        comps = [c_shcs, c_body_fastener, c_ext_m4, c_empty, c_shaft, c_ok_threads, c_tagged, c_brief_ok, c_brief_empty]
+        occs = [_mk_occ(c, i, grounded=(i == 4)) for i, c in enumerate(comps)]
+        root = types.SimpleNamespace(
+            name="Root", bRepBodies=ff.FakeCollection([]),
+            occurrences=ff.FakeCollection(occs),
+            joints=ff.FakeCollection([]), asBuiltJoints=ff.FakeCollection([]),
+            rigidGroups=ff.FakeCollection([]),
+        )
+        grp = ff.FakeTimelineGroup("Parts", [ff.FakeTimelineItem("f1")])
+        grp.isCollapsed = True
+        tl = types.SimpleNamespace(count=1, item=lambda i: grp, timelineGroups=ff.FakeCollection([grp]))
+        brief_json = json.dumps({
+            "parts": {
+                "M4_Hex_Bolt": {"process": "cnc", "material": "Steel", "custom_fastener": "Special stepped flange bolt"},
+                "M5_Hex_Nut": {"process": "cnc", "material": "Steel", "custom_fastener": "   "},
+            }
+        })
+        des = types.SimpleNamespace(
+            parentDocument=types.SimpleNamespace(name="FastenerHygieneDoc", creationId="cid-fh", dataFile=object()),
+            designType=fake_adsk.fusion.DesignTypes.ParametricDesignType,
+            rootComponent=root,
+            unitsManager=types.SimpleNamespace(defaultLengthUnits="mm"),
+            attributes=ff.FakeAttributes({("senior_cad", "design_brief"): brief_json}),
+            userParameters=ff.FakeCollection([]),
+            allComponents=ff.FakeCollection([root] + comps),
+            timeline=tl,
+            createInterferenceInput=lambda col: types.SimpleNamespace(entities=col, areCoincidentFacesIncluded=False),
+            analyzeInterference=lambda inp: ff.FakeCollection([]),
+        )
+
+        with ff.patch_adsk([audit_design], fake_adsk):
+            hyg = audit_design.audit_timeline_hygiene(des, check_global=True)
+            rep = audit_design.audit(des, detailed=True)
+
+        self.assertEqual(hyg["verdict"], "FAIL")
+        flagged_comps = {h["component"] for h in hyg["hand_modeled_fasteners"]}
+        self.assertEqual(flagged_comps, {"M3_SHCS_12mm", "Part_A", "Custom_Pin_1", "M5_Hex_Nut"})
+        self.assertEqual(rep["verdict"], "FAIL")
+        self.assertIn("hand_modeled_fasteners", {f["check_id"] for f in rep["failures"]})
+        # HARDWARE_LEAF_RE remains intact for non-fastener hardware like bearings/inserts
+        self.assertTrue(audit_design._is_hardware_leaf("608_Bearing", "Body1"))
+        self.assertTrue(audit_design._is_hardware_leaf("M3_Heat_Set_Insert", "Body1"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,7 @@ def __getattr__(name: str):
 
 _BRIEF_CACHE: dict = {}
 _DATAFILE_CACHE: Dict[Tuple[str, str], Any] = {}
+_STD_COMP_CACHE: Dict[str, List[Tuple[dict, Any]]] = {}
 _MAT_LIB_CACHE: Dict[Tuple[int, str], Any] = {}
 _CACHE_ADSK_ID: Optional[int] = None
 _LAST_FIND_EDGES_DIAG: Optional[dict] = None
@@ -187,6 +188,7 @@ def _sync_adsk_caches() -> None:
     cur_id = id(adsk)
     if _CACHE_ADSK_ID != cur_id:
         _DATAFILE_CACHE.clear()
+        _STD_COMP_CACHE.clear()
         _MAT_LIB_CACHE.clear()
         _CACHE_ADSK_ID = cur_id
 
@@ -366,6 +368,10 @@ class DFMViolationError(CADRuleError):
 
 class SequenceViolationError(CADRuleError):
     """Raised when a modeling step violates Gold-Standard timeline causality."""
+
+
+class MissingStandardFastenerError(CADRuleError):
+    """Raised when a requested standard fastener is not cached in Fusion's `Standard Components` project."""
 
 
 # Session safety, DesignBrief persistence & staging
@@ -684,10 +690,19 @@ def stage(expected_creation_id: str):
 
 
 def tag_component(comp: adsk.fusion.Component, tag_name: str, value: str = "1") -> None:
-    """Tag a component with a persistent `senior_cad` attribute (e.g., `local_cots_fallback`, `organic_seed_fallback`)."""
+    """Tag a component with a persistent `senior_cad` attribute (e.g., `local_cots_fallback`, `custom_fastener`, `organic_seed_fallback`)."""
     if not tag_name or not tag_name.strip():
         raise CADRuleError("tag_component requires a non-empty tag_name.")
     comp.attributes.add(ATTR_GROUP, tag_name.strip(), str(value))
+
+
+def _has_comp_tag(comp: Any, tag_name: str) -> bool:
+    """Return True if `comp` carries a persistent `senior_cad` attribute named `tag_name`."""
+    try:
+        attrs = getattr(comp, "attributes", None)
+        return attrs is not None and attrs.itemByName(ATTR_GROUP, tag_name) is not None
+    except Exception:
+        return False
 
 
 def _doc_immutability_fingerprint(doc: adsk.core.Document) -> tuple:
@@ -1645,6 +1660,392 @@ def insert_cots(
     return parent_comp.occurrences.addByInsert(data_file, transform or adsk.core.Matrix3D.create(), linked)
 
 
+def _iter_fusion_coll(coll):
+    if coll is None:
+        return
+    if hasattr(coll, "count") and hasattr(coll, "item"):
+        for i in range(int(coll.count)):
+            yield coll.item(i)
+    else:
+        for item in coll:
+            yield item
+
+
+def _find_standard_components_project(data):
+    """Locate Fusion's `Standard Components` project (case-insensitive) without mutating document state."""
+    if data is None:
+        return None
+    projects = getattr(data, "dataProjects", None)
+    if projects is None:
+        return None
+    for proj in _iter_fusion_coll(projects):
+        if str(getattr(proj, "name", "") or "").strip().lower() == "standard components":
+            return proj
+    return None
+
+
+def _scan_standard_components_cache(*, refresh: bool = False) -> List[Tuple[dict, Any]]:
+    """BFS-scan Fusion's `Standard Components` project with module cache and stale-proxy eviction."""
+    _sync_adsk_caches()
+    app = adsk.core.Application.get()
+    data = getattr(app, "data", None)
+    proj = _find_standard_components_project(data)
+    if proj is None:
+        return []
+    proj_id = str(getattr(proj, "id", None) or getattr(proj, "name", None) or "standard_components")
+    if not refresh and proj_id in _STD_COMP_CACHE:
+        cached = _STD_COMP_CACHE[proj_id]
+        if cached:
+            stale = False
+            for _meta, df in cached:
+                try:
+                    if not getattr(df, "id", None):
+                        stale = True
+                        break
+                except Exception:
+                    stale = True
+                    break
+            if not stale:
+                return cached
+        _STD_COMP_CACHE.pop(proj_id, None)
+
+    entries: List[Tuple[dict, Any]] = []
+    root_fld = getattr(proj, "rootFolder", None)
+    if root_fld is not None:
+        q: List[Tuple[Any, str]] = [(root_fld, "")]
+        qi = 0
+        while qi < len(q):
+            fld, rel_path = q[qi]
+            qi += 1
+            try:
+                for df in _iter_fusion_coll(getattr(fld, "dataFiles", None)):
+                    name = str(getattr(df, "name", "") or "")
+                    fid = str(getattr(df, "id", None) or "")
+                    ver = getattr(df, "versionNumber", None)
+                    if ver is None:
+                        ver = getattr(df, "version", None)
+                    meta = {
+                        "name": name,
+                        "data_file_id": fid,
+                        "folder": rel_path,
+                        "version": ver,
+                    }
+                    entries.append((meta, df))
+                    if fid:
+                        _DATAFILE_CACHE[(proj_id, fid)] = df
+                    if name:
+                        _DATAFILE_CACHE[(proj_id, name)] = df
+                for sub in _iter_fusion_coll(getattr(fld, "dataFolders", None)):
+                    sname = str(getattr(sub, "name", "") or "")
+                    spath = f"{rel_path}/{sname}" if rel_path else sname
+                    q.append((sub, spath))
+            except Exception:
+                continue
+    entries.sort(key=lambda pair: (pair[0]["name"].lower(), pair[0]["data_file_id"]))
+    _STD_COMP_CACHE[proj_id] = entries
+    return entries
+
+
+_FASTENER_KIND_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "shcs": ("shcs", "socket head", "din 912", "din912", "iso 4762", "iso4762"),
+    "bhcs": ("bhcs", "button head", "iso 7380", "iso7380", "din 7380", "din7380"),
+    "fhcs": ("fhcs", "flat head", "countersunk", "din 7991", "din7991", "iso 10642", "iso10642"),
+    "nyloc": ("nyloc", "lock nut", "prevailing torque", "din 985", "din985"),
+}
+
+
+def _std_token_matches(hay: str, std_str: str) -> bool:
+    s = str(std_str or "").strip()
+    if not s:
+        return True
+    pat = re.sub(r"([A-Za-z])(\d)", r"\1 \2", s)
+    parts = [re.escape(p) for p in re.split(r"[\s_-]+", pat) if p]
+    if not parts:
+        return True
+    rx = r"(?<![A-Za-z0-9])" + r"[\s_-]*".join(parts) + r"(?![0-9])"
+    return bool(re.search(rx, hay, re.IGNORECASE))
+
+
+def _size_token_matches(hay: str, size_str: str) -> bool:
+    s = str(size_str or "").strip().replace("×", "x").replace("X", "x")
+    if not s:
+        return True
+    m_mp = re.match(r"^m(\d+(?:\.\d+)?)\s*x\s*(\d+(?:\.\d+)?)$", s, re.IGNORECASE)
+    if m_mp:
+        d, p = re.escape(m_mp.group(1)), re.escape(m_mp.group(2))
+        return bool(re.search(rf"(?<![A-Za-z0-9])m{d}\s*[x×]\s*{p}(?![0-9.])", hay, re.IGNORECASE))
+    m_m = re.match(r"^m(\d+(?:\.\d+)?)$", s, re.IGNORECASE)
+    if m_m:
+        d = re.escape(m_m.group(1))
+        if re.search(rf"(?<![A-Za-z0-9])m{d}(?![0-9.])", hay, re.IGNORECASE):
+            return True
+        if re.search(r"(?:washer|din[\s_-]*12[57]|iso[\s_-]*7089)", hay, re.IGNORECASE):
+            return bool(re.search(rf"[-–]\s*[A-Za-z]?\s*{d}(?:\.0+)?(?![0-9.])", hay, re.IGNORECASE))
+        return False
+    rx = r"(?<![A-Za-z0-9])" + r"\s*".join(re.escape(p) for p in s.split()) + r"(?![0-9.])"
+    return bool(re.search(rx, hay, re.IGNORECASE))
+
+
+def _length_mm_matches(name: str, length_mm: float) -> bool:
+    target = float(length_mm)
+    xs = re.findall(r"(?:^|[\s\d])(?:x|×)\s*(\d+(?:\.\d+)?)(?:\s*mm)?(?![0-9.])", name, re.IGNORECASE)
+    if not xs:
+        return False
+    # Fusion formats metric fasteners as "M3 x 0.5 x 6" (pitch then length) or "M3x12" (length).
+    val = float(xs[-1])
+    if len(xs) == 1 and val < 2.0 and target >= 2.0:
+        return False
+    return abs(val - target) <= 1e-3
+
+
+def _kind_token_matches(hay: str, kind_str: str) -> bool:
+    k = str(kind_str or "").strip().lower()
+    if not k:
+        return True
+    aliases = _FASTENER_KIND_ALIASES.get(k)
+    if aliases:
+        return any(a in hay.lower() for a in aliases)
+    return all(w in hay.lower() for w in re.split(r"[\s_-]+", k) if w)
+
+
+def _match_standard_fastener_entry(
+    meta: dict,
+    *,
+    query: Optional[str] = None,
+    standard: Optional[str] = None,
+    size: Optional[str] = None,
+    length_mm: Optional[float] = None,
+    kind: Optional[str] = None,
+) -> bool:
+    name = str(meta.get("name") or "")
+    hay = f"{name} {meta.get('folder') or ''}"
+    if standard and not _std_token_matches(hay, standard):
+        return False
+    if size and not _size_token_matches(hay, size):
+        return False
+    if length_mm is not None and not _length_mm_matches(name, float(length_mm)):
+        return False
+    if kind and not _kind_token_matches(hay, kind):
+        return False
+    if query:
+        q = str(query).strip()
+        # Extract metric "M3 x 0.5 x 6" or "M3x12" shorthand before general token matching
+        def _extract_metric(m):
+            q_size = m.group(1)
+            v1 = m.group(2)
+            v2 = m.group(3)
+            extracted_specs.append((q_size, v1, v2))
+            return " "
+
+        extracted_specs: List[Tuple[str, str, Optional[str]]] = []
+        rem = re.sub(
+            r"(?<![A-Za-z0-9])(M\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)(?:\s*[x×]\s*(\d+(?:\.\d+)?))?(?:\s*mm)?(?![0-9.])",
+            _extract_metric,
+            q,
+            flags=re.IGNORECASE,
+        )
+        for q_size, v1, v2 in extracted_specs:
+            if not _size_token_matches(hay, q_size):
+                return False
+            if v2 is not None:
+                if not _size_token_matches(hay, f"{q_size}x{v1}") or not _length_mm_matches(name, float(v2)):
+                    return False
+            else:
+                fv1 = float(v1)
+                if fv1 >= 2.0:
+                    if not _length_mm_matches(name, fv1):
+                        return False
+                elif not _size_token_matches(hay, f"{q_size}x{v1}"):
+                    return False
+        for tok in re.split(r"[\s,;]+", rem):
+            tok = tok.strip("-–")
+            if not tok or tok.lower() in ("x", "×"):
+                continue
+            tlow = tok.lower()
+            if tlow in _FASTENER_KIND_ALIASES:
+                if not _kind_token_matches(hay, tlow):
+                    return False
+            elif re.match(r"^(?:din|iso|asme)\d", tlow):
+                if not _std_token_matches(hay, tok):
+                    return False
+            elif re.match(r"^m\d+(?:\.\d+)?$", tlow):
+                if not _size_token_matches(hay, tok):
+                    return False
+            elif re.match(r"^\d+(?:\.\d+)?$", tok):
+                if not re.search(rf"(?<![A-Za-z0-9.]){re.escape(tok)}(?![0-9.])", hay):
+                    return False
+            elif tlow not in hay.lower():
+                return False
+    return True
+
+
+def find_standard_fasteners(
+    query: Optional[str] = None,
+    *,
+    standard: Optional[str] = None,
+    size: Optional[str] = None,
+    length_mm: Optional[float] = None,
+    kind: Optional[str] = None,
+    refresh: bool = False,
+) -> List[dict]:
+    """Read-only search over Fusion's `Standard Components` project cache (safe in `readOnly: true` and unsaved docs)."""
+    entries = _scan_standard_components_cache(refresh=refresh)
+    out: List[dict] = []
+    for meta, _df in entries:
+        if _match_standard_fastener_entry(
+            meta,
+            query=query,
+            standard=standard,
+            size=size,
+            length_mm=length_mm,
+            kind=kind,
+        ):
+            out.append(dict(meta))
+    return out
+
+
+def _closest_standard_fasteners(
+    entries: Sequence[Tuple[dict, Any]],
+    *,
+    query: Optional[str] = None,
+    standard: Optional[str] = None,
+    size: Optional[str] = None,
+    kind: Optional[str] = None,
+    limit: int = 6,
+) -> List[str]:
+    if not entries:
+        return []
+    q_str = " ".join(str(x) for x in (query, standard, size, kind) if x).strip().lower()
+    q_toks = [t for t in re.split(r"[\s,;_-]+", q_str) if len(t) >= 2]
+    scored = []
+    for meta, _df in entries:
+        nm = meta["name"]
+        hay = f"{nm} {meta.get('folder') or ''}"
+        score = 0.0
+        if size and _size_token_matches(hay, size):
+            score += 3.0
+        if standard and _std_token_matches(hay, standard):
+            score += 2.5
+        if kind and _kind_token_matches(hay, kind):
+            score += 2.0
+        nlow = nm.lower()
+        score += sum(0.8 for t in q_toks if t in nlow)
+        if q_str:
+            score += difflib.SequenceMatcher(None, q_str, nlow).ratio()
+        scored.append((-score, nm))
+    scored.sort()
+    return [nm for _, nm in scored[:limit]]
+
+
+def insert_standard_fastener(
+    parent_comp: adsk.fusion.Component,
+    spec_or_query: Optional[Any] = None,
+    transform: Optional[Any] = None,
+    *,
+    standard: Optional[str] = None,
+    size: Optional[str] = None,
+    length_mm: Optional[float] = None,
+    kind: Optional[str] = None,
+    data_file_id: Optional[str] = None,
+) -> adsk.fusion.Occurrence:
+    """Insert a linked fastener from Fusion's `Standard Components` project via `addByInsert(..., True)` (never `addExistingComponent`)."""
+    doc = parent_comp.parentDesign.parentDocument
+    if not document_is_saved(doc):
+        raise SequenceViolationError(
+            "insert_standard_fastener() requires the active document to be saved to a Fusion project first "
+            "(linked Standard Components inserts cannot fall back to linked=False or hand-modeling). "
+            "Ask the user for 1-time save permission first."
+        )
+
+    query: Optional[str] = None
+    if isinstance(spec_or_query, dict):
+        query = spec_or_query.get("query")
+        standard = standard if standard is not None else spec_or_query.get("standard")
+        size = size if size is not None else spec_or_query.get("size")
+        length_mm = length_mm if length_mm is not None else spec_or_query.get("length_mm")
+        kind = kind if kind is not None else spec_or_query.get("kind")
+        data_file_id = data_file_id if data_file_id is not None else spec_or_query.get("data_file_id")
+    elif spec_or_query is not None:
+        query = str(spec_or_query)
+
+    app = adsk.core.Application.get()
+    data = getattr(app, "data", None)
+
+    def _resolve_df(cur_entries):
+        if data_file_id:
+            if data is not None:
+                try:
+                    found = data.findFileById(data_file_id)
+                    if found is not None:
+                        return found
+                except Exception:
+                    pass
+            for meta, cand_df in cur_entries:
+                if meta.get("data_file_id") == data_file_id:
+                    return cand_df
+            return None
+        matched = [
+            (meta, cand_df)
+            for meta, cand_df in cur_entries
+            if _match_standard_fastener_entry(
+                meta,
+                query=query,
+                standard=standard,
+                size=size,
+                length_mm=length_mm,
+                kind=kind,
+            )
+        ]
+        if matched:
+            matched.sort(key=lambda pair: (len(pair[0]["name"]), pair[0]["name"].lower()))
+            return matched[0][1]
+        return None
+
+    entries = _scan_standard_components_cache(refresh=False)
+    df = _resolve_df(entries)
+    if df is None:
+        entries = _scan_standard_components_cache(refresh=True)
+        df = _resolve_df(entries)
+
+    if df is None:
+        spec_desc = {
+            k: v
+            for k, v in (
+                ("query", query),
+                ("standard", standard),
+                ("size", size),
+                ("length_mm", length_mm),
+                ("kind", kind),
+                ("data_file_id", data_file_id),
+            )
+            if v is not None
+        }
+        closest = _closest_standard_fasteners(entries, query=query, standard=standard, size=size, kind=kind, limit=6)
+        closest_txt = f" Closest cached matches in 'Standard Components': {closest}." if closest else " ('Standard Components' cache is currently empty.)"
+        raise MissingStandardFastenerError(
+            f"Standard fastener not found in Fusion's 'Standard Components' cache for {spec_desc}.{closest_txt} "
+            "Ask the user to choose: (1) insert this fastener once via Fusion's Insert Fastener button to cache it, "
+            "(2) pick a cached length/fastener above, or (3) approve a `custom_fastener` waiver for custom/unavailable hardware."
+        )
+
+    if transform is None:
+        mat = adsk.core.Matrix3D.create()
+    elif isinstance(transform, (list, tuple)):
+        mat = adsk.core.Matrix3D.create()
+        mat.setWithArray(_orthonormalize_rigid_4x4(transform))
+    else:
+        mat = transform
+
+    # CRITICAL FUSION API RULE: Always insert linked external components via addByInsert(..., True);
+    # NEVER call addExistingComponent on a linked external component (causes pose drift!).
+    occ = parent_comp.occurrences.addByInsert(df, mat, True)
+    if occ is None:
+        raise CADRuleError(
+            f"insert_standard_fastener() addByInsert(..., linked=True) returned None for '{getattr(df, 'name', data_file_id)}'."
+        )
+    return occ
+
+
 def _apply_hidden_child_paths(occ, hidden_child_paths: Sequence[str]) -> List[str]:
     """Replay relative `hidden_child_paths` (e.g. `['Top Gearbox:1']`) on a newly inserted occurrence."""
     hidden_applied = []
@@ -1812,6 +2213,16 @@ def rehydrate_cots_manifest(
                         q.append(fld.dataFolders.item(si))
             except Exception:
                 pass
+        if df is None and (fid or fname):
+            # Fallback to Fusion's `Standard Components` project cache for standard fasteners/hardware
+            for meta, cand in _scan_standard_components_cache(refresh=False):
+                if (fid and meta.get("data_file_id") == fid) or (fname and meta.get("name") == fname):
+                    df = cand
+                    if fid:
+                        _DATAFILE_CACHE[(proj_id, str(fid))] = cand
+                    if fname:
+                        _DATAFILE_CACHE[(proj_id, str(fname))] = cand
+                    break
         return df
 
     resolver = resolve_data_file or _default_resolve_df
@@ -2049,15 +2460,15 @@ def rehydrate_cots_manifest(
                     raise CADRuleError(
                         f"rehydrate_cots_manifest addByInsert(isReferencedComponent=True) failed for '{occ_name}' "
                         f"(data_file={df_info.get('name') or df_key!r}): {exc}. "
-                        "Verify the DataFile is in the same Fusion project as the destination document "
-                        "(cross-project linked inserts are rejected by Fusion API); if the source is a "
-                        "configured design, insert via `occurrences.addFromConfiguration(configRow, transform)`."
+                        "Verify the DataFile is accessible from the destination project or Fusion's 'Standard Components' "
+                        "library (ordinary cross-project inserts outside 'Standard Components' may be rejected by Fusion API); "
+                        "if the source is a configured design, insert via `occurrences.addFromConfiguration(configRow, transform)`."
                     ) from exc
                 if occ is None:
                     raise CADRuleError(
                         f"rehydrate_cots_manifest addByInsert(isReferencedComponent=True) returned None for '{occ_name}' "
                         f"(data_file={df_info.get('name') or df_key!r}). "
-                        "Verify the DataFile is in the same Fusion project as the destination document, "
+                        "Verify the DataFile is accessible from the destination project or 'Standard Components', "
                         "or use `occurrences.addFromConfiguration(configRow, transform)` for configured designs."
                     )
                 add_by_insert_count += 1
@@ -4419,6 +4830,19 @@ def add_thread(
     if faces_col.count == 0:
         raise CADRuleError(f"add_thread('{name or designation}') received 0 cylindrical faces.")
     size_str, desig, _ = _parse_iso_metric_designation(designation)
+    if not bool(is_internal):
+        try:
+            nom_d_mm = float(size_str)
+        except (TypeError, ValueError):
+            nom_d_mm = None
+        if nom_d_mm is not None and nom_d_mm <= 12.0 and not _has_comp_tag(comp, "custom_fastener"):
+            raise CADRuleError(
+                f"add_thread('{name or desig}') blocked external metric thread {desig} (<= M12) on component "
+                f"'{getattr(comp, 'name', '')}': standard fasteners must come from Fusion's 'Standard Components' "
+                "library via `sdk.insert_standard_fastener(...)` instead of hand-modeling. "
+                "For genuinely custom threaded parts/studs, tag the component first via "
+                "`sdk.tag_component(comp, 'custom_fastener', reason)`."
+            )
     tf = comp.features.threadFeatures
     tq = tf.threadDataQuery
     t_type = tq.defaultMetricThreadType

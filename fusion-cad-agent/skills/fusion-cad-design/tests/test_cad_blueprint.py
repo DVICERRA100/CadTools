@@ -1993,6 +1993,41 @@ class TestMode2DeduplicationIntentAndVisuals(unittest.TestCase):
             for sf in stale_files:
                 self.assertFalse(os.path.exists(sf), f"stale file should be unlinked: {sf}")
 
+    def test_validate_part_spec_blocks_hand_modeled_standard_fasteners_unless_waived(self):
+        # Standard catalog fastener spec fails strict_hygiene preflight
+        for bad_name in ("M3_SHCS_12mm", "DIN 912 M4x10", "M3_Hex_Nut", "Flat_Washer_M4"):
+            with self.subTest(bad_name=bad_name):
+                res = cb.validate_part_spec({"name": bad_name, "ops": []}, strict_hygiene=True)
+                self.assertFalse(res["ok"])
+                codes = {e["code"] for e in res["hygiene_errors"]}
+                self.assertIn("HYGIENE_HAND_MODELED_FASTENER", codes)
+
+        # Empty/whitespace waiver does NOT bypass the gate
+        res_blank = cb.validate_part_spec(
+            {"name": "M3_SHCS_12mm", "allow_custom_fastener": "   ", "ops": []},
+            strict_hygiene=True,
+        )
+        self.assertFalse(res_blank["ok"])
+        self.assertIn("HYGIENE_HAND_MODELED_FASTENER", {e["code"] for e in res_blank["hygiene_errors"]})
+
+        # Explicit non-empty waiver passes preflight
+        res_waived = cb.validate_part_spec(
+            {"name": "M3_SHCS_12mm", "allow_custom_fastener": "Custom left-hand titanium shoulder screw", "ops": []},
+            strict_hygiene=True,
+        )
+        self.assertTrue(res_waived["ok"])
+        self.assertEqual(res_waived["hygiene_errors"], [])
+
+        # strict_hygiene=False skips the hygiene check
+        res_relaxed = cb.validate_part_spec({"name": "M3_SHCS_12mm", "ops": []}, strict_hygiene=False)
+        self.assertTrue(res_relaxed["ok"])
+
+        # Structural hosts & non-fastener COTS are NOT blocked
+        for ok_name in ("M3_Nut_Trap", "Motor_Mount_Flange", "M3_Heat_Set_Insert", "Z_Lead_Screw"):
+            with self.subTest(ok_name=ok_name):
+                res_ok = cb.validate_part_spec({"name": ok_name, "ops": []}, strict_hygiene=True)
+                self.assertTrue(res_ok["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

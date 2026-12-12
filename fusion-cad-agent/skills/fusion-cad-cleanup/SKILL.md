@@ -50,7 +50,7 @@ Clean up a messy or prototype Fusion file using the right mode — **never mutat
        1. Attempt #3 fails, OR
        2. `(gate.get("convergence_hint") or {}).get("status") == "COSMETIC_RESIDUAL_ONLY"` (`vol_err <= 0.05%`, `CoM <= 0.05 mm`, `hausdorff <= 0.15 mm`), OR
        3. Two consecutive attempts improve `< 20%` (stall).
-   - **COTS, Fasteners & Joints (after custom parts):** `sdk.rehydrate_cots_manifest(...)` (`Purchased Hardware`, batched via `subassembly_filter`/`max_insertions`/`resume=True` on large manifests); `sdk.anchor_rehydrated_cots(..., group_name="Assembly Fasteners")`; ground base + `sdk.rig_joints_from_packet(..., group_name="Assembly Joints")`.
+   - **COTS, Fasteners & Joints (after custom parts):** `sdk.rehydrate_cots_manifest(...)` (`Purchased Hardware`, batched via `subassembly_filter`/`max_insertions`/`resume=True` on large manifests); upgrade Phase 0 `suspected_local_fasteners` via `sdk.insert_standard_fastener(...)` + `approved_cots_replacements`; `sdk.anchor_rehydrated_cots(..., group_name="Assembly Fasteners")`; ground base + `sdk.rig_joints_from_packet(..., group_name="Assembly Joints")`.
 4. **Phase 3 — Sign-Off + Independent Review:**
    Run `sdk.full_signoff_bundle(design, sheet_path="/tmp/cad_parity_baseline/clean_sheet.jpg", json_path="/tmp/cad_parity_baseline/signoff_bundle.json", parity_packet_path="/tmp/cad_parity_baseline/spec_packet.json", triptych_path="/tmp/cad_parity_baseline/parity_triptych.jpg", stress_deltas={...}, auto_sweep=True, ...)` → inspect `clean_sheet.jpg` + `parity_triptych.jpg` → run independent `fusion-cad-review` (`review_signoff.json`) → save if approved (`# USER_APPROVED_SAVE`).
 
@@ -61,5 +61,5 @@ Clean up a messy or prototype Fusion file using the right mode — **never mutat
 1. **Plain English:** Translate every finding into mechanical meaning — **part & feature**, **where**, **fit/print impact**, and **what each option changes** (never dump raw keys like `hausdorff_mm`, `COSMETIC_RESIDUAL_ONLY`, `ASM_INCONS_FACE`, `Bucket-1`).
 2. **Required inline images (`![caption](/abs/path.jpg)`):**
    - **Confirmation:** embed `/tmp/cad_cleanup/before_sheet.jpg` (Mode 1) or `/tmp/cad_parity_baseline/dirty_iso.png` (Mode 2).
-   - **Escalation (3-attempt cap / cosmetic / stall):** embed `gate["xor_overlay_path"]` (or `baseline_sheet.jpg` / part view) above `AskQuestion` with the plain-English `problem_faces` summary.
+   - **Escalation (3-attempt cap / cosmetic / stall):** embed `gate["xor_overlay_path"]` (or `baseline_sheet.jpg`) above `AskQuestion` with plain-English `problem_faces`.
    - **Final sign-off:** embed `clean_sheet.jpg` (both modes) + `parity_triptych.jpg` (Mode 2) with a plain-English Before → After summary.

@@ -227,6 +227,7 @@ def classify_cleanup_triage(report: dict) -> dict:
         hyg_issues = (
             len(hyg.get("coplanar_duplicate_cuts") or [])
             + len(hyg.get("extruded_fastener_holes") or [])
+            + len(hyg.get("hand_modeled_fasteners") or [])
             + len(hyg.get("duplicate_construction_planes") or [])
             + len(hyg.get("high_plane_ratio_components") or [])
             + len(hyg.get("mirror_duplicate_features") or [])

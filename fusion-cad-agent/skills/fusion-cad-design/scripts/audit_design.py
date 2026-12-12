@@ -3534,6 +3534,12 @@ def audit(
         _fail("extruded_fastener_holes", n, 0,
               f"{n} extruded circular fastener/CB hole feature(s): {sample}.",
               "Replace circular cut extrudes with native HoleFeatures (sdk.add_simple_holes / add_counterbored_holes / add_tapped_holes).")
+    if hyg.get("hand_modeled_fasteners"):
+        n = len(hyg["hand_modeled_fasteners"])
+        sample = [h["component"] for h in hyg["hand_modeled_fasteners"][:5]]
+        _fail("hand_modeled_fasteners", n, 0,
+              f"{n} hand-modeled standard fastener component(s): {sample}.",
+              "Insert standard fasteners from Fusion's 'Standard Components' library via sdk.insert_standard_fastener(...), or waive genuinely custom hardware via sdk.tag_component(comp, 'custom_fastener', reason) / brief['parts'][name]['custom_fastener'].")
     if hyg.get("duplicate_construction_planes"):
         n = len(hyg["duplicate_construction_planes"])
         _fail("duplicate_construction_planes", n, 0,

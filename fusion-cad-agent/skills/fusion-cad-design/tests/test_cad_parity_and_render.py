@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
 import os
 import struct
@@ -10,8 +11,10 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import _helpers
+import fakes_fusion as ff
 
 import _cg_render as cgr
 import cad_parity as cp
@@ -574,6 +577,168 @@ class TestCadParityGeometryEngines(unittest.TestCase):
         _, raw1, cluster1, _ = cgr.scan_rgba_diff_heatmap(zero_opaque, w, h, diff_threshold=1)
         self.assertEqual(raw1, 0)
         self.assertEqual(cluster1, 0)
+
+    def test_extract_forensic_packet_flags_suspected_local_fasteners(self):
+        fake_adsk = ff.build_fake_adsk()
+
+        def _export_smt(bodies, p):
+            with open(p, "wb") as _ef:
+                _ef.write(b"smt")
+            return True
+
+        tbm = types.SimpleNamespace(
+            copy=lambda b: types.SimpleNamespace(volume=b.volume),
+            exportToFile=_export_smt,
+        )
+        fake_adsk.fusion.TemporaryBRepManager = types.SimpleNamespace(get=lambda: tbm)
+
+        b_plate = types.SimpleNamespace(name="Body1", volume=10.0, entityToken="bt_plate")
+        b_screw = types.SimpleNamespace(name="Body1", volume=0.08, entityToken="bt_screw")
+        b_root_nut = types.SimpleNamespace(name="M3_Hex_Nut", volume=0.04, entityToken="bt_nut")
+        rec_plate = {
+            "key": "Motor_Mount:1/Body1", "component": "Motor_Mount", "body_name": "Body1",
+            "volume_mm3": 10000.0, "bbox_mm": [0, 0, 0, 50, 50, 4], "com_mm": [25, 25, 2],
+            "is_visible": True, "is_ref": False, "is_root_body": False, "material": "Aluminum 6061",
+        }
+        rec_screw = {
+            "key": "M3_SHCS_12mm:1/Body1", "component": "M3_SHCS_12mm", "body_name": "Body1",
+            "volume_mm3": 80.0, "bbox_mm": [10, 10, 0, 15.5, 15.5, 15], "com_mm": [12.75, 12.75, 7.5],
+            "is_visible": True, "is_ref": False, "is_root_body": False, "material": "Steel",
+        }
+        rec_nut = {
+            "key": "Root/M3_Hex_Nut", "component": "Root", "body_name": "M3_Hex_Nut",
+            "volume_mm3": 40.0, "bbox_mm": [10, 10, -3, 15.5, 15.5, 0], "com_mm": [12.75, 12.75, -1.5],
+            "is_visible": True, "is_ref": False, "is_root_body": True, "material": "Steel",
+        }
+
+        doc = types.SimpleNamespace(name="DirtyAssy", creationId="dirty-cid-f", dataFile=None)
+        dirty_design = types.SimpleNamespace(
+            parentDocument=doc,
+            rootComponent=types.SimpleNamespace(occurrences=ff.FakeCollection([])),
+        )
+        import audit_design as _ad_mod
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                ff.patch_adsk([cp], fake_adsk),
+                mock.patch.object(_ad_mod, "audit", return_value={
+                    "verdict": "PASS", "interferences": [], "fastener_crash_interferences": [],
+                    "unhealthy_features": [], "sliver_or_surface_bodies": [],
+                }),
+                mock.patch.object(_ad_mod, "classify_cleanup_triage", return_value={"recommended_mode": "mode2_remaster"}),
+                mock.patch.object(cp, "_collect_live_custom_and_cots", return_value=(
+                    [(b_plate, rec_plate), (b_screw, rec_screw), (b_root_nut, rec_nut)], [], [], [],
+                )),
+                mock.patch.object(cp, "_extract_thread_metadata", return_value=[]),
+                mock.patch.object(cp, "_extract_kinematic_joints", return_value=[]),
+                mock.patch.object(cp, "_extract_neighbor_clearances", return_value=[]),
+                mock.patch.object(cp, "_extract_coaxial_stacks", return_value=[]),
+                mock.patch.object(cp, "_detect_special_features", return_value=[]),
+                mock.patch.object(cp, "_extract_parts_intent_and_counts", side_effect=lambda d, parts, *a: ({p["part_id"]: {} for p in parts}, {})),
+            ):
+                summary = cp.extract_forensic_packet(dirty_design, out_dir=td, include_locked_pngs=False, up_axis=(0, 0, 1))
+
+            with open(summary["spec_packet_path"], "r", encoding="utf-8") as fh:
+                pkt = json.load(fh)
+
+        flagged = {e["component"] + "/" + e["body_name"] for e in summary["suspected_local_fasteners"]}
+        self.assertEqual(flagged, {"M3_SHCS_12mm/Body1", "Root/M3_Hex_Nut"})
+        self.assertEqual(pkt["triage"]["suspected_local_fasteners"], summary["suspected_local_fasteners"])
+        by_comp = {p["component"] + "/" + p["body_name"]: p for p in pkt["parts"]}
+        self.assertTrue(by_comp["M3_SHCS_12mm/Body1"].get("suspected_local_fastener"))
+        self.assertTrue(by_comp["Root/M3_Hex_Nut"].get("suspected_local_fastener"))
+        self.assertNotIn("suspected_local_fastener", by_comp["Motor_Mount/Body1"])
+
+    def test_verify_cad_parity_local_fastener_upgrade_requires_spatial_linked_cots_backing(self):
+        fake_adsk = ff.build_fake_adsk()
+        tbm = types.SimpleNamespace(copy=lambda b: b)
+        fake_adsk.fusion.TemporaryBRepManager = types.SimpleNamespace(get=lambda: tbm)
+        ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+
+        with tempfile.TemporaryDirectory() as td:
+            smt_path = os.path.join(td, "base.smt")
+            with open(smt_path, "wb") as fh:
+                fh.write(b"smt")
+
+            old_plate = {
+                "key": "Plate:1::Body1", "component": "Plate", "body_name": "Body1",
+                "volume_mm3": 1000.0, "area_mm2": 600.0, "smt_copy_volume_mm3": 1000.0,
+                "bbox_mm": [0, 0, 0, 10, 10, 10], "com_mm": [5, 5, 5],
+                "radius_of_gyration_mm": [3.0, 4.0, 5.0],
+                "tier1": {"face_count": 6, "edge_count": 12},
+                "material": "Aluminum 6061", "is_visible": True,
+            }
+            old_screw = {
+                "key": "M3_SHCS_10:1::Body1", "component": "M3_SHCS_10", "body_name": "Body1",
+                "volume_mm3": 80.0, "area_mm2": 140.0, "smt_copy_volume_mm3": 80.0,
+                "bbox_mm": [20, 20, 0, 25.5, 25.5, 13], "com_mm": [22.75, 22.75, 6.5],
+                "radius_of_gyration_mm": [1.5, 1.5, 3.8],
+                "tier1": {"face_count": 8, "edge_count": 16},
+                "material": "Steel", "is_visible": True,
+            }
+            packet = {
+                "meta": {"creation_id": "dirty-cid-u", "up_axis": [0, 0, 1]},
+                "smt_path": smt_path,
+                "custom_bodies": [old_plate, old_screw],
+                "hidden_orphans": [], "cots_manifest": [], "threads": [],
+                "kinematic_joints": [], "neighbor_clearances": [], "coaxial_stacks": [],
+            }
+            clean_design = types.SimpleNamespace(
+                parentDocument=types.SimpleNamespace(creationId="clean-cid-u", name="CleanDoc"),
+                rootComponent=types.SimpleNamespace(occurrences=types.SimpleNamespace(count=0)),
+            )
+            fake_cmp_pass = {
+                "status": "PASS", "parity_method": "asm_xor", "missing_vol_mm3": 0.0,
+                "extra_vol_mm3": 0.0, "sliver_noise_mm3": 0.0, "hausdorff_mm": 0.001,
+                "unwaived_defects": 0, "waived_defects": 0, "shifted_pairs": 0,
+                "defects": [], "reasons": [],
+            }
+
+            def _run_with_cots(new_cots, replacements):
+                pre = {"live_parity_tuple": ([(object(), dict(old_plate))], [], [], new_cots)}
+                with (
+                    mock.patch.object(cp, "adsk", fake_adsk),
+                    mock.patch.object(cp, "_load_smt_bodies_cached", return_value=[
+                        types.SimpleNamespace(volume=1.0),
+                        types.SimpleNamespace(volume=0.08),
+                    ]),
+                    mock.patch.object(cp, "_compare_body_group_xor", return_value=dict(fake_cmp_pass)),
+                    mock.patch.object(cp, "_extract_thread_metadata", return_value=[]),
+                    mock.patch.object(cp, "_extract_coaxial_stacks", return_value=[]),
+                    mock.patch.object(cp, "_extract_kinematic_joints", return_value=[]),
+                    mock.patch.object(cp, "compute_clean_fingerprint", return_value="fp-u"),
+                ):
+                    return cp.verify_cad_parity(
+                        clean_design, packet, precollected=pre, approved_cots_replacements=replacements,
+                    )
+
+            # 1. Spatially backed linked COTS at the same pose -> PASS + upgraded_local_fasteners recorded
+            linked_at_pose = {
+                "occurrence": "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 10:1",
+                "component": "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 10",
+                "is_linked": True, "is_visible": True,
+                "data_file": {"data_file_id": "urn:std:m3x10", "name": "DIN 912 M3x10"},
+                "bbox_mm": [20.2, 20.1, 0.0, 25.7, 25.6, 13.0],
+                "transform2_cm": ident,
+            }
+            rep_ok = _run_with_cots([linked_at_pose], [{"old": "M3_SHCS_10", "new": "urn:std:m3x10"}])
+            self.assertEqual(rep_ok["verdict"], "PASS", rep_ok.get("reasons"))
+            self.assertEqual(len(rep_ok["upgraded_local_fasteners"]), 1)
+            self.assertEqual(rep_ok["upgraded_local_fasteners"][0]["old_component"], "M3_SHCS_10")
+            self.assertEqual(rep_ok["upgraded_local_fasteners"][0]["data_file_id"], "urn:std:m3x10")
+
+            # 2. Linked COTS far away (> 5 mm) -> Layer 1 missing_body STILL FAILS
+            linked_far = dict(linked_at_pose, bbox_mm=[120, 120, 0, 125.5, 125.5, 13])
+            rep_far = _run_with_cots([linked_far], [{"old": "M3_SHCS_10", "new": "urn:std:m3x10"}])
+            self.assertEqual(rep_far["verdict"], "FAIL")
+            self.assertEqual(rep_far["upgraded_local_fasteners"], [])
+            l1_fails = rep_far["layers"]["1_brep_xor_hausdorff"]["failures"]
+            self.assertTrue(any(f.get("kind") == "missing_body" and f.get("old_key") == "M3_SHCS_10:1::Body1" for f in l1_fails))
+
+            # 3. Unlinked local COTS at the same pose -> NOT accepted as upgrade, Layer 1 STILL FAILS
+            unlinked_at_pose = dict(linked_at_pose, is_linked=False)
+            rep_unlinked = _run_with_cots([unlinked_at_pose], [{"old": "M3_SHCS_10", "new": "urn:std:m3x10"}])
+            self.assertEqual(rep_unlinked["verdict"], "FAIL")
+            self.assertEqual(rep_unlinked["upgraded_local_fasteners"], [])
 
 
 if __name__ == "__main__":

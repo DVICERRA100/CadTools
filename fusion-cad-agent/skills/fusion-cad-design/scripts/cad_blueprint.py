@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from _geom_math import v_dot as _dot3
+from _geom_math import is_standard_fastener_name, v_dot as _dot3
 
 
 def _project_pt_uv(pt_mm: Sequence[float], frame: dict) -> Tuple[float, float]:
@@ -685,6 +685,20 @@ def validate_part_spec(
     if not isinstance(spec, dict):
         errors.append({"code": "SPEC_NOT_DICT", "message": "spec must be a dict"})
         return {"ok": False, "errors": errors, "hygiene_errors": hygiene_errors, "warnings": warnings}
+
+    # 0. Hand-modeled standard fastener preflight gate
+    raw_allow_cf = spec.get("allow_custom_fastener")
+    allow_cf = bool(raw_allow_cf.strip()) if isinstance(raw_allow_cf, str) else bool(raw_allow_cf)
+    spec_name = str(spec.get("name") or "")
+    if strict_hygiene and not allow_cf and is_standard_fastener_name(spec_name):
+        hygiene_errors.append({
+            "code": "HYGIENE_HAND_MODELED_FASTENER",
+            "message": (
+                f"Part spec {spec_name!r} matches a standard catalog fastener — insert via "
+                "sdk.insert_standard_fastener(...) instead of hand-modeling, or pass "
+                "allow_custom_fastener='<reason>' for genuinely custom hardware."
+            ),
+        })
 
     # 1. Material consistency check when expected_material is known
     spec_mat = str(spec.get("material") or "").strip()

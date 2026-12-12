@@ -8,7 +8,11 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from _geom_math import is_cots_occ as _is_cots_occ
+from _geom_math import (
+    _STRUCTURAL_EXCLUSION_RE,
+    is_cots_occ as _is_cots_occ,
+    is_standard_fastener_name,
+)
 
 
 def _ad_mod():
@@ -731,6 +735,7 @@ TIMELINE_HYGIENE_LIST_KEYS = (
     "non_canonical_group_names",
     "coplanar_duplicate_cuts",
     "extruded_fastener_holes",
+    "hand_modeled_fasteners",
     "duplicate_construction_planes",
     "high_plane_ratio_components",
     "mirror_duplicate_features",
@@ -764,23 +769,31 @@ def audit_timeline_hygiene(
     inspected_comps = _collect_custom_components_recursive(root, target_set=target_set)
     dirty_feat_budget = packet.get("part_feature_counts") or {} if isinstance(packet, dict) else {}
 
-    # Read optional DesignBrief up_axis to avoid false-flagging top/bottom symmetry along vertical axis.
+    # Read optional DesignBrief up_axis and per-part waivers (preferring canonical senior_cad/design_brief).
     up_axis: Optional[str] = None
+    brief_parts: Dict[str, Any] = {}
     try:
         attrs = getattr(design, "attributes", None)
-        battr = attrs.itemByName(ATTR_GROUP, ATTR_BRIEF) if attrs is not None else None
+        battr = None
+        if attrs is not None:
+            battr = attrs.itemByName("senior_cad", "design_brief") or attrs.itemByName(ATTR_GROUP, ATTR_BRIEF)
         if battr and getattr(battr, "value", None):
             bdata = json.loads(battr.value)
-            if isinstance(bdata, dict) and bdata.get("up_axis"):
-                up_axis = str(bdata["up_axis"]).strip().upper()
+            if isinstance(bdata, dict):
+                if bdata.get("up_axis"):
+                    up_axis = str(bdata["up_axis"]).strip().upper()
+                if isinstance(bdata.get("parts"), dict):
+                    brief_parts = bdata["parts"]
     except Exception:
         up_axis = None
+        brief_parts = {}
 
     expanded_groups: List[dict] = []
     global_unhealthy: List[dict] = []
     ungrouped_items: List[dict] = []
     coplanar_duplicate_cuts: List[dict] = []
     extruded_fastener_holes: List[dict] = []
+    hand_modeled_fasteners: List[dict] = []
     duplicate_construction_planes: List[dict] = []
     high_plane_ratio_components: List[dict] = []
     mirror_duplicate_features: List[dict] = []
@@ -1263,18 +1276,80 @@ def audit_timeline_hygiene(
 
         bodies = getattr(comp, "bRepBodies", None)
         vis_solids = 0
+        vis_solid_names: List[str] = []
         if bodies is not None:
             for bi in range(bodies.count):
                 b = bodies.item(bi)
-                bname = str(getattr(b, "name", "") or "").upper()
+                raw_bname = str(getattr(b, "name", "") or "")
+                bname = raw_bname.upper()
                 if bname.startswith(_AUX_BODY_PREFIXES):
                     continue
                 if getattr(b, "isSolid", False) and getattr(b, "isVisible", True):
                     vis_solids += 1
+                    vis_solid_names.append(raw_bname)
                     # R23: Body-level appearance override check
                     app_ov = _check_body_appearance_override(b, comp)
                     if app_ov is not None:
                         body_appearance_overrides.append(app_ov)
+
+        if vis_solids >= 1 and not _has_comp_tag(comp, "custom_fastener"):
+            part_cfg = brief_parts.get(cname) or brief_parts.get(cname.split(":", 1)[0])
+            raw_cf = part_cfg.get("custom_fastener") if isinstance(part_cfg, dict) else None
+            brief_waived = isinstance(raw_cf, str) and bool(raw_cf.strip())
+            if not brief_waived:
+                cname_has_struct = bool(_STRUCTURAL_EXCLUSION_RE.search(cname))
+                name_hit = is_standard_fastener_name(cname) or (
+                    bool(vis_solid_names)
+                    and all(is_standard_fastener_name(bn) for bn in vis_solid_names)
+                    and not cname_has_struct
+                )
+                ext_threads: List[str] = []
+                if not cname_has_struct and feats is not None:
+                    tfs = getattr(feats, "threadFeatures", None)
+                    if tfs is not None and hasattr(tfs, "count") and hasattr(tfs, "item"):
+                        for ti in range(int(getattr(tfs, "count", 0) or 0)):
+                            try:
+                                tf = tfs.item(ti)
+                                if getattr(tf, "isSuppressed", False):
+                                    continue
+                                ti_info = getattr(tf, "threadInfo", None)
+                                is_int = (
+                                    getattr(ti_info, "isInternal", None)
+                                    if ti_info is not None
+                                    else getattr(tf, "isInternal", None)
+                                )
+                                if is_int is not False:
+                                    continue
+                                raw_desig = str(
+                                    (getattr(ti_info, "threadDesignation", None) if ti_info is not None else None)
+                                    or (getattr(ti_info, "threadSize", None) if ti_info is not None else None)
+                                    or getattr(tf, "designation", None)
+                                    or ""
+                                ).strip()
+                                nom_d = None
+                                m_d = re.match(r"^M(\d+(?:\.\d+)?)(?![0-9.])", raw_desig, re.IGNORECASE)
+                                if m_d:
+                                    nom_d = float(m_d.group(1))
+                                elif ti_info is not None and "metric" in str(getattr(ti_info, "threadType", "") or "").lower():
+                                    m_num = re.match(r"^(\d+(?:\.\d+)?)$", str(getattr(ti_info, "threadSize", "") or "").strip())
+                                    if m_num:
+                                        nom_d = float(m_num.group(1))
+                                if nom_d is not None and nom_d <= 12.0:
+                                    ext_threads.append(raw_desig or f"M{nom_d:g}")
+                            except Exception:
+                                continue
+                if name_hit or ext_threads:
+                    why = []
+                    if name_hit:
+                        why.append("matches standard catalog fastener naming")
+                    if ext_threads:
+                        why.append(f"owns external metric thread <= M12 ({ext_threads[:4]})")
+                    hand_modeled_fasteners.append({
+                        "component": cname,
+                        "bodies": vis_solid_names[:6],
+                        "external_threads": ext_threads[:4],
+                        "reason": "; ".join(why),
+                    })
         combines = getattr(feats, "combineFeatures", None) if feats is not None else None
         if (
             combines is not None
@@ -1347,6 +1422,9 @@ def audit_timeline_hygiene(
     if extruded_fastener_holes:
         h_sample = [h["component"] + "/" + h["feature"] for h in extruded_fastener_holes[:5]]
         reasons.append(f"{len(extruded_fastener_holes)} extruded circular fastener/CB hole feature(s) (use HoleFeature): {h_sample}")
+    if hand_modeled_fasteners:
+        hm_sample = [h["component"] for h in hand_modeled_fasteners[:5]]
+        reasons.append(f"{len(hand_modeled_fasteners)} hand-modeled standard fastener component(s) (use sdk.insert_standard_fastener()): {hm_sample}")
     if duplicate_construction_planes:
         reasons.append(f"{len(duplicate_construction_planes)} duplicate coplanar ConstructionPlane set(s): {[(d['component'], d['planes'][:3]) for d in duplicate_construction_planes[:4]]}")
     if high_plane_ratio_components:
@@ -1377,6 +1455,7 @@ def audit_timeline_hygiene(
         "non_canonical_group_names": non_canonical_group_names,
         "coplanar_duplicate_cuts": coplanar_duplicate_cuts,
         "extruded_fastener_holes": extruded_fastener_holes,
+        "hand_modeled_fasteners": hand_modeled_fasteners,
         "duplicate_construction_planes": duplicate_construction_planes,
         "high_plane_ratio_components": high_plane_ratio_components,
         "mirror_duplicate_features": mirror_duplicate_features,

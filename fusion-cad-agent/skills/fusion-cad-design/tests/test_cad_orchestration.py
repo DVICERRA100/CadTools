@@ -2953,7 +2953,8 @@ class TestSteeringAddendumFixes(unittest.TestCase):
                     resolve_data_file=lambda info: {"id": info["data_file_id"], "name": info["name"]},
                 )
         msg = str(ctx.exception)
-        self.assertIn("same Fusion project", msg)
+        self.assertIn("destination project", msg)
+        self.assertIn("Standard Components", msg)
         self.assertIn("addFromConfiguration", msg)
 
     def test_assign_material_unit_aware_density_calibration_across_units(self):
@@ -5815,6 +5816,217 @@ class TestAssemblyProxyAndBlendDiagnosis(unittest.TestCase):
                     verify=False, replace=False, isolate_viewport=False, strict_hygiene=False,
                 )
             self.assertEqual(res_miss["verdict"], "PASS")
+
+    def test_standard_fasteners_discovery_insertion_fallback_thread_guard_and_compile_tag(self):
+        fake_adsk = ff.build_fake_adsk()
+
+        def _mk_df(fid, name, version=1):
+            return types.SimpleNamespace(id=fid, name=name, versionNumber=version)
+
+        df_m3x6 = _mk_df("urn:std:m3x6", "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 6 Steel 4.6 Plain", 2)
+        df_m3x6_fine = _mk_df("urn:std:m3x6f", "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.35 x 6 Steel 4.6 Plain", 1)
+        df_m3x20 = _mk_df("urn:std:m3x20", "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 20 Steel 4.6 Plain", 1)
+        df_m4_nut = _mk_df("urn:std:m4nut", "Hexagon Nut ISO 4032 - M4 x 0.7 Steel Plain", 1)
+        df_m3_wash = _mk_df("urn:std:m3w", "Plain Washer ISO 7089 - 3 - 200 HV", 1)
+        df_asme = _mk_df("urn:std:asme", "Socket Head Cap Screw ASME B18.3 - 1/4-20 x 1.00 Steel", 1)
+
+        sub_metric = types.SimpleNamespace(
+            name="Metric",
+            dataFiles=ff.FakeCollection([df_m3x6, df_m3x6_fine, df_m3x20, df_m4_nut, df_m3_wash]),
+            dataFolders=ff.FakeCollection([]),
+        )
+        sub_imp = types.SimpleNamespace(
+            name="Imperial",
+            dataFiles=ff.FakeCollection([df_asme]),
+            dataFolders=ff.FakeCollection([]),
+        )
+        std_root = types.SimpleNamespace(
+            name="Standard Components",
+            dataFiles=ff.FakeCollection([]),
+            dataFolders=ff.FakeCollection([sub_metric, sub_imp]),
+        )
+        std_proj = types.SimpleNamespace(id="proj-std", name="standard components", rootFolder=std_root)
+        active_proj = types.SimpleNamespace(
+            id="proj-work", name="Robot Arm",
+            rootFolder=types.SimpleNamespace(name="Root", dataFiles=ff.FakeCollection([]), dataFolders=ff.FakeCollection([])),
+        )
+        by_id = {d.id: d for d in (df_m3x6, df_m3x6_fine, df_m3x20, df_m4_nut, df_m3_wash, df_asme)}
+        app = fake_adsk.core.Application.get()
+        app.activeDocument = None  # Verify read-only discovery works even on unsaved / no active doc!
+        app.data = types.SimpleNamespace(
+            dataProjects=ff.FakeCollection([active_proj, std_proj]),
+            activeProject=active_proj,
+            findFileById=lambda fid: by_id.get(fid),
+        )
+
+        with ff.patch_adsk([cad_sdk], fake_adsk):
+            # 1. find_standard_fasteners(): JSON-serializable, filters by standard, size, length_mm, kind, query
+            all_res = cad_sdk.find_standard_fasteners()
+            self.assertEqual(len(all_res), 6)
+            self.assertEqual(json.loads(json.dumps(all_res)), all_res)
+            self.assertEqual(set(all_res[0].keys()), {"name", "data_file_id", "folder", "version"})
+
+            m3x6_hits = cad_sdk.find_standard_fasteners(standard="DIN912", size="M3", length_mm=6, kind="shcs")
+            self.assertEqual({r["data_file_id"] for r in m3x6_hits}, {"urn:std:m3x6", "urn:std:m3x6f"})
+
+            # Pitch-aware query distinguishes M3 x 0.5 x 6 from M3 x 0.35 x 6
+            pitch_hits = cad_sdk.find_standard_fasteners("DIN 912 M3 x 0.5 x 6")
+            self.assertEqual([r["data_file_id"] for r in pitch_hits], ["urn:std:m3x6"])
+
+            # Nut length_mm rejection (0.7 pitch must not match length_mm=10) + washer M3 size match + imperial space-safe size
+            self.assertEqual(cad_sdk.find_standard_fasteners(standard="ISO 4032", size="M4", length_mm=10), [])
+            self.assertEqual([r["data_file_id"] for r in cad_sdk.find_standard_fasteners(standard="ISO 4032", size="M4", kind="hex nut")], ["urn:std:m4nut"])
+            self.assertEqual([r["data_file_id"] for r in cad_sdk.find_standard_fasteners(size="M3", kind="washer")], ["urn:std:m3w"])
+            self.assertEqual([r["data_file_id"] for r in cad_sdk.find_standard_fasteners(standard="ASME B18.3", size="1/4-20")], ["urn:std:asme"])
+
+            # Stale proxy eviction in _STD_COMP_CACHE
+            df_m3x20.id = ""
+            refreshed = cad_sdk.find_standard_fasteners(size="M3", length_mm=20)
+            self.assertEqual(len(refreshed), 1)
+            df_m3x20.id = "urn:std:m3x20"
+
+            # 2. insert_standard_fastener(): fails fast on unsaved doc
+            unsaved_doc = types.SimpleNamespace(dataFile=None)
+            unsaved_comp = types.SimpleNamespace(parentDesign=types.SimpleNamespace(parentDocument=unsaved_doc))
+            with self.assertRaises(cad_sdk.SequenceViolationError):
+                cad_sdk.insert_standard_fastener(unsaved_comp, standard="DIN 912", size="M3", length_mm=6)
+
+            # 3. insert_standard_fastener(): strictly calls addByInsert(..., True), NEVER addExistingComponent
+            insert_calls = []
+            class _StrictOccs(ff.FakeCollection):
+                def addByInsert(self, df, mat, linked):
+                    insert_calls.append((df, list(mat.asArray()), linked))
+                    occ = types.SimpleNamespace(name=f"{df.name}:1", transform2=mat, isReferencedComponent=bool(linked))
+                    self._items.append(occ)
+                    return occ
+                def addExistingComponent(self, *args, **kwargs):
+                    raise AssertionError("insert_standard_fastener must NEVER call addExistingComponent")
+
+            saved_doc = types.SimpleNamespace(dataFile=types.SimpleNamespace(parentProject=active_proj))
+            saved_des = types.SimpleNamespace(parentDocument=saved_doc)
+            parent_comp = types.SimpleNamespace(parentDesign=saved_des, occurrences=_StrictOccs())
+            t_mat = [1, 0, 0, 1.5, 0, 1, 0, 2.0, 0, 0, 1, 0.0, 0, 0, 0, 1]
+
+            occ1 = cad_sdk.insert_standard_fastener(parent_comp, {"standard": "DIN 912", "size": "M3", "length_mm": 20}, transform=t_mat)
+            self.assertTrue(occ1.isReferencedComponent)
+            self.assertEqual(len(insert_calls), 1)
+            self.assertIs(insert_calls[0][0], df_m3x20)
+            self.assertIs(insert_calls[0][2], True)
+            self.assertAlmostEqual(insert_calls[0][1][3], 1.5)
+
+            occ2 = cad_sdk.insert_standard_fastener(parent_comp, data_file_id="urn:std:m4nut")
+            self.assertIs(insert_calls[1][0], df_m4_nut)
+            self.assertIs(insert_calls[1][2], True)
+
+            # Auto-refresh on miss: simulate user caching M3 x 12 via Fusion's Insert Fastener button
+            df_m3x12 = _mk_df("urn:std:m3x12", "Hexagon Socket Head Cap Screw DIN 912 - M3 x 0.5 x 12 Steel 4.6 Plain", 1)
+            sub_metric.dataFiles._items.append(df_m3x12)
+            by_id[df_m3x12.id] = df_m3x12
+            occ3 = cad_sdk.insert_standard_fastener(parent_comp, standard="DIN 912", size="M3", length_mm=12)
+            self.assertIs(insert_calls[2][0], df_m3x12)
+
+            # 4. Cache miss raises MissingStandardFastenerError with closest matches & user escalation options
+            with self.assertRaises(cad_sdk.MissingStandardFastenerError) as cm_miss:
+                cad_sdk.insert_standard_fastener(parent_comp, standard="DIN 912", size="M3", length_mm=45)
+            self.assertIsInstance(cm_miss.exception, cad_sdk.CADRuleError)
+            miss_msg = str(cm_miss.exception)
+            self.assertIn("Closest cached matches", miss_msg)
+            self.assertIn("Insert Fastener", miss_msg)
+            self.assertIn("custom_fastener", miss_msg)
+
+            # 5. rehydrate_cots_manifest() falls back to Standard Components project when absent from active project
+            ident = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            rehyd_occs = _StrictOccs()
+            rehyd_parent = types.SimpleNamespace(parentDesign=saved_des, occurrences=rehyd_occs)
+            rehyd_res = cad_sdk.rehydrate_cots_manifest(
+                rehyd_parent,
+                [{
+                    "occurrence": "M3_Screw:1",
+                    "component": df_m3x6.name,
+                    "is_linked": True,
+                    "is_visible": True,
+                    "data_file": {"data_file_id": "urn:std:m3x6", "name": df_m3x6.name},
+                    "transform2_cm": ident,
+                }],
+                deduplicate=False,
+            )
+            self.assertEqual(rehyd_res["inserted_count"], 1)
+            self.assertEqual(len(rehyd_res["inserted"]), 1)
+            self.assertTrue(rehyd_res["completed"])
+
+            # 6. add_thread() external metric <= M12 guard + exemptions (>M12, internal, custom_fastener tag)
+            def _mk_thread_comp(cname):
+                added = []
+                def _create_info(is_int, t_type, desig, t_cls):
+                    return types.SimpleNamespace(isInternal=is_int, threadType=t_type, threadDesignation=desig, threadClass=t_cls)
+                def _create_inp(faces, info):
+                    return types.SimpleNamespace(faces=faces, threadInfo=info, isFullLength=False, isModeled=False)
+                def _add(inp):
+                    feat = types.SimpleNamespace(name="TH", healthState=0, timelineObject=types.SimpleNamespace(healthState=0), threadInfo=inp.threadInfo)
+                    added.append(feat)
+                    return feat
+                tf = types.SimpleNamespace(
+                    threadDataQuery=types.SimpleNamespace(defaultMetricThreadType="ISO Metric profile"),
+                    createThreadInfo=_create_info, createInput=_create_inp, add=_add,
+                )
+                return types.SimpleNamespace(
+                    name=cname,
+                    attributes=ff.FakeAttributes(),
+                    features=types.SimpleNamespace(threadFeatures=tf),
+                ), added
+
+            c_untagged, added_u = _mk_thread_comp("Pin_A")
+            cyl = types.SimpleNamespace(name="CylFace")
+            for bad_d in ("M1.6x0.35", "M3", "M6x1.0", "M12x1.75"):
+                with self.subTest(blocked_thread=bad_d):
+                    with self.assertRaises(cad_sdk.CADRuleError) as cm_th:
+                        cad_sdk.add_thread(c_untagged, [cyl], bad_d, is_internal=False)
+                    self.assertIn("insert_standard_fastener", str(cm_th.exception))
+                    self.assertIn("custom_fastener", str(cm_th.exception))
+            self.assertEqual(len(added_u), 0)
+
+            # Internal <= M12 and external > M12 are allowed untouched
+            cad_sdk.add_thread(c_untagged, [cyl], "M3x0.5", is_internal=True)
+            cad_sdk.add_thread(c_untagged, [cyl], "M14x2.0", is_internal=False)
+            self.assertEqual(len(added_u), 2)
+
+            # Tagged with custom_fastener allows external <= M12
+            cad_sdk.tag_component(c_untagged, "custom_fastener", "Custom titanium captive stud")
+            cad_sdk.add_thread(c_untagged, [cyl], "M4x0.7", is_internal=False)
+            self.assertEqual(len(added_u), 3)
+
+        # 7. compile_part() auto-tags component with custom_fastener when allow_custom_fastener is non-empty
+        tl = ff.FakeTimeline([])
+        des_cp = types.SimpleNamespace(timeline=tl, userParameters=ff.FakeCollection([]), rootComponent=None)
+        root_cp = types.SimpleNamespace(parentDesign=des_cp, occurrences=ff.FakeCollection([]))
+        des_cp.rootComponent = root_cp
+        created_comp = types.SimpleNamespace(
+            name="M3_SHCS_Custom",
+            attributes=ff.FakeAttributes(),
+            bRepBodies=ff.FakeCollection([]),
+            sketches=ff.FakeCollection([]),
+            features=ff.FakeCollection([]),
+            xYConstructionPlane=types.SimpleNamespace(name="XY"),
+        )
+        saw_tag_during_op = []
+        with ff.patch_adsk([cad_sdk, cc], fake_adsk), \
+             mock.patch.object(cad_sdk, "create_component", return_value=types.SimpleNamespace(name="M3_SHCS_Custom:1", component=created_comp, isLightBulbOn=True)), \
+             mock.patch.object(cad_sdk, "safe_group_timeline", return_value=None):
+            res_cf = cc.compile_part(
+                root_cp,
+                {
+                    "name": "M3_SHCS_Custom",
+                    "allow_custom_fastener": "Custom left-hand shoulder screw",
+                    "ops": [{"name": "CheckTag", "fn": lambda c, x: saw_tag_during_op.append(cad_sdk._has_comp_tag(c, "custom_fastener"))}],
+                },
+                verify=False, replace=False, isolate_viewport=False, strict_hygiene=True,
+            )
+        self.assertEqual(res_cf["verdict"], "PASS", res_cf)
+        self.assertEqual(saw_tag_during_op, [True])
+        self.assertEqual(
+            created_comp.attributes.itemByName("senior_cad", "custom_fastener").value,
+            "Custom left-hand shoulder screw",
+        )
 
 
 if __name__ == "__main__":

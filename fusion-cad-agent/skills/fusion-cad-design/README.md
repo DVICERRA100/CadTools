@@ -37,7 +37,7 @@ flowchart LR
 
 | Gate | When It Runs | What It Stops Automatically |
 |---|---|---|
-| **1. Pre-Flight Check** | Before touching Fusion | Direct-modeling shortcuts (`BaseFeature`, `Delete Face`, `Offset Faces`, `Move` snapshots), raw face-ID names (`_F71`), micro-fillet hacks (`< 0.05 mm`), and unsafe chamfers that hang Fusion. |
+| **1. Pre-Flight Check** | Before touching Fusion | Direct-modeling shortcuts (`BaseFeature`, `Delete Face`, `Offset Faces`, `Move` snapshots), hand-modeled standard fasteners (`HYGIENE_HAND_MODELED_FASTENER`), raw face-ID names (`_F71`), micro-fillet hacks (`< 0.05 mm`), and unsafe chamfers that hang Fusion. |
 | **2. Build Guardrails** | During modeling | Endless retry loops (hard cap: **3 refinement rounds/part**), double-queued commands after a Fusion timeout, and any accidental edit to the original "Dirty" file. |
 | **3. Live CAD Audit** | After assembly build | Collisions inside sub-assemblies, dead or mis-wired parameters, wrong material densities, missing joints, and geometry drift across **7 parity layers**. |
 | **4. Independent Sign-Off** | Before saving / finishing | Saving a failing design or claiming `PASS` without a fresh, independent read-only review. |
@@ -83,6 +83,7 @@ flowchart LR
 - **Live ±5% Parameter Stress Test:** Every user parameter is varied **one at a time** to verify clean rebuilds and real geometric movement. Dead knobs or parameters cutting open air fail automatically.
 - **Semantic Role Check:** A fillet parameter cannot silently drive a plate thickness, and a wall-thickness parameter cannot drive a chamfer.
 - **No Hidden Sub-Assembly Crashes:** Interference detection unwraps organizational sub-assemblies so custom↔custom, custom↔hardware, and hardware↔hardware collisions are always caught.
+- **Native Linked Fasteners Only:** Standard screws, bolts, nuts, and washers are discovered and inserted directly from Fusion's hub `Standard Components` library (`find_standard_fasteners()` / `insert_standard_fastener()`). Hand-modeled catalog fasteners and unwaived external `≤ M12` threads fail pre-flight, `add_thread()`, and live hygiene audits unless explicitly waived (`custom_fastener`).
 
 ---
 
@@ -163,7 +164,7 @@ flowchart LR
 - **Shared Engine (`fusion-cad-design/scripts/`):**
   - Core facades and helpers: `cad_sdk.py` (`_sdk_signoff.py`, `_sdk_blends.py`), `audit_design.py` (`_audit_hygiene.py`, `_audit_report.py`), `cad_parity.py` (`_parity_math.py`, `_parity_triptych.py`), `shape2d.py` (`_shape2d_geom.py`), `cad_compiler.py`, `cad_blueprint.py`, `cad_edit.py`, `cad_cleanup.py`, `_geom_math.py`, `_cg_render.py`, `_part_visuals.py`.
   - Telemetry & guard tooling: `mcp_failure_report.py`, `retry_state.py`, `fusion_api_index.py`.
-- **Run full offline self-test (326 unit tests, ~8.5 seconds, zero warnings, no Fusion needed):**
+- **Run full offline self-test (332 unit tests, ~8.5 seconds, zero warnings, no Fusion needed):**
   ```bash
   python3 -W error -m unittest discover -s ~/.cursor/skills/fusion-cad-design/tests -p "test_*.py" -v
   ```

@@ -18,9 +18,11 @@ from cad_blueprint import (
     join_part_interfaces as _join_part_interfaces,
 )
 from _geom_math import (
+    bboxes_overlap as _bboxes_overlap,
     compute_clean_fingerprint_from_records as _compute_clean_fingerprint_from_records,
     is_cots_occ as _is_cots_occ,
     is_ref_or_placeholder as _is_ref_or_placeholder,
+    is_standard_fastener_name as _is_standard_fastener_name,
     iter_timeline_leaves as _iter_timeline_leaves,
     matrix_pose_delta as _matrix_delta,
     restore_ui_glyphs as _restore_ui_glyphs,
@@ -1613,7 +1615,7 @@ def _build_parts_index(live_pairs: Sequence[tuple], smt_manifest: List[dict], ou
             pid, n = f"{base}_{n}", n + 1
         used_ids.add(pid)
         pdir, s_idxs = os.path.join(out_dir, "parts", pid), [m[0] for m in members]
-        parts_index.append({
+        part_entry = {
             "part_id": pid, "component": cname, "body_name": bname, "canonical_smt_index": c_idx,
             "smt_indices": s_idxs, "instance_count": len(s_idxs),
             "is_visible": any(m[2].get("is_visible", True) for m in members),
@@ -1621,7 +1623,10 @@ def _build_parts_index(live_pairs: Sequence[tuple], smt_manifest: List[dict], ou
             "is_trivial_axisymmetric": is_trivial_axisymmetric(crec),
             "part_dir": pdir, "intent_path": os.path.join(pdir, "intent.json"),
             "volume_mm3": crec["volume_mm3"], "bbox_mm": crec["bbox_mm"], "material": crec.get("material"),
-        })
+        }
+        if _is_standard_fastener_name(cname) or _is_standard_fastener_name(bname):
+            part_entry["suspected_local_fastener"] = True
+        parts_index.append(part_entry)
         for _i, body, rec in members:
             rec["part_id"] = pid
             for tok in (_safe_tok(body), _safe_tok(_safe_attr(body, "nativeObject"))):
@@ -1821,6 +1826,18 @@ def extract_forensic_packet(
         smt_manifest.append(rec_copy)
 
     parts_index, btok_map, cbody_map, ctok_map, cname_map = _build_parts_index(live_pairs, smt_manifest, out_dir)
+    suspected_local_fasteners = [
+        {
+            "part_id": p["part_id"],
+            "component": p["component"],
+            "body_name": p["body_name"],
+            "instance_count": p["instance_count"],
+        }
+        for p in parts_index
+        if p.get("suspected_local_fastener")
+    ]
+    triage = dict(triage or {})
+    triage["suspected_local_fasteners"] = suspected_local_fasteners
     part_intents, part_feature_counts = _extract_parts_intent_and_counts(
         design, parts_index, btok_map, cbody_map, ctok_map, cname_map
     )
@@ -1894,6 +1911,7 @@ def extract_forensic_packet(
             "coaxial_stacks": len(coaxial_stacks), "dirty_tiles": len(dirty_tiles),
         },
         "dirty_ui_glyphs": dirty_glyphs, "special_features": special_features,
+        "suspected_local_fasteners": suspected_local_fasteners,
         "bucket1_summary": {k: len(v) for k, v in packet["bucket1_hard_bugs"].items()},
         "bucket2_dfm_count": len(packet["bucket2_dfm_advisories"]), "dirty_tiles": dirty_tiles,
     }
@@ -2744,13 +2762,128 @@ def verify_cad_parity(
     # Spatial matching Old <-> New (now using t_global-transformed old_recs bboxes!)
     groups, unmatched_old, unmatched_new = _match_old_to_new_bodies(old_recs, new_recs)
 
+    # Pre-match Layer 2 COTS pairs & parse approved_cots_replacements before Layer 1 so upgraded local fasteners
+    # can be spatially verified against linked COTS entries at the exact same pose!
+    old_cots = [c for c in packet.get("cots_manifest", []) if c.get("is_visible", True)]
+    vis_new_cots = [c for c in new_cots if c.get("is_visible", True)]
+    cots_cands = []
+    for i, oc in enumerate(old_cots):
+        oc_mat = _matmul4(t_global, oc["transform2_cm"]) if has_t_global else oc["transform2_cm"]
+        oc_id = (oc.get("data_file") or {}).get("data_file_id")
+        for j, nc in enumerate(vis_new_cots):
+            nc_id = (nc.get("data_file") or {}).get("data_file_id")
+            same_id = bool(oc_id and nc_id and oc_id == nc_id)
+            same_name = oc["component"].lower() == nc["component"].lower()
+            if not (same_id or same_name):
+                continue
+            t_mm, r_deg = _matrix_delta(oc_mat, nc["transform2_cm"])
+            urn_mismatch = bool(oc_id and nc_id and oc_id != nc_id)
+            cots_cands.append((urn_mismatch, t_mm, r_deg, i, j))
+    cots_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    used_oc, used_nc = set(), set()
+    cots_matched_pairs = []
+    for urn_mismatch, t_mm, r_deg, i, j in cots_cands:
+        if i in used_oc or j in used_nc:
+            continue
+        used_oc.add(i)
+        used_nc.add(j)
+        cots_matched_pairs.append((urn_mismatch, t_mm, r_deg, i, j))
+
+    dropped_cots_set = {str(x).strip().lower() for x in (approved_dropped_cots or []) if str(x).strip()}
+    repl_old_set = set()
+    repl_new_set = set()
+    if isinstance(approved_cots_replacements, dict):
+        for k, v in approved_cots_replacements.items():
+            if str(k).strip():
+                repl_old_set.add(str(k).strip().lower())
+            if str(v).strip():
+                repl_new_set.add(str(v).strip().lower())
+    elif approved_cots_replacements:
+        for item in approved_cots_replacements:
+            if isinstance(item, dict):
+                for fk in ("old", "old_component", "old_occurrence", "from"):
+                    if item.get(fk):
+                        repl_old_set.add(str(item[fk]).strip().lower())
+                for tk in ("new", "new_component", "new_occurrence", "to"):
+                    if item.get(tk):
+                        repl_new_set.add(str(item[tk]).strip().lower())
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                repl_old_set.add(str(item[0]).strip().lower())
+                repl_new_set.add(str(item[1]).strip().lower())
+            elif str(item).strip():
+                tok = str(item).strip().lower()
+                repl_old_set.add(tok)
+                repl_new_set.add(tok)
+
+    def _cots_matches(entry: dict, name_set: set) -> bool:
+        if not name_set:
+            return False
+        for key in ("component", "occurrence"):
+            val = str(entry.get(key) or "").strip().lower()
+            if val and val in name_set:
+                return True
+        df_id = str((entry.get("data_file") or {}).get("data_file_id") or "").strip().lower()
+        return bool(df_id and df_id in name_set)
+
+    def _custom_matches_repl(entry: dict, name_set: set) -> bool:
+        if not name_set:
+            return False
+        for key in ("key", "component", "body_name", "part_id", "full_path"):
+            val = str(entry.get(key) or "").strip().lower()
+            if not val:
+                continue
+            if val in name_set:
+                return True
+            base = val.split(":", 1)[0].strip()
+            if base and base in name_set:
+                return True
+        return False
+
     # Layer 1: Exact B-Rep Tier 0/1/2/3 Parity
     layer1_results = []
     all_defects = []
     layer1_failures = []
+    upgraded_local_fasteners = []
+    used_upgrade_nc = set()
 
     for u in unmatched_old:
-        u_ctr = u.get("com_mm") or [0.5 * (u["bbox_mm"][0] + u["bbox_mm"][3]), 0.5 * (u["bbox_mm"][1] + u["bbox_mm"][4]), 0.5 * (u["bbox_mm"][2] + u["bbox_mm"][5])]
+        u_bb = u.get("bbox_mm")
+        u_ctr = u.get("com_mm") or [0.5 * (u_bb[0] + u_bb[3]), 0.5 * (u_bb[1] + u_bb[4]), 0.5 * (u_bb[2] + u_bb[5])]
+        if _custom_matches_repl(u, repl_old_set):
+            best_match = None
+            for j, nc in enumerate(vis_new_cots):
+                if j in used_nc or j in used_upgrade_nc or not nc.get("is_linked"):
+                    continue
+                nc_bb = nc.get("bbox_mm")
+                spatially_backed = False
+                cdist = None
+                if isinstance(nc_bb, (list, tuple)) and len(nc_bb) >= 6:
+                    nc_ctr = [0.5 * (nc_bb[0] + nc_bb[3]), 0.5 * (nc_bb[1] + nc_bb[4]), 0.5 * (nc_bb[2] + nc_bb[5])]
+                    cdist = math.sqrt(sum((nc_ctr[k] - u_ctr[k]) ** 2 for k in range(3)))
+                    ov = bool(isinstance(u_bb, (list, tuple)) and len(u_bb) >= 6 and _bboxes_overlap(u_bb, nc_bb, pad=5.0))
+                    spatially_backed = ov or (cdist <= 5.0)
+                else:
+                    tmat = nc.get("transform2_cm")
+                    if isinstance(tmat, (list, tuple)) and len(tmat) == 16:
+                        nc_ctr = [float(tmat[3]) * 10.0, float(tmat[7]) * 10.0, float(tmat[11]) * 10.0]
+                        cdist = math.sqrt(sum((nc_ctr[k] - u_ctr[k]) ** 2 for k in range(3)))
+                        spatially_backed = cdist <= 5.0
+                if spatially_backed:
+                    rank = (0 if _cots_matches(nc, repl_new_set) else 1, cdist if cdist is not None else 1e9)
+                    if best_match is None or rank < best_match[0]:
+                        best_match = (rank, j, nc, cdist)
+            if best_match is not None:
+                _, j_hit, nc_hit, cdist_hit = best_match
+                used_upgrade_nc.add(j_hit)
+                upgraded_local_fasteners.append({
+                    "old_key": u["key"],
+                    "old_component": u.get("component"),
+                    "new_occurrence": nc_hit.get("occurrence"),
+                    "new_component": nc_hit.get("component"),
+                    "data_file_id": (nc_hit.get("data_file") or {}).get("data_file_id"),
+                    "center_dist_mm": round(cdist_hit, 3) if cdist_hit is not None else None,
+                })
+                continue
         if not is_defect_waived(u_ctr, waived_regions):
             layer1_failures.append({"kind": "missing_body", "old_key": u["key"], "volume_mm3": u["volume_mm3"]})
     for u in unmatched_new:
@@ -2911,66 +3044,8 @@ def verify_cad_parity(
             pass
 
     # Layer 2: COTS Linkage, URN & 4x4 Pose Parity (globally sorted assignment, t_global aware!)
-    old_cots = [c for c in packet.get("cots_manifest", []) if c.get("is_visible", True)]
-    vis_new_cots = [c for c in new_cots if c.get("is_visible", True)]
     cots_issues = []
-    cots_cands = []
-    for i, oc in enumerate(old_cots):
-        oc_mat = _matmul4(t_global, oc["transform2_cm"]) if has_t_global else oc["transform2_cm"]
-        oc_id = (oc.get("data_file") or {}).get("data_file_id")
-        for j, nc in enumerate(vis_new_cots):
-            nc_id = (nc.get("data_file") or {}).get("data_file_id")
-            same_id = bool(oc_id and nc_id and oc_id == nc_id)
-            same_name = oc["component"].lower() == nc["component"].lower()
-            if not (same_id or same_name):
-                continue
-            t_mm, r_deg = _matrix_delta(oc_mat, nc["transform2_cm"])
-            urn_mismatch = bool(oc_id and nc_id and oc_id != nc_id)
-            cots_cands.append((urn_mismatch, t_mm, r_deg, i, j))
-    cots_cands.sort(key=lambda x: (x[0], x[1], x[2]))
-    used_oc, used_nc = set(), set()
-    # Filter Layer 2 COTS issues against explicit user-approved drops & replacements
-    dropped_cots_set = {str(x).strip().lower() for x in (approved_dropped_cots or []) if str(x).strip()}
-    repl_old_set = set()
-    repl_new_set = set()
-    if isinstance(approved_cots_replacements, dict):
-        for k, v in approved_cots_replacements.items():
-            if str(k).strip():
-                repl_old_set.add(str(k).strip().lower())
-            if str(v).strip():
-                repl_new_set.add(str(v).strip().lower())
-    elif approved_cots_replacements:
-        for item in approved_cots_replacements:
-            if isinstance(item, dict):
-                for fk in ("old", "old_component", "old_occurrence", "from"):
-                    if item.get(fk):
-                        repl_old_set.add(str(item[fk]).strip().lower())
-                for tk in ("new", "new_component", "new_occurrence", "to"):
-                    if item.get(tk):
-                        repl_new_set.add(str(item[tk]).strip().lower())
-            elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                repl_old_set.add(str(item[0]).strip().lower())
-                repl_new_set.add(str(item[1]).strip().lower())
-            elif str(item).strip():
-                tok = str(item).strip().lower()
-                repl_old_set.add(tok)
-                repl_new_set.add(tok)
-
-    def _cots_matches(entry: dict, name_set: set) -> bool:
-        if not name_set:
-            return False
-        for key in ("component", "occurrence"):
-            val = str(entry.get(key) or "").strip().lower()
-            if val and val in name_set:
-                return True
-        df_id = str((entry.get("data_file") or {}).get("data_file_id") or "").strip().lower()
-        return bool(df_id and df_id in name_set)
-
-    for urn_mismatch, t_mm, r_deg, i, j in cots_cands:
-        if i in used_oc or j in used_nc:
-            continue
-        used_oc.add(i)
-        used_nc.add(j)
+    for urn_mismatch, t_mm, r_deg, i, j in cots_matched_pairs:
         oc, nc = old_cots[i], vis_new_cots[j]
         if urn_mismatch and not (_cots_matches(oc, repl_old_set) or _cots_matches(nc, repl_new_set)):
             cots_issues.append({
@@ -2995,7 +3070,7 @@ def verify_cad_parity(
             cots_issues.append({"kind": "missing_cots", "component": oc["component"], "occurrence": oc["occurrence"]})
     for j, nc in enumerate(vis_new_cots):
         if j not in used_nc:
-            if _cots_matches(nc, repl_new_set):
+            if j in used_upgrade_nc or _cots_matches(nc, repl_new_set):
                 continue
             cots_issues.append({"kind": "extra_cots", "component": nc["component"], "occurrence": nc["occurrence"]})
 
@@ -3302,6 +3377,7 @@ def verify_cad_parity(
         "clean_doc": clean_doc.name,
         "clean_fingerprint": clean_fingerprint,
         "failed_layers": failed_layers,
+        "upgraded_local_fasteners": upgraded_local_fasteners,
         "triptych_path": triptych_path,
         "visual_diff": triptych_report,
         "visual_diff_caveat": visual_diff_caveat,
