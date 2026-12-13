@@ -3,7 +3,7 @@
 
 When `fusion_mcp_execute` times out (`-32001` / `timed out`), records a marker in
 `/tmp/cad_jobs/.fusion_timeout.json` so `fusion-cad-guard.py` blocks double-queued
-mutations while Fusion's ASM kernel is still pegged at high CPU.
+Fusion calls (both mutating and readOnly) while Fusion's ASM kernel is still pegged at high CPU.
 """
 
 from __future__ import annotations
@@ -22,8 +22,18 @@ import _hook_common as _hc
 TIMEOUT_MARKER_PATH = os.environ.get("CAD_FUSION_TIMEOUT_MARKER", "/tmp/cad_jobs/.fusion_timeout.json")
 
 
+def _extract_read_only(tool_input: Any) -> bool:
+    if isinstance(tool_input, dict):
+        obj = tool_input.get("object")
+        if isinstance(obj, dict) and isinstance(obj.get("readOnly"), bool):
+            return obj["readOnly"]
+        if isinstance(tool_input.get("readOnly"), bool):
+            return tool_input["readOnly"]
+    return False
+
+
 def handle_failure(payload: Dict[str, Any], marker_path: Optional[str] = None, now: Optional[float] = None) -> bool:
-    tool_name, _tool_input = _hc.unwrap_tool_call(payload)
+    tool_name, tool_input = _hc.unwrap_tool_call(payload)
     if "fusion_mcp_execute" not in tool_name:
         return False
 
@@ -41,6 +51,7 @@ def handle_failure(payload: Dict[str, Any], marker_path: Optional[str] = None, n
             {
                 "ts": round(now if now is not None else time.time(), 3),
                 "tool": tool_name,
+                "read_only": _extract_read_only(tool_input),
                 "error": err_blob[:300],
             },
         )

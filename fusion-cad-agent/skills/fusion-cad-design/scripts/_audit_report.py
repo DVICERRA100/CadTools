@@ -133,6 +133,7 @@ def build_concise_report(report: dict) -> dict:
 
     for key, val, cap in (
         ("fail_reasons", report.get("fail_reasons", []), None),
+        ("new_design_fail_reasons", report.get("new_design_fail_reasons", []), None),
         ("banned_features", report["banned_features"], None),
         ("snapshots", report["snapshots"], None),
         ("fixed_sketch_entities", fixed_sk_all, 15),
@@ -150,6 +151,19 @@ def build_concise_report(report: dict) -> dict:
     ):
         if val or not is_pass:
             out[key] = val if cap is None else val[:cap]
+
+    baseline_findings = report.get("baseline_cots_findings", [])
+    if baseline_findings:
+        out["baseline_cots_findings"] = baseline_findings[:15]
+    fs = report.get("fastener_stackup")
+    if isinstance(fs, dict) and (fs.get("issues") or fs.get("verdict") == "FAIL"):
+        fs_issues = list(fs.get("issues") or [])
+        out["fastener_stackup"] = {
+            "checked": int(fs.get("checked", 0) or 0),
+            "verdict": fs.get("verdict", "PASS"),
+            "issues": fs_issues[:15],
+            "issues_total_count": len(fs_issues),
+        }
 
     waived_cots = report.get("waived_cots_collisions", [])
     if waived_cots:
@@ -276,6 +290,12 @@ def classify_cleanup_triage(report: dict) -> dict:
         surgical_targets.append(f"anchor_{len(floating)}_floating_occurrences")
     if interferences or crashes:
         surgical_targets.append(f"resolve_{len(interferences)}_interferences_{len(crashes)}_crashes")
+    fs_issues = [
+        i for i in ((report.get("fastener_stackup") or {}).get("issues") or [])
+        if i.get("severity") == "fail"
+    ]
+    if fs_issues:
+        surgical_targets.append(f"fix_{len(fs_issues)}_fastener_stackup_violations")
     if ungrouped and int(report.get("timeline_leaf_count", 0) or 0) >= 6:
         surgical_targets.append(f"group_{len(ungrouped)}_ungrouped_timeline_items")
     if hidden_occs or hidden_bodies:

@@ -356,6 +356,8 @@ ATTR_BRIEF = "design_brief"
 
 VALID_PROCESSES = ("fdm", "cnc", "sls", "sla", "sheet_metal", "injection_mold", "cots")
 VALID_ARCHS = ("pattern_a_master_split", "pattern_b_skeleton", "pattern_c_sheet_metal", "hybrid")
+VALID_ENCLOSURE_ROLES = ("spine", "cover", "integrated")
+_BRIEF_AXIS_LABELS = frozenset({"x", "+x", "-x", "y", "+y", "-y", "z", "+z", "-z"})
 
 
 class CADRuleError(RuntimeError):
@@ -503,6 +505,66 @@ def inspect_open_docs() -> list:
     return out
 
 
+def _validate_baseline_tl_end(val: Any) -> int:
+    if val is None:
+        return 0
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise CADRuleError(
+            f"brief['baseline_tl_end'] must be a non-negative int; got {val!r}."
+        )
+    return val
+
+
+def _validate_baseline_occurrences(val: Any) -> Tuple[str, ...]:
+    if val is None:
+        return ()
+    if not isinstance(val, (list, tuple)):
+        raise CADRuleError(
+            f"brief['baseline_occurrences'] must be a list of non-empty strings; got {type(val).__name__}."
+        )
+    out: List[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            raise CADRuleError(
+                f"brief['baseline_occurrences'][{idx}] must be a non-empty string; got {item!r}."
+            )
+        out.append(item.strip())
+    return tuple(out)
+
+
+def _validate_access_vector(val: Any, label: str) -> None:
+    if isinstance(val, str):
+        if val.strip().lower() not in _BRIEF_AXIS_LABELS:
+            raise CADRuleError(
+                f"{label} axis label must be one of +/-X, +/-Y, +/-Z; got {val!r}."
+            )
+        return
+    if isinstance(val, (list, tuple)) and len(val) == 3:
+        coords: List[float] = []
+        for elem in val:
+            if isinstance(elem, bool) or not isinstance(elem, (int, float)) or not math.isfinite(float(elem)):
+                raise CADRuleError(f"{label} must contain 3 finite numbers; got {val!r}.")
+            coords.append(float(elem))
+        if math.sqrt(coords[0] ** 2 + coords[1] ** 2 + coords[2] ** 2) <= 1e-9:
+            raise CADRuleError(f"{label} cannot be the zero vector.")
+        return
+    raise CADRuleError(
+        f"{label} must be a 3-float sequence or axis label like '-Z'/' +Y'; got {val!r}."
+    )
+
+
+def extract_brief_baseline(brief: Optional[dict]) -> dict:
+    """Extract normalized baseline timeline/occurrence contract `{baseline_tl_end, baseline_occurrences}`."""
+    if brief is None:
+        return {"baseline_tl_end": 0, "baseline_occurrences": ()}
+    if not isinstance(brief, dict):
+        raise CADRuleError(f"brief must be a dict or None; got {type(brief).__name__}.")
+    return {
+        "baseline_tl_end": _validate_baseline_tl_end(brief.get("baseline_tl_end")),
+        "baseline_occurrences": _validate_baseline_occurrences(brief.get("baseline_occurrences")),
+    }
+
+
 def validate_brief(brief: dict) -> dict:
     """Validate a Pre-CAD Principal Engineer Brief dict (pure Python, unit-testable)."""
     if not isinstance(brief, dict):
@@ -537,6 +599,86 @@ def validate_brief(brief: dict) -> dict:
             raise CADRuleError(
                 f"Part '{pname}' ({proc}) requires 'primary_axis' (FDM Print-Z / CNC Setup-Z / Mold Pull vector)."
             )
+
+    if "enclosure_role" in brief and brief["enclosure_role"] is not None:
+        role = brief["enclosure_role"]
+        if not isinstance(role, str) or role not in VALID_ENCLOSURE_ROLES:
+            raise CADRuleError(
+                f"Invalid brief['enclosure_role']={role!r}. Must be one of {VALID_ENCLOSURE_ROLES}."
+            )
+
+    if "baseline_tl_end" in brief and brief["baseline_tl_end"] is not None:
+        _validate_baseline_tl_end(brief["baseline_tl_end"])
+
+    if "baseline_occurrences" in brief and brief["baseline_occurrences"] is not None:
+        _validate_baseline_occurrences(brief["baseline_occurrences"])
+
+    if "mechatronics_topology" in brief and brief["mechatronics_topology"] is not None:
+        topo = brief["mechatronics_topology"]
+        if not isinstance(topo, dict):
+            raise CADRuleError(
+                f"brief['mechatronics_topology'] must be a dict; got {type(topo).__name__}."
+            )
+        if "pcb_connectors" in topo and topo["pcb_connectors"] is not None:
+            conns = topo["pcb_connectors"]
+            if not isinstance(conns, (list, tuple)):
+                raise CADRuleError(
+                    "brief['mechatronics_topology']['pcb_connectors'] must be a list of dicts."
+                )
+            for idx, conn in enumerate(conns):
+                if not isinstance(conn, dict):
+                    raise CADRuleError(f"pcb_connectors[{idx}] must be a dict.")
+                for req_k in ("occ", "connector", "face"):
+                    rv = conn.get(req_k)
+                    if not isinstance(rv, str) or not rv.strip():
+                        raise CADRuleError(
+                            f"pcb_connectors[{idx}]['{req_k}'] must be a non-empty string; got {rv!r}."
+                        )
+                _validate_access_vector(
+                    conn.get("access_vector"),
+                    f"pcb_connectors[{idx}]['access_vector']",
+                )
+                if "keepout_mm" in conn and conn["keepout_mm"] is not None:
+                    ko = conn["keepout_mm"]
+                    if isinstance(ko, bool) or not isinstance(ko, (int, float)) or not math.isfinite(float(ko)) or float(ko) < 0.0:
+                        raise CADRuleError(
+                            f"pcb_connectors[{idx}]['keepout_mm'] must be a float >= 0; got {ko!r}."
+                        )
+        if "harness_runs" in topo and topo["harness_runs"] is not None:
+            runs = topo["harness_runs"]
+            if not isinstance(runs, (list, tuple)):
+                raise CADRuleError(
+                    "brief['mechatronics_topology']['harness_runs'] must be a list of dicts."
+                )
+            for idx, run in enumerate(runs):
+                if not isinstance(run, dict):
+                    raise CADRuleError(f"harness_runs[{idx}] must be a dict.")
+                for req_k in ("from", "to", "corridor"):
+                    rv = run.get(req_k)
+                    if not isinstance(rv, str) or not rv.strip():
+                        raise CADRuleError(
+                            f"harness_runs[{idx}]['{req_k}'] must be a non-empty string; got {rv!r}."
+                        )
+
+    if "bom_hardware" in brief and brief["bom_hardware"] is not None:
+        bom = brief["bom_hardware"]
+        if not isinstance(bom, (list, tuple)):
+            raise CADRuleError("brief['bom_hardware'] must be a list of dicts.")
+        for idx, item in enumerate(bom):
+            if not isinstance(item, dict):
+                raise CADRuleError(f"bom_hardware[{idx}] must be a dict.")
+            nm = item.get("name")
+            if not isinstance(nm, str) or not nm.strip():
+                raise CADRuleError(f"bom_hardware[{idx}]['name'] must be a non-empty string; got {nm!r}.")
+            qty = item.get("qty")
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+                raise CADRuleError(f"bom_hardware[{idx}]['qty'] must be an int >= 1; got {qty!r}.")
+            for opt_k in ("spec", "reason"):
+                if opt_k in item and item[opt_k] is not None and not isinstance(item[opt_k], str):
+                    raise CADRuleError(
+                        f"bom_hardware[{idx}]['{opt_k}'] must be a string; got {item[opt_k]!r}."
+                    )
+
     return brief
 
 
@@ -1902,6 +2044,94 @@ def find_standard_fasteners(
         ):
             out.append(dict(meta))
     return out
+
+
+def _classify_fastener_size(name: str, folder: str = "") -> str:
+    hay = f"{name} {folder}"
+    m_metric = re.search(r"(?<![A-Za-z0-9])M(\d+(?:\.\d+)?)(?![0-9.])", hay, re.IGNORECASE)
+    if m_metric:
+        num = m_metric.group(1)
+        if "." in num:
+            num = num.rstrip("0").rstrip(".")
+        return f"M{num}"
+    if re.search(r"(?:washer|din[\s_-]*12[57]|iso[\s_-]*7089|iso[\s_-]*7090)", hay, re.IGNORECASE):
+        m_w = re.search(r"[-–]\s*[A-Za-z]?\s*(\d+(?:\.\d+)?)(?![0-9.])", name)
+        if m_w:
+            num = m_w.group(1)
+            if "." in num:
+                num = num.rstrip("0").rstrip(".")
+            return f"M{num}"
+    m_imp = re.search(r"(?<![A-Za-z0-9])(#?\d+(?:/\d+)?-\d+)(?![0-9])", name)
+    if m_imp:
+        return m_imp.group(1)
+    return "other"
+
+
+def _classify_fastener_kind(name: str, folder: str = "") -> str:
+    hay = f"{name} {folder}".lower()
+    if re.search(r"(?:washer|din[\s_-]*12[57]|iso[\s_-]*7089|iso[\s_-]*7090)", hay):
+        return "washer"
+    if _kind_token_matches(hay, "nyloc"):
+        return "nyloc"
+    if re.search(r"(?:\bnut\b|iso[\s_-]*4032|din[\s_-]*934|din[\s_-]*562|din[\s_-]*985)", hay):
+        return "nut"
+    if _kind_token_matches(hay, "shcs"):
+        return "shcs"
+    if _kind_token_matches(hay, "bhcs"):
+        return "bhcs"
+    if _kind_token_matches(hay, "fhcs"):
+        return "fhcs"
+    if re.search(r"(?:set[\s_-]*screw|grub|din[\s_-]*91[3-6]|iso[\s_-]*402[6-9])", hay):
+        return "set_screw"
+    if re.search(r"(?:\bscrew\b|\bbolt\b|hex[\s_-]*cap)", hay):
+        return "screw"
+    if re.search(r"(?:dowel|\bpin\b|din[\s_-]*7\b|iso[\s_-]*2338|iso[\s_-]*8734)", hay):
+        return "pin"
+    if re.search(r"(?:heat[\s_-]*set|threaded[\s_-]*insert|\bpem\b)", hay):
+        return "insert"
+    return "other"
+
+
+def _fastener_size_sort_key(size_key: str) -> Tuple[int, float, str]:
+    if size_key == "other":
+        return (2, 0.0, size_key)
+    m = re.match(r"^M(\d+(?:\.\d+)?)$", size_key)
+    if m:
+        return (0, float(m.group(1)), size_key)
+    return (1, 0.0, size_key)
+
+
+def list_cached_fasteners(
+    *,
+    size: Optional[str] = None,
+    kind: Optional[str] = None,
+    standard: Optional[str] = None,
+    refresh: bool = False,
+) -> dict:
+    """Read-only inventory summary over cached Fusion `Standard Components` fasteners grouped by size and kind."""
+    entries = find_standard_fasteners(
+        standard=standard,
+        size=size,
+        kind=kind,
+        refresh=refresh,
+    )
+    by_size_raw: Dict[str, List[str]] = {}
+    by_kind_raw: Dict[str, List[str]] = {}
+    for entry in entries:
+        nm = str(entry.get("name") or "")
+        fld = str(entry.get("folder") or "")
+        sz = _classify_fastener_size(nm, fld)
+        kd = _classify_fastener_kind(nm, fld)
+        by_size_raw.setdefault(sz, []).append(nm)
+        by_kind_raw.setdefault(kd, []).append(nm)
+    by_size = {k: by_size_raw[k] for k in sorted(by_size_raw.keys(), key=_fastener_size_sort_key)}
+    by_kind = {k: by_kind_raw[k] for k in sorted(by_kind_raw.keys())}
+    return {
+        "total": len(entries),
+        "by_size": by_size,
+        "by_kind": by_kind,
+        "entries": entries,
+    }
 
 
 def _closest_standard_fasteners(
@@ -5819,6 +6049,225 @@ def add_rigid_group(
     return assert_healthy(rg, name or "RigidGroup")
 
 
+def _read_occ_bbox_mm(occ_obj: Any) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+    """Read an occurrence's world bounding box in mm, falling back to union of its body bboxes."""
+    bb = None
+    try:
+        bb = getattr(occ_obj, "boundingBox", None)
+    except Exception:
+        bb = None
+    if bb is not None and hasattr(bb, "minPoint") and hasattr(bb, "maxPoint"):
+        try:
+            mn = (float(bb.minPoint.x) * 10.0, float(bb.minPoint.y) * 10.0, float(bb.minPoint.z) * 10.0)
+            mx = (float(bb.maxPoint.x) * 10.0, float(bb.maxPoint.y) * 10.0, float(bb.maxPoint.z) * 10.0)
+            if all(math.isfinite(v) for v in (*mn, *mx)) and all(mn[i] <= mx[i] + 1e-9 for i in range(3)):
+                return mn, mx
+        except Exception:
+            pass
+
+    bodies = getattr(occ_obj, "bRepBodies", None)
+    if bodies is None:
+        comp = getattr(occ_obj, "component", None)
+        bodies = getattr(comp, "bRepBodies", None) if comp is not None else None
+    if bodies is not None and hasattr(bodies, "count"):
+        mins = [math.inf, math.inf, math.inf]
+        maxs = [-math.inf, -math.inf, -math.inf]
+        found = False
+        for bi in range(int(getattr(bodies, "count", 0) or 0)):
+            try:
+                bbb = getattr(bodies.item(bi), "boundingBox", None)
+                if bbb is None or not (hasattr(bbb, "minPoint") and hasattr(bbb, "maxPoint")):
+                    continue
+                bmn = (float(bbb.minPoint.x) * 10.0, float(bbb.minPoint.y) * 10.0, float(bbb.minPoint.z) * 10.0)
+                bmx = (float(bbb.maxPoint.x) * 10.0, float(bbb.maxPoint.y) * 10.0, float(bbb.maxPoint.z) * 10.0)
+                if all(math.isfinite(v) for v in (*bmn, *bmx)) and all(bmn[i] <= bmx[i] + 1e-9 for i in range(3)):
+                    for i in range(3):
+                        mins[i] = min(mins[i], bmn[i])
+                        maxs[i] = max(maxs[i], bmx[i])
+                    found = True
+            except Exception:
+                continue
+        if found:
+            return (mins[0], mins[1], mins[2]), (maxs[0], maxs[1], maxs[2])
+    return None
+
+
+def _collect_recursive_occurrences(root_occ: Any) -> List[Any]:
+    """Collect `root_occ` and all recursive descendant occurrences in pre-order without duplicates."""
+    out: List[Any] = []
+    seen: set = set()
+
+    def _walk(o: Any) -> None:
+        if o is None:
+            return
+        k = _entity_identity_key(o)
+        if k in seen:
+            return
+        seen.add(k)
+        out.append(o)
+        ch = getattr(o, "childOccurrences", None)
+        if ch is not None and hasattr(ch, "count"):
+            for ci in range(int(getattr(ch, "count", 0) or 0)):
+                _walk(ch.item(ci))
+
+    _walk(root_occ)
+    return out
+
+
+def shift_cots_assembly(
+    root_comp: adsk.fusion.Component,
+    occ: adsk.fusion.Occurrence,
+    offset_xyz_mm: Sequence[float],
+    *,
+    rigid_lock: bool = True,
+    mirror_pair: Optional[adsk.fusion.Occurrence] = None,
+    mirror_axis: str = "x",
+    tol_mm: float = 0.05,
+) -> dict:
+    """Translate a COTS sub-assembly while rigid-locking descendants and fail-closing on child drift or mirror asymmetry."""
+    if occ is None:
+        raise CADRuleError("shift_cots_assembly requires a non-None occurrence.")
+    if not isinstance(offset_xyz_mm, (list, tuple)) or len(offset_xyz_mm) != 3:
+        raise CADRuleError(f"offset_xyz_mm must be a 3-element sequence (dx, dy, dz) in mm; got {offset_xyz_mm!r}.")
+    offset_vals: List[float] = []
+    for elem in offset_xyz_mm:
+        if isinstance(elem, bool) or not isinstance(elem, (int, float)) or not math.isfinite(float(elem)):
+            raise CADRuleError(f"offset_xyz_mm elements must be finite numbers; got {offset_xyz_mm!r}.")
+        offset_vals.append(float(elem))
+    dx_mm, dy_mm, dz_mm = offset_vals
+    offset_tuple = (dx_mm, dy_mm, dz_mm)
+
+    axis_key = str(mirror_axis or "").strip().lower()
+    if axis_key not in ("x", "y", "z"):
+        raise CADRuleError(f"mirror_axis must be 'x', 'y', or 'z'; got {mirror_axis!r}.")
+    if isinstance(tol_mm, bool) or not isinstance(tol_mm, (int, float)) or not math.isfinite(float(tol_mm)) or float(tol_mm) < 0.0:
+        raise CADRuleError(f"tol_mm must be a finite number >= 0; got {tol_mm!r}.")
+    tol = float(tol_mm)
+
+    all_occs = _collect_recursive_occurrences(occ)
+    descendants = all_occs[1:]
+    before_records: List[Tuple[Any, str, Tuple[float, float, float], Tuple[float, float, float]]] = []
+    for node in all_occs:
+        bb_mm = _read_occ_bbox_mm(node)
+        if bb_mm is not None:
+            lbl = getattr(node, "fullPathName", None) or getattr(node, "name", None) or str(id(node))
+            before_records.append((node, str(lbl), bb_mm[0], bb_mm[1]))
+
+    if not before_records:
+        raise CADRuleError(
+            f"shift_cots_assembly could not read a valid boundingBox on '{getattr(occ, 'name', occ)}' or any descendant."
+        )
+
+    lock_mode = "none"
+    if rigid_lock:
+        if not descendants:
+            lock_mode = "single_occurrence"
+        elif has_internal_joints(occ):
+            lock_mode = "skipped_internal_joints"
+        else:
+            try:
+                add_rigid_group(root_comp, [occ] + descendants, include_children=False)
+                lock_mode = "rigid_group"
+            except Exception as exc:
+                lock_mode = f"fallback_unrigid:{type(exc).__name__}"
+
+    cur_mat = getattr(occ, "transform", None)
+    if cur_mat is None:
+        cur_mat = getattr(occ, "transform2", None)
+    if cur_mat is not None and hasattr(cur_mat, "asArray"):
+        arr = [float(v) for v in cur_mat.asArray()]
+    else:
+        arr = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    if len(arr) != 16:
+        raise CADRuleError(f"Occurrence '{getattr(occ, 'name', occ)}' has invalid 4x4 transform array length {len(arr)}.")
+    arr[3] += dx_mm * MM
+    arr[7] += dy_mm * MM
+    arr[11] += dz_mm * MM
+
+    if adsk is not None and hasattr(getattr(adsk, "core", None), "Matrix3D"):
+        new_mat = adsk.core.Matrix3D.create()
+        new_mat.setWithArray(arr)
+    elif cur_mat is not None and hasattr(cur_mat.__class__, "create"):
+        new_mat = cur_mat.__class__.create()
+        new_mat.setWithArray(arr)
+    else:
+        raise CADRuleError("Cannot construct Matrix3D for shift_cots_assembly (adsk.core.Matrix3D unavailable).")
+
+    occ.transform = new_mat
+
+    design = getattr(root_comp, "parentDesign", None)
+    compute_fn = getattr(design, "computeAll", None) if design is not None else None
+    if callable(compute_fn):
+        compute_fn()
+
+    max_drift_mm = 0.0
+    drifted: List[Tuple[str, float]] = []
+    for node, lbl, b_min, b_max in before_records:
+        after_bb = _read_occ_bbox_mm(node)
+        if after_bb is None:
+            raise CADRuleError(
+                f"COTS_SHIFT_DRIFT: descendant '{lbl}' under '{getattr(occ, 'name', occ)}' lost valid boundingBox after shift."
+            )
+        a_min, a_max = after_bb
+        errs = [
+            abs(a_min[i] - (b_min[i] + offset_tuple[i])) for i in range(3)
+        ] + [
+            abs(a_max[i] - (b_max[i] + offset_tuple[i])) for i in range(3)
+        ]
+        node_err = max(errs)
+        if node_err > max_drift_mm:
+            max_drift_mm = node_err
+        if node_err > tol:
+            drifted.append((lbl, node_err))
+
+    if drifted:
+        detail = "; ".join(f"{lbl} (delta_err={err:.3f} mm)" for lbl, err in drifted)
+        raise CADRuleError(
+            f"COTS_SHIFT_DRIFT: {len(drifted)} descendant(s) under '{getattr(occ, 'name', occ)}' "
+            f"drifted beyond {tol:.3f} mm after shift {offset_tuple}: {detail}"
+        )
+
+    mirror_checked = False
+    max_mirror_err_mm: Optional[float] = None
+    if mirror_pair is not None:
+        mirror_checked = True
+        occ_bb = _read_occ_bbox_mm(occ)
+        pair_bb = _read_occ_bbox_mm(mirror_pair)
+        if occ_bb is None or pair_bb is None:
+            raise CADRuleError(
+                f"COTS_MIRROR_ASYMMETRY: cannot read post-move boundingBox for '{getattr(occ, 'name', occ)}' "
+                f"or mirror_pair '{getattr(mirror_pair, 'name', mirror_pair)}'."
+            )
+        o_min, o_max = occ_bb
+        p_min, p_max = pair_bb
+        ax_i = {"x": 0, "y": 1, "z": 2}[axis_key]
+        m_errs = [
+            abs(o_min[ax_i] + p_max[ax_i]),
+            abs(o_max[ax_i] + p_min[ax_i]),
+        ]
+        for j in range(3):
+            if j == ax_i:
+                continue
+            m_errs.append(abs(o_min[j] - p_min[j]))
+            m_errs.append(abs(o_max[j] - p_max[j]))
+        max_mirror_err_mm = max(m_errs)
+        if max_mirror_err_mm > tol:
+            raise CADRuleError(
+                f"COTS_MIRROR_ASYMMETRY: '{getattr(occ, 'name', occ)}' vs '{getattr(mirror_pair, 'name', mirror_pair)}' "
+                f"exceeded mirror_axis='{axis_key}' symmetry tolerance ({max_mirror_err_mm:.3f} mm > {tol:.3f} mm)."
+            )
+
+    return {
+        "occurrence": getattr(occ, "name", str(occ)),
+        "offset_xyz_mm": offset_tuple,
+        "descendants_checked": len(before_records),
+        "max_drift_mm": round(max_drift_mm, 6),
+        "mirror_checked": mirror_checked,
+        "max_mirror_err_mm": round(max_mirror_err_mm, 6) if max_mirror_err_mm is not None else None,
+        "lock_mode": lock_mode,
+    }
+
+
 def rig_planar_loop(
     root: adsk.fusion.Component,
     frame_occ: adsk.fusion.Occurrence,
@@ -6339,6 +6788,8 @@ from _sdk_signoff import (
     _unlink_locked_tiles,
     _write_signoff_json,
     _build_parity_cache_key,
+    verify_assembly_signoff,
+    render_signoff_sheets,
     full_signoff_bundle,
     snapshot_readonly_state,
     assert_readonly_unchanged,

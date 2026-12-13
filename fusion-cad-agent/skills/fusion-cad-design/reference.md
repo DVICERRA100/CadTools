@@ -1,61 +1,80 @@
 # Fusion Python API Reference & `cad_sdk` Idioms
 
-Import `cad_sdk` from disk—never paste copies or `Read` `cad_sdk.py`/`cad_parity.py`/`audit_design.py` during builds.
+Import `cad_sdk` from disk. Never paste copies or `Read` `cad_sdk.py`/`cad_compiler.py`/`_sdk_signoff.py`/`cad_parity.py`/`audit_design.py`.
 
-**Section Offset Index (`Read(..., offset=..., limit=...)`):**
-- **Setup, Jobs, Core Modeling & `shape2d`:** `L8–122` | **Kinematics, `compile_part`, Sign-Off & Contracts:** `L123–154` | **Gotchas & Guards:** `L155–167`
+**Offset Index (`Read(..., offset, limit)`):**
+- **Quick Signature & Op Schema Card:** `L8-41` | **Exact `cad_sdk` Signatures & Contracts:** `L43-168` | **Gotchas & Guards:** `L170-181`
 
-## 1. Setup, File-Backed Jobs, Emit & Session State
+## 1. Quick Signature & Op Schema Card
 
-```python
-import os, sys; sys.path.insert(0, os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts"))
-import cad_sdk as sdk
-def run(_c):
-    with sdk.stage(CID) as (doc, design, root):
-        sdk.declare_brief(design, {"up_axis":[0,1,0], "architecture":"hybrid", "parts":{"Housing":{"process":"fdm","material":"PA6-CF","primary_axis":[0,1,0]}}, "clearances":[{"a":"Housing","b":"Rotor","min_mm":0.5,"reason":"air gap"}]})
-        sdk.emit({"ok": True})
-```
-
-- **Jobs:** Inline cap `200` non-blank lines; put larger jobs (or specs in `/tmp/cad_jobs/parts/`) in `/tmp/cad_jobs/<name>.py` (`300`-line cap unless `# ALLOW_LARGE_JOB`), via `runpy` + `sdk.emit(res)`:
+- **2-statement `runpy` loader** (`>200`-line mutations; `/tmp/cad_jobs/<name>.py`, `300`-line cap unless `# ALLOW_LARGE_JOB`):
   ```python
   import runpy
   def run(c): runpy.run_path("/tmp/cad_jobs/<name>.py")["run"](c)
   ```
-- **Session & Units:** Persist via `save_session_state`/`load_session_state`; resolve Clean docs by cloud lineage/name. API uses `cm`/`rad` (`cad_sdk` converts `mm`; pass `fx`); model at Identity; ops accept `"new"|"join"|"cut"|"intersect"` or enums.
+- **Stage, Emit & `readOnly`:** Wrap mutations in `with sdk.stage("<cid>") as (doc, design, root):`; emit via `sdk.emit(res)`. Under `readOnly: true`, write ONLY under `/tmp/cad_readonly/` (or `/tmp/cad_cleanup/`, `/tmp/cad_parity_baseline/`) and skip helper imports. API=`cm`/`rad`; `cad_sdk`=`mm`/`fx`; model at Identity.
+- **Verified Entry Signatures:**
+  - `sdk.compile_part(root, spec, *, packet_path=None, check_global=True, ...)` — `spec={name, group_name?, existing_occ?, material: str|dict, assert_bbox?, ops:[...]}` (renames `Body1`->`name`; blocks `_F\d+`, `<0.05 mm` fillets, `>3` local planes, `0`-`fx` parts, `blend`+`tangent_chain=True`).
+  - `sdk.verify_part_gate(design, part_names, ..., check_hygiene=True, check_global=True)` — accepts `str`, `Sequence[str]`, `Component`, or `Occurrence`.
+  - `sdk.shift_cots_assembly(root_comp, occ, offset_xyz_mm, *, rigid_lock=True, mirror_pair=None, mirror_axis="x", tol_mm=0.05)` — shifts occ, verifies all recursive children moved (`±tol_mm`), checks mirror pair.
+  - `sdk.list_cached_fasteners(*, size=None, kind=None, standard=None, refresh=False)` — inspect `Standard Components` cache first (never downsize diameter; uncached -> `brief["bom_hardware"]`).
+  - `sdk.verify_assembly_signoff(design, ...)` & `sdk.render_signoff_sheets(design, ...)` — split Stage-5 sign-off on heavy assemblies to avoid 30s timeouts (or `sdk.full_signoff_bundle`).
+
+| `compile_part` Op | Key Fields | Valid Values & Pitfalls |
+|---|---|---|
+| `extrude` (not `sketch_extrude`) | `plane` (`'xy'\|'xz'\|'yz'` or `face_normal`+`near_pt_mm`), `shape`, `distance` | `operation`: `new_body` (`new`), `join`, `cut`, `intersect`. **Midplane sketches require explicit `direction="pos"\|"neg"`**. Opt: `start_offset_expr`, `taper_angle_expr`, `symmetric`. |
+| `extrude_through_all` / `extrude_to_face` | `plane`, `shape`, (`target_face` or `target_face_normal`) | Pass explicit `direction="pos"\|"neg"` on midplanes. |
+| `holes` / `counterbored_holes` / `tapped_holes` | `face`\|`plane`, `points`\|`points_3d_mm`, `dia` (`cb_dia`,`cb_depth`/`designation`), `depth` | Use instead of circular cut extrudes. Opt: `near_pt_mm`, `tip_angle`, `flat_bottom`. |
+| `fillet` | `radius`, `edges`\|`edges_fn(body, params_mm)`\|`edge_predicate(edge, params_mm)` | Zero down-facing FDM fillets; `tangent_chain=True` default. |
+| `chamfer` | `dist` (`dist2`/`angle`), `edges`\|`edge_sets`, `corner_type` (`'chamfer'\|'miter'`) | `tangent_chain=False` default; opt `is_flipped`, `ref_face_normal`. |
+| `mirror`/`revolve`/`shell`/`draft`/`pocket`/`loft`/`circular_pattern`/`split_body` | Standard fields (`plane`, `axis`, `open_faces`, `sections`, `splitting_tool`) | `Loop2D`: `[["L",x0,y0,x1,y1],["A",sx,sy,mx,my,ex,ey,cx,cy,r]]` or `[["C",cx,cy,r]]`. **`TangentHull`=arc CENTERS; `RoundedPoly`=sharp VERTICES** (`+\|-\|&\|^`). |
+| `escape` | `{name, fn}` (omit `op`) | `fn(comp, ctx)` runs inside per-op `checkpoint` (`ctx["features"]`, `ctx["offset_planes"]`). |
+
+- **Bootstrap:**
+  ```python
+  import os, sys; sys.path.insert(0, os.path.expanduser("~/.cursor/skills/fusion-cad-design/scripts"))
+  import cad_sdk as sdk
+  def run(_c):
+      with sdk.stage(CID) as (doc, design, root):
+          sdk.declare_brief(design, {"up_axis":[0,1,0],"architecture":"hybrid","enclosure_role":"spine","parts":{"Frame":{"process":"fdm","material":"PA6-CF","primary_axis":[0,1,0]}},"clearances":[]})
+          sdk.emit({"ok": True})
+  ```
 
 ## 2. Exact `cad_sdk` & `shape2d` Typed Signature & Return-Contract Card
 
 ```python
 # Session, State, Brief, Params, Lookups, Components & Materials
-sdk.ctx() # CadContext(app, doc, design, root)
-sdk.emit(obj) # compact single-line JSON print + return
+sdk.ctx()
+sdk.emit(obj)
 sdk.inspect_open_docs()
-sdk.stage(expected_creation_id) # ctxmgr -> (doc, design, root); auto-rollback
-sdk.assert_active_document(expected_creation_id) # verify active doc creationId
+sdk.stage(expected_creation_id)
+sdk.assert_active_document(expected_creation_id)
 sdk.save_session_state(creation_id, *, up_axis, params, completed_parts, last_clean_fingerprint, extra)
 sdk.load_session_state(creation_id, *, validate_id)
 sdk.checkpoint(design, label, rollback_on_error, reraise)
 sdk.edit_sketch(sketch, require_constrained, allow_spline_or_text)
 sdk.declare_brief(design, brief)
-sdk.param_mm(param, default) # safe numeric read (returns default on text params)
+sdk.param_mm(param, default)
 sdk.ensure_user_param(design, name, expr, units, comment)
-sdk.ensure_user_params(design, specs) # {name: expr|(expr, comment)}
+sdk.ensure_user_params(design, specs)
 sdk.create_component(parent_comp, name, grounded)
 sdk.tag_component(comp, tag_name, value)
 sdk.instance_component(parent_comp, existing_comp, transform)
 sdk.find_occ(root, name)
 sdk.find_body(root, name)
-sdk.assign_material(comp, material_names, *, fallback_base, density_g_cm3, strict, appearance_name) # FloatProperty.units <=1%
+sdk.assign_material(comp, material_names, *, fallback_base, density_g_cm3, strict, appearance_name)
 sdk.apply_appearance(targets, appearance_names)
 sdk.insert_cots(parent_comp, data_file, transform, linked)
-sdk.find_standard_fasteners(query, *, standard, size, length_mm, kind, refresh) # Standard Components scan
-sdk.insert_standard_fastener(parent_comp, spec_or_query, transform, *, standard, size, length_mm, kind, data_file_id) # linked addByInsert
-sdk.rehydrate_cots_manifest(parent_comp, cots_manifest, *, filter_fn, pose_overrides, skip_occurrences, resolve_data_file, pose_tol_mm, pose_tol_deg, suppress_viewport, deduplicate, subassembly_filter, max_insertions, resume)
-sdk.anchor_rehydrated_cots(root, cots_occs, host_map, packet, mode, group_name, include_hosts, rigid_group_name) # static COTS only
+sdk.list_cached_fasteners(*, size, kind, standard, refresh)
+sdk.find_standard_fasteners(query, *, standard, size, length_mm, kind, refresh)
+sdk.insert_standard_fastener(parent_comp, spec_or_query, transform, *, standard, size, length_mm, kind, data_file_id)
+sdk.shift_cots_assembly(root_comp, occ, offset_xyz_mm, *, rigid_lock, mirror_pair, mirror_axis, tol_mm)
+sdk.rehydrate_cots_manifest(parent_comp, cots_manifest, ...)
+sdk.anchor_rehydrated_cots(root, cots_occs, host_map, packet, mode, group_name, include_hosts, rigid_group_name)
 sdk.add_rigid_group(root, occurrences, *, name, include_children)
 sdk.cleanup_transient_pin_items(design, *, keep_active_pins)
 sdk.rig_joints_from_packet(root, packet_or_path, occ_name_map, group_name)
-sdk.compile_part(root, spec, packet_path, verify, waived_regions, replace, isolate_viewport, atomic_part) # strict_hygiene=True, verify=True default
+sdk.compile_part(root, spec, *, packet_path, verify, strict_hygiene, waived_regions, replace, isolate_viewport, atomic_part, check_global)
 sdk.spec_from_digest(digest_or_path, *, name, material, include_holes)
 sdk.offset_plane(comp, base_plane, offset_expr, name)
 sdk.purge_part(design, part_name, *, group_name, parent_comp)
@@ -122,8 +141,8 @@ sdk.add_tapped_holes(comp, sketch_points, designation, depth_expr, *, thread_cla
 
 # Kinematics, Stress Tests, Gate, Blueprints & Sign-Off
 sdk.mate_coaxial_rigid(parent_comp, moving_occ, moving_circle_edge, target_circle_edge, name, axis_vec, expect_centroid_sign, anchor_pt_mm, *, target_occ)
-sdk.add_as_built_joint(root, occ1, occ2, motion, name, pivot_edge, min_deg, max_deg) # rigid|revolute|cylindrical|slider
-sdk.rig_planar_loop(root, frame_occ, pivot_specs) # [(occ1, occ2, bore_edge, name, min_deg, max_deg), ...]
+sdk.add_as_built_joint(root, occ1, occ2, motion, name, pivot_edge, min_deg, max_deg)
+sdk.rig_planar_loop(root, frame_occ, pivot_specs)
 sdk.sweep_joint_and_check(design, joint, deltas_deg, check_fn, refresh_ui)
 sdk.run_kinematic_sweep(design, joint, deltas_deg, *, check_fn, refresh_ui)
 sdk.stress_test_params_batch(design, deltas_by_name, checks, refresh_ui, require_sensitivity)
@@ -131,37 +150,32 @@ sdk.set_clean_viewport_state(design)
 sdk.auto_section_plane(design, up_axis)
 sdk.capture_contact_sheet(out_path, *pos_args, up_axis, views, tile_size, hide_occs)
 sdk.capture_composite_sheet(design, out_path, up_axis, tile_size, hide_occs, section_plane, section_offset_mm, section_flip, anti_aliased, jpeg_quality, keep_tiles, hide_ui_glyphs)
-sdk.verify_part_gate(design, part_names, packet_or_path, *, baseline_keys, smt_indices, waived_regions, t_global, hausdorff_tol_mm, allow_same_document, require_fully_constrained_sketches, check_material, check_threads, check_neighbors, check_dfm, check_coaxial, check_hygiene, check_global, approved_material_changes)
-sdk.verify_part_parity(clean_design, part_names, packet_or_path, *, baseline_keys, smt_indices, waived_regions, t_global, hausdorff_tol_mm, allow_same_document, require_fully_constrained_sketches, check_material, check_threads, check_neighbors, check_dfm, check_coaxial, check_hygiene, check_global, approved_material_changes)
+sdk.verify_part_gate(design, part_names, packet_or_path, *, waived_regions, require_fully_constrained_sketches, check_material, check_threads, check_neighbors, check_dfm, check_coaxial, check_hygiene, check_global)
+sdk.verify_part_parity(clean_design, part_names, packet_or_path, ...)
 audit_design.audit_timeline_hygiene(design, part_names, packet, check_global)
-sdk.full_signoff_bundle(design, *, sheet_path, json_path, parity_packet_path, triptych_path, up_axis, stress_deltas, sweep_spec, auto_sweep, section_plane, section_offset_mm, section_flip, hide_occs, waived_regions, approved_dropped_orphans, approved_material_changes, approved_dropped_cots, approved_cots_replacements, waived_cots_collisions, waived_keepouts, allow_same_document, tile_size, resume_parity, parity_cache_path) # auto_sweep=True mandatory
+sdk.verify_assembly_signoff(design, *, json_path, parity_packet_path, up_axis, stress_deltas, sweep_spec, auto_sweep, waived_regions, waived_cots_collisions, waived_keepouts)
+sdk.render_signoff_sheets(design, *, sheet_path, triptych_path, parity_packet_path, up_axis, section_plane, section_offset_mm, section_flip, hide_occs, tile_size)
+sdk.full_signoff_bundle(design, *, sheet_path, json_path, parity_packet_path, triptych_path, up_axis, stress_deltas, sweep_spec, auto_sweep, section_plane, hide_occs, waived_regions, waived_cots_collisions, waived_keepouts)
 sdk.verify_and_capture(design, out_path, up_axis, stress_deltas, sweep_spec, section_plane, section_offset_mm, section_flip, hide_occs, tile_size, detailed)
-# Offline static preflight (import cad_blueprint as cb; <0.2 s):
-# cb.validate_part_spec(spec, *, user_params=None, strict_hygiene=True, expected_material=None, param_values=None) | cb.spec_from_digest(digest_or_path, *, name=None, material=None, include_holes=True)
+# Preflight (cad_blueprint as cb): cb.validate_part_spec(spec, *, user_params=None, strict_hygiene=True, expected_material=None, param_values=None)
 ```
 
-### `compile_part()` & `Loop2D` Schema
-- `spec`: `{name, group_name?, existing_occ?, material: str|{name, fallback_base?, density_g_cm3?, strict?}, assert_bbox?: (min_mm, max_mm[, tol]), ops: [...]}` (renames `Body1` → `name`). Live `compile_part()` enforces `strict_hygiene=True` & `verify=True` (blocking `_F\d+` names, `<0.05 mm` micro-fillets, `>3` local planes, semantic `fx` mismatches, `0`-`fx` custom parts, `corner_type="blend"` with `tangent_chain=True`).
-- `ops`: `extrude`/`extrude_through_all`/`extrude_to_face` (`plane`: `'xy'|'xz'|'yz'` or face spec with `near_pt_mm`, `shape`, `distance`, `start_offset_expr?`, `taper_angle_expr?`); `holes`/`counterbored_holes`/`tapped_holes` (`points`/`points_3d_mm`, `near_pt_mm?`, `tip_angle?`, `flat_bottom?`); `chamfer` (`dist`/`dist2`/`angle`, `corner_type`: `'chamfer'|'miter'`, `is_flipped?`, `edge_sets?`); `mirror`/`revolve`/`shell`/`draft`/`pocket`/`loft`/`circular_pattern`/`split_body`/`fillet`; escape `{name, fn}`.
-- `Loop2D`: `[["L",x0,y0,x1,y1], ["A",sx,sy,mx,my,ex,ey,cx,cy,r], ...]` or `[["C",cx,cy,r]]`; **`TangentHull` = fillet arc CENTERS**, **`RoundedPoly` = sharp VERTICES** (accepts float/`fx`; compose `+|-|&|^`).
-
 ### Addenda & Return Contracts
-- **Addenda:** [reference-cleanup.md](reference-cleanup.md) (7-layer parity/blueprints/waivers) | [reference-edit.md](reference-edit.md) (surgical edits).
-- **`compile_part()`:** `{verdict, part, elapsed_s, material, grouped, group_error, ops_completed, ops_total, failed_op, bbox_error, gate, dead_user_params?}`
-- **`verify_part_gate()` (greenfield):** `{verdict, mode, elapsed_s, part_names, unconstrained_sketches, unhealthy_features, material_mismatches, neighbor_interferences, dfm_findings, coaxial_misalignments, timeline_hygiene, reasons}`
-- **`full_signoff_bundle()`:** `{verdict, elapsed_s, clean_fingerprint, truncated, timeline_hygiene_verdict, fail_reasons, failures, stress_test, kinematic_sweep, audit_counts, clearance_checks, dfm_findings, verified_hardware_fits_count, suspicious_fit_candidates, brief_material_mismatches, coaxial_alignment, custom_materials_mass, parity_summary, artifacts}`
-- **Waivers & Layer 4:** `waived_cots_collisions=[{body1,body2,reason}]`; `waived_keepouts=[{keepout,intruder,reason}]`; Layer 4 checks `mass/volume` density (`FloatProperty.units`).
+- **Addenda:** [reference-cleanup.md](reference-cleanup.md) (7-layer parity/waivers) | [reference-edit.md](reference-edit.md) (surgical edits).
+- **`compile_part()`:** `{verdict, part, elapsed_s, material, grouped, ops_completed, ops_total, failed_op, bbox_error, gate, dead_user_params?}`
+- **`verify_part_gate()`:** `{verdict, mode, elapsed_s, part_names, unconstrained_sketches, unhealthy_features, material_mismatches, neighbor_interferences, dfm_findings, coaxial_misalignments, timeline_hygiene, reasons}`
+- **`full_signoff_bundle()`:** `{verdict, elapsed_s, clean_fingerprint, fail_reasons, stress_test, kinematic_sweep, audit_counts, clearance_checks, dfm_findings, suspicious_fit_candidates, coaxial_alignment, parity_summary, artifacts}`
+- **Waivers:** `waived_cots_collisions=[{body1,body2,reason}]`; `waived_keepouts=[{keepout,intruder,reason}]`; Layer 4 checks `mass/volume` (`FloatProperty.units`).
 
 ## 3. Verified Kernel Gotchas, Coordinate Tables & Guard Directives
 
-1. **`find_planar_face(..., mode="target")`:** Evaluates signed `dot(pt, normal)` (for `normal=(0,-1,0)`, `mode='max'` is lowest Y and `target_coord_mm == -y_mm`).
-2. **Y-up origin plane `(u, v, normal)`:** `xy=(+X,+Y,+Z)` | `xz=(+X,-Z,+Y)` | `yz=(-Z,+Y,+X)`.
-3. **`TangentHull` vs `RoundedPoly`:** `TangentHull` = fillet arc **centers**; `RoundedPoly` = sharp **vertices**.
-4. **Sketches:** Lock 4 rect sides H/V before `finish_sketch()`; place 3-pt arc angular dim inside wedge; use `sdk.project_and_offset()` (never `sketch.offset()`).
-5. **B-Rep & rollback:** `Sketch.referencePlane` throws on face-hosted sketches; `splittingTool`/`participantBodies` throw at end-of-timeline; guard `edge.geometry`; identify docs by `creationId` in-session, cloud lineage/name across restarts.
-6. **Silent fails & timeline groups:** Check `sdk.assert_healthy`; `tl.item(i)` flattens expanded groups; never call `canReorder`; collapse before `deleteMe(False)`; use `iter_timeline_leaves` + `safe_group_timeline(..., collapse=True)`.
-7. **Kinematics, Joints & COTS:** Closed 4-bar loops need `sdk.rig_planar_loop` (`3× Revolute + 1× Cylindrical`); check `sdk.has_internal_joints(occ)` before `RigidGroup`; restrict `mode="rigid_group"` to static fastener/COTS clusters (anchor custom parts via `AsBuiltJoint`s + **1 grounded base**); mirror COTS via `sdk.mirror_cots_occurrence()` (tags `local_cots_fallback`); `mate_coaxial_rigid(expect_centroid_sign=None)` for symmetric bearings.
-8. **Undocumented Fusion behaviors:** Linked `addByInsert(..., True)` supports same-project saved `DataFile`s and Fusion's `Standard Components` library (ordinary cross-project inserts may fail; configured designs use `addFromConfiguration`); flat-bottom holes fall back `"180 deg"`→`"179.9 deg"`; restrict `Sketch.isComputeDeferred=True` to new/rolled-back sketches.
-9. **Stale `sys.modules` & Timeouts:** Pop `cad_*`/`_sdk_*`/`_audit_*`/`_parity_*`/`_shape2d_*`/`shape2d`/`audit_design`/`_geom_math`/`_cg_render`/`_part_visuals` if cached stale (avoid `importlib.reload(sdk)` normally). After `-32001` timeout, confirm Fusion CPU idle first.
+1. **`find_planar_face(..., mode="target")`:** Signed `dot(pt, normal)` (`normal=(0,-1,0)`, `mode='max'` = lowest Y, `target_coord_mm == -y_mm`).
+2. **Y-up origin `(u, v, normal)`:** `xy=(+X,+Y,+Z)` | `xz=(+X,-Z,+Y)` | `yz=(-Z,+Y,+X)`.
+3. **Sketches:** Lock 4 rect sides H/V before `finish_sketch()`; place 3-pt arc dim inside wedge; use `project_and_offset()` (never `sketch.offset()`).
+4. **B-Rep & rollback:** `Sketch.referencePlane` throws on face sketches; `splittingTool`/`participantBodies` throw at timeline end; guard `edge.geometry`; identify docs by `creationId` in-session, lineage/name across restarts.
+5. **Silent fails & groups:** Check `assert_healthy`; `tl.item(i)` flattens expanded groups; never call `canReorder`; collapse before `deleteMe(False)`; use `iter_timeline_leaves` + `safe_group_timeline(..., collapse=True)`.
+6. **Kinematics & COTS:** 4-bar loops -> `rig_planar_loop` (`3× Revolute + 1× Cylindrical`); check `has_internal_joints(occ)` before `RigidGroup`; static COTS/fasteners only in `mode="rigid_group"` (custom parts: `AsBuiltJoint`s + **1 grounded base**); mirror COTS via `mirror_cots_occurrence()`; `mate_coaxial_rigid(expect_centroid_sign=None)` for symmetric bearings.
+7. **Fusion quirks:** Linked `addByInsert(..., True)` supports same-project saved `DataFile`s and `Standard Components` (`addFromConfiguration` for configs); flat-bottom holes fall back `"180 deg"`->`"179.9 deg"`; `isComputeDeferred=True` only on new/rolled-back sketches.
+8. **Stale `sys.modules` & Timeouts:** Pop `cad_*`/`_sdk_*`/`_audit_*`/`_parity_*`/`_shape2d_*`/`shape2d`/`audit_design`/`_geom_math`/`_cg_render`/`_part_visuals` if stale. After `-32001`, wait for Fusion CPU idle.
 
-**Guard Directives (`#` comments only):** `# USER_APPROVED_SAVE`, `# CHECKPOINT_SAVE_MID_BUILD`, `# ALLOW_BLEND_CHAMFER`, `# ALLOW_RAW_REAL`, `# ALLOW_COTS_DEFEATURE`, `# ALLOW_SDK_RELOAD`, `# ALLOW_COMBINE_BOOLEAN`, `# ALLOW_RAW_SKETCH`, `# ALLOW_LARGE_JOB`, `# STAGE_0_SETUP`, `# ALLOW_BASE_FEATURE_FALLBACK`, `# ALLOW_LOCAL_COTS_IMPORT`. Guard bans `verify=False`, `strict_hygiene=False`, `auto_sweep=False`, `>200`-line inline scripts.
+**Guards (`#`):** `# USER_APPROVED_SAVE`, `# CHECKPOINT_SAVE_MID_BUILD`, `# ALLOW_BLEND_CHAMFER`, `# ALLOW_RAW_REAL`, `# ALLOW_COTS_DEFEATURE`, `# ALLOW_SDK_RELOAD`, `# ALLOW_COMBINE_BOOLEAN`, `# ALLOW_RAW_SKETCH`, `# ALLOW_LARGE_JOB`, `# STAGE_0_SETUP`, `# ALLOW_BASE_FEATURE_FALLBACK`, `# ALLOW_LOCAL_COTS_IMPORT`. Bans `verify=False`, `strict_hygiene=False`, `auto_sweep=False`, `>200`-line inline scripts.

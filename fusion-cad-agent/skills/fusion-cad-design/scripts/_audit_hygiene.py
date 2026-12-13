@@ -22,6 +22,81 @@ def _ad_mod():
 ATTR_GROUP = "fusion_cad_design"
 ATTR_BRIEF = "design_brief_v1"
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_FUSION_COMP_INSERT_NAME_RE = re.compile(r"^ [^ ].*:\d+$")
+_OCC_INSERT_ETYPES = frozenset({"Occurrence", "OccurrenceInsert", "ComponentInsert", "Unknown", ""})
+
+
+def _parse_baseline_scope(brief: Optional[dict]) -> Tuple[int, set]:
+    """Extract `(baseline_tl_end, baseline_occurrences)` from an optional DesignBrief dict."""
+    if not isinstance(brief, dict):
+        return 0, set()
+    try:
+        tl_end = max(0, int(brief.get("baseline_tl_end") or 0))
+    except Exception:
+        tl_end = 0
+    raw_occs = brief.get("baseline_occurrences") or ()
+    occs = set()
+    if isinstance(raw_occs, (list, tuple, set)):
+        for item in raw_occs:
+            s = str(item or "").strip()
+            if s:
+                occs.add(s)
+    return tl_end, occs
+
+
+def _matches_baseline_occ(name: str, baseline_occurrences: Optional[set]) -> bool:
+    """Return True when `name` matches `baseline_occurrences` by exact name or base name before `:`."""
+    if not baseline_occurrences or not name:
+        return False
+    s = str(name).strip()
+    if not s:
+        return False
+    if s in baseline_occurrences:
+        return True
+    base = s.split(":", 1)[0]
+    if base in baseline_occurrences:
+        return True
+    if ":" not in s:
+        for b in baseline_occurrences:
+            if str(b).strip().split(":", 1)[0] == s:
+                return True
+    return False
+
+
+def _rec_is_baseline(rec: dict, baseline_occurrences: Optional[set]) -> bool:
+    """Return True when a solid/keepout record belongs to an occurrence in `baseline_occurrences`."""
+    if not baseline_occurrences or not isinstance(rec, dict):
+        return False
+    top = str(rec.get("top") or "")
+    occ_name = str(rec.get("occ_name") or "")
+    gk = str(rec.get("group_key") or "")
+    path = str(rec.get("path") or "")
+    candidates = [top, occ_name, gk]
+    if "+" in top:
+        candidates.append(top.split("+", 1)[0])
+        candidates.append(top.rsplit("+", 1)[-1])
+    if "+" in gk:
+        candidates.append(gk.split("+", 1)[0])
+    if "/" in path:
+        occ_path = path.split("/", 1)[0]
+        candidates.append(occ_path)
+        if "+" in occ_path:
+            candidates.append(occ_path.split("+", 1)[0])
+            candidates.append(occ_path.rsplit("+", 1)[-1])
+    for cand in candidates:
+        if cand and _matches_baseline_occ(cand, baseline_occurrences):
+            return True
+    comp = str(rec.get("comp") or "")
+    if comp and _matches_baseline_occ(comp, baseline_occurrences):
+        return True
+    return False
+
+
+def _is_fusion_native_comp_insert_name(iname: str, etype: str = "") -> bool:
+    """True for Fusion's auto-generated component-insert timeline label `' PartName:1'` on Occurrence-insert items."""
+    if not isinstance(iname, str) or not _FUSION_COMP_INSERT_NAME_RE.match(iname):
+        return False
+    return str(etype or "") in _OCC_INSERT_ETYPES
 
 
 def _safe_entity_token(ent) -> str:
@@ -332,7 +407,12 @@ def _feature_faces_metrics(feat) -> Optional[Tuple[Tuple[float, float, float, fl
     return ((min(xs0), min(ys0), min(zs0), max(xs1), max(ys1), max(zs1)), fcount, area_cm2)
 
 
-def _collect_custom_components_recursive(root, target_set: Optional[set] = None) -> list:
+def _collect_custom_components_recursive(
+    root,
+    target_set: Optional[set] = None,
+    *,
+    baseline_occurrences: Optional[set] = None,
+) -> list:
     """Walk all custom occurrences recursively (sub-assemblies included) plus Root when single-part or holding custom bodies."""
     inspected: list = []
     seen_ids = set()
@@ -342,6 +422,11 @@ def _collect_custom_components_recursive(root, target_set: Optional[set] = None)
             return
         cname = str(getattr(comp, "name", "") or "")
         oname = str(occ_name or cname)
+        if baseline_occurrences and (
+            _matches_baseline_occ(oname, baseline_occurrences)
+            or _matches_baseline_occ(cname, baseline_occurrences)
+        ):
+            return
         if target_set is not None and (
             cname not in target_set
             and oname not in target_set
@@ -361,9 +446,12 @@ def _collect_custom_components_recursive(root, target_set: Optional[set] = None)
             occ = occs.item(oi)
             if _is_cots_occ(occ):
                 continue
+            oname = str(getattr(occ, "name", "") or "")
+            if baseline_occurrences and _matches_baseline_occ(oname, baseline_occurrences):
+                continue
             comp = getattr(occ, "component", None)
             if comp is not None and comp is not root:
-                _maybe_add(comp, getattr(occ, "name", "") or "")
+                _maybe_add(comp, oname)
             kids = getattr(occ, "childOccurrences", None)
             if kids is not None and getattr(kids, "count", 0) > 0:
                 _walk(kids)
@@ -437,7 +525,12 @@ def _is_non_canonical_assembly_rig(gname: str) -> bool:
     return norm == "assembly rig"
 
 
-def audit_parameter_bindings(design, custom_occs: Optional[Sequence[Any]] = None) -> dict:
+def audit_parameter_bindings(
+    design,
+    custom_occs: Optional[Sequence[Any]] = None,
+    *,
+    baseline_occurrences: Optional[set] = None,
+) -> dict:
     """Audit per-part `fx` user-parameter bindings, semantic role alignment, and >=3-decimal shim expressions."""
     ups = getattr(design, "userParameters", None)
     up_count = int(getattr(ups, "count", 0) or 0) if ups is not None else 0
@@ -460,8 +553,14 @@ def audit_parameter_bindings(design, custom_occs: Optional[Sequence[Any]] = None
     seen_cids = set()
     if custom_occs is not None:
         for occ in custom_occs:
+            oname = str(getattr(occ, "name", "") or "")
             comp = getattr(occ, "component", None) if hasattr(occ, "component") else occ
             if comp is None:
+                continue
+            if baseline_occurrences and (
+                _matches_baseline_occ(oname, baseline_occurrences)
+                or _matches_baseline_occ(str(getattr(comp, "name", "") or ""), baseline_occurrences)
+            ):
                 continue
             cid = _safe_entity_token(comp) or id(comp)
             if cid in seen_cids:
@@ -470,7 +569,7 @@ def audit_parameter_bindings(design, custom_occs: Optional[Sequence[Any]] = None
             comps.append(comp)
     else:
         root = getattr(design, "rootComponent", None)
-        for comp in _collect_custom_components_recursive(root):
+        for comp in _collect_custom_components_recursive(root, baseline_occurrences=baseline_occurrences):
             cid = _safe_entity_token(comp) or id(comp)
             if cid in seen_cids:
                 continue
@@ -766,12 +865,12 @@ def audit_timeline_hygiene(
     if part_names is not None:
         target_set = {part_names} if isinstance(part_names, str) else {str(p) for p in part_names}
 
-    inspected_comps = _collect_custom_components_recursive(root, target_set=target_set)
-    dirty_feat_budget = packet.get("part_feature_counts") or {} if isinstance(packet, dict) else {}
-
-    # Read optional DesignBrief up_axis and per-part waivers (preferring canonical senior_cad/design_brief).
+    # Read optional DesignBrief up_axis, per-part waivers, and brownfield baseline scope
+    # (preferring canonical senior_cad/design_brief).
     up_axis: Optional[str] = None
     brief_parts: Dict[str, Any] = {}
+    baseline_tl_end: int = 0
+    baseline_occurrences: set = set()
     try:
         attrs = getattr(design, "attributes", None)
         battr = None
@@ -784,9 +883,25 @@ def audit_timeline_hygiene(
                     up_axis = str(bdata["up_axis"]).strip().upper()
                 if isinstance(bdata.get("parts"), dict):
                     brief_parts = bdata["parts"]
+                baseline_tl_end, baseline_occurrences = _parse_baseline_scope(bdata)
     except Exception:
         up_axis = None
         brief_parts = {}
+        baseline_tl_end = 0
+        baseline_occurrences = set()
+
+    if timeline_cache is not None:
+        if "baseline_tl_end" in timeline_cache and baseline_tl_end == 0:
+            baseline_tl_end = max(0, int(timeline_cache.get("baseline_tl_end") or 0))
+        if timeline_cache.get("baseline_occurrences") and not baseline_occurrences:
+            baseline_occurrences = set(timeline_cache["baseline_occurrences"])
+
+    inspected_comps = _collect_custom_components_recursive(
+        root,
+        target_set=target_set,
+        baseline_occurrences=baseline_occurrences,
+    )
+    dirty_feat_budget = packet.get("part_feature_counts") or {} if isinstance(packet, dict) else {}
 
     expanded_groups: List[dict] = []
     global_unhealthy: List[dict] = []
@@ -813,6 +928,7 @@ def audit_timeline_hygiene(
     tl_leaf_count = 0
     custom_tl_items: List[Tuple[str, str, Optional[str], str, bool, Optional[str]]] = []
     group_first_leaf_idx: Dict[str, int] = {}
+    group_last_leaf_idx: Dict[str, int] = {}
     master_datum_toks: set = set()
     master_datum_names: set = set()
     imported: Dict[str, int] = {}
@@ -828,12 +944,20 @@ def audit_timeline_hygiene(
                     return True
         return False
 
+    def _is_baseline_group(gname: str) -> bool:
+        return (
+            baseline_tl_end > 0
+            and gname in group_last_leaf_idx
+            and group_last_leaf_idx[gname] < baseline_tl_end
+        )
+
     if timeline_cache is not None:
         imported = timeline_cache.get("imported") or {}
         tl_index_by_tok = dict(timeline_cache.get("tl_index_by_tok") or {})
         tl_leaf_count = int(timeline_cache.get("tl_leaf_count", 0) or 0)
         custom_tl_items = list(timeline_cache.get("custom_tl_items") or [])
         group_first_leaf_idx = dict(timeline_cache.get("group_first_leaf_idx") or {})
+        group_last_leaf_idx = dict(timeline_cache.get("group_last_leaf_idx") or {})
         master_datum_toks = set(timeline_cache.get("master_datum_toks") or ())
         master_datum_names = set(timeline_cache.get("master_datum_names") or ())
         if check_global:
@@ -845,7 +969,7 @@ def audit_timeline_hygiene(
                     for gi in range(tgs.count):
                         grp = tgs.item(gi)
                         gname = str(getattr(grp, "name", "") or "")
-                        if gname in imported:
+                        if gname in imported or _is_baseline_group(gname):
                             continue
                         if getattr(grp, "isCollapsed", True) is False:
                             expanded_groups.append({"name": gname, "count": int(getattr(grp, "count", 0) or 0)})
@@ -855,20 +979,14 @@ def audit_timeline_hygiene(
                 ungrouped_items = []
     elif tl is not None and (check_global or _comps_need_divider_order()):
         imported = _imported_group_names(tl, design=design) if check_global else {}
-        tgs = getattr(tl, "timelineGroups", None)
-        if check_global and tgs is not None:
-            for gi in range(tgs.count):
-                grp = tgs.item(gi)
-                gname = str(getattr(grp, "name", "") or "")
-                if gname in imported:
-                    continue
-                if getattr(grp, "isCollapsed", True) is False:
-                    expanded_groups.append({"name": gname, "count": int(getattr(grp, "count", 0) or 0)})
 
         for loc, item, grp_name in _ad_mod()._iter_timeline(tl):
+            tl_idx = tl_leaf_count  # 0-based leaf index matching int(loc)
             tl_leaf_count += 1
-            if grp_name is not None and grp_name not in group_first_leaf_idx:
-                group_first_leaf_idx[grp_name] = tl_leaf_count
+            if grp_name is not None:
+                if grp_name not in group_first_leaf_idx:
+                    group_first_leaf_idx[grp_name] = tl_leaf_count
+                group_last_leaf_idx[grp_name] = tl_idx
             in_custom_scope = grp_name not in imported
             try:
                 ent = item.entity
@@ -878,6 +996,8 @@ def audit_timeline_hygiene(
             if tok:
                 tl_index_by_tok[tok] = tl_leaf_count
             if not check_global or not in_custom_scope:
+                continue
+            if baseline_tl_end > 0 and tl_idx < baseline_tl_end:
                 continue
             etype = ent.objectType.split("::")[-1] if (ent is not None and hasattr(ent, "objectType")) else "Unknown"
             iname = str(getattr(item, "name", "") or "")
@@ -901,13 +1021,23 @@ def audit_timeline_hygiene(
             if pg_is_none:
                 ungrouped_items.append({"loc": loc, "name": iname, "type": etype})
 
+        tgs = getattr(tl, "timelineGroups", None)
+        if check_global and tgs is not None:
+            for gi in range(tgs.count):
+                grp = tgs.item(gi)
+                gname = str(getattr(grp, "name", "") or "")
+                if gname in imported or _is_baseline_group(gname):
+                    continue
+                if getattr(grp, "isCollapsed", True) is False:
+                    expanded_groups.append({"name": gname, "count": int(getattr(grp, "count", 0) or 0)})
+
         if tl_leaf_count < 6:
             ungrouped_items = []
 
     seen_bp_ids = set()
 
     if check_global:
-        # R8: Flag >1 visible grounded root occurrence
+        # R8: Flag >1 visible grounded root occurrence (excluding pre-existing baseline_occurrences)
         root_occs = getattr(root, "occurrences", None) if root is not None else None
         if root_occs is not None:
             grounded_names = []
@@ -915,8 +1045,11 @@ def audit_timeline_hygiene(
                 occ = root_occs.item(oi)
                 if not getattr(occ, "isLightBulbOn", True) or not getattr(occ, "isVisible", True):
                     continue
+                oname = str(getattr(occ, "name", f"Occ{oi}") or "")
+                if baseline_occurrences and _matches_baseline_occ(oname, baseline_occurrences):
+                    continue
                 if bool(getattr(occ, "isGrounded", False)):
-                    grounded_names.append(str(getattr(occ, "name", f"Occ{oi}") or ""))
+                    grounded_names.append(oname)
             if len(grounded_names) > 1:
                 multiple_grounded_occurrences = grounded_names
 
@@ -927,7 +1060,7 @@ def audit_timeline_hygiene(
             for gi in range(tgs.count):
                 grp = tgs.item(gi)
                 gname = str(getattr(grp, "name", "") or "")
-                if gname in imported:
+                if gname in imported or _is_baseline_group(gname):
                     continue
                 if gname != gname.strip():
                     untrimmed_timeline_names.append({"kind": "group", "name": gname})
@@ -955,7 +1088,7 @@ def audit_timeline_hygiene(
         # R22 + R30: Pin/Unpin transients, untrimmed item names, blueprint face-ID timeline names
         grouped_pin_count = 0
         for loc, iname, grp_name, etype, pg_is_none, _tok in custom_tl_items:
-            if iname != iname.strip():
+            if iname != iname.strip() and not _is_fusion_native_comp_insert_name(iname, etype):
                 untrimmed_timeline_names.append({"kind": "item", "loc": loc, "group": grp_name, "name": iname})
             trimmed = iname.strip()
             if _PIN_UNPIN_RE.match(trimmed):

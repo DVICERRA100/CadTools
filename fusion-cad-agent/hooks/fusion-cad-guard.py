@@ -142,6 +142,37 @@ def _is_part_spec_path(path: str | None) -> bool:
         return False
 
 
+def _read_conv_events_tail(conv_id: str) -> list[dict]:
+    """Return parsed `mcp_events.jsonl` tail records matching `conv_id` (best-effort, fail-open)."""
+    if not conv_id:
+        return []
+    reports_dir = os.path.expanduser(os.environ.get("CAD_REPORTS_DIR") or "~/.cursor/cad-reports")
+    events_path = os.path.join(reports_dir, "mcp_events.jsonl")
+    if not os.path.isfile(events_path):
+        return []
+    try:
+        size = os.path.getsize(events_path)
+        tail_bytes = 262144
+        with open(events_path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+                fh.readline()
+            raw = fh.read().decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    out: list[dict] = []
+    for line in raw.splitlines():
+        if not line.strip() or conv_id not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(rec, dict) and str(rec.get("conversation_id") or "") == conv_id:
+            out.append(rec)
+    return out
+
+
 def _latest_doc_cid_for_conversation(payload: dict | None) -> str:
     """Return latest non-empty `doc_cid` for this conversation from `mcp_events.jsonl` tail (or `<creationId>`)."""
     if not isinstance(payload, dict):
@@ -154,31 +185,9 @@ def _latest_doc_cid_for_conversation(payload: dict | None) -> str:
             break
     if not conv_id:
         return "<creationId>"
-    reports_dir = os.path.expanduser(os.environ.get("CAD_REPORTS_DIR") or "~/.cursor/cad-reports")
-    events_path = os.path.join(reports_dir, "mcp_events.jsonl")
-    if not os.path.isfile(events_path):
-        return "<creationId>"
-    try:
-        size = os.path.getsize(events_path)
-        tail_bytes = 262144
-        with open(events_path, "rb") as fh:
-            if size > tail_bytes:
-                fh.seek(size - tail_bytes)
-                fh.readline()
-            raw = fh.read().decode("utf-8", errors="replace")
-    except Exception:
-        return "<creationId>"
     best_cid = ""
     best_ts = -1.0
-    for line in raw.splitlines():
-        if not line.strip() or conv_id not in line:
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(rec, dict) or str(rec.get("conversation_id") or "") != conv_id:
-            continue
+    for rec in _read_conv_events_tail(conv_id):
         cid = rec.get("doc_cid")
         if not isinstance(cid, str) or not cid.strip():
             continue
@@ -214,7 +223,7 @@ def _deny(
     elif mode == "retry":
         tail = "Read the saved failing script and its error, or inspect live state with a `readOnly: true` script, before retrying."
     elif mode == "busy":
-        tail = "Wait with `AwaitShell` until Autodesk Fusion CPU drops idle before queuing another mutation."
+        tail = "Wait with `AwaitShell` until Autodesk Fusion CPU drops idle before queuing another Fusion call."
     elif mode == "fail_closed":
         tail = "Fix the malformed hook payload or tool_input and retry."
     else:
@@ -1210,8 +1219,9 @@ def lint_fusion_script(
                     violations.append({
                         "line": node.lineno,
                         "msg": (
-                            f"Use `runpy` only as the exact 2-statement loader for `{CAD_JOBS_DIR}/<name>.py`:\n"
-                            f"{_CAD_JOB_LOADER_TEMPLATE}"
+                            f"Use `runpy` only as the exact 2-statement loader for `{CAD_JOBS_DIR}/<name>.py` "
+                            f"(no extra imports, variables, or `sdk.stage` in the wrapper; put all logic inside `def run(_c):` in the job file). "
+                            f"Copy-paste:\n{_CAD_JOB_LOADER_TEMPLATE}"
                         ),
                     })
         elif isinstance(node, ast.ImportFrom):
@@ -1219,8 +1229,9 @@ def lint_fusion_script(
                 violations.append({
                     "line": node.lineno,
                     "msg": (
-                        f"Use `runpy` only as the exact 2-statement loader for `{CAD_JOBS_DIR}/<name>.py`:\n"
-                        f"{_CAD_JOB_LOADER_TEMPLATE}"
+                        f"Use `runpy` only as the exact 2-statement loader for `{CAD_JOBS_DIR}/<name>.py` "
+                        f"(no extra imports, variables, or `sdk.stage` in the wrapper; put all logic inside `def run(_c):` in the job file). "
+                        f"Copy-paste:\n{_CAD_JOB_LOADER_TEMPLATE}"
                     ),
                 })
             if node.module in ("cad_sdk", "cad_compiler"):
@@ -1726,7 +1737,12 @@ def lint_fusion_script(
             elif last == "spec_from_file_location":
                 violations.append({
                     "line": node.lineno,
-                    "msg": f"Ban `spec_from_file_location()`; use static `import` of pure-data spec modules in `{CAD_JOBS_DIR}/`.",
+                    "msg": (
+                        f"Ban `spec_from_file_location()`; Fusion caches imported modules in `sys.modules` — "
+                        f"use static `import` of pure-data spec modules in `{CAD_JOBS_DIR}/` + `importlib.reload(mod)` "
+                        f"(allowed for non-SDK job/part modules), or run the job directly via the 2-statement `runpy.run_path(...)` loader:\n"
+                        f"{_CAD_JOB_LOADER_TEMPLATE}"
+                    ),
                 })
             elif (
                 (len(chain) >= 2 and chain[-2] == "importlib" and last == "import_module")
@@ -1858,8 +1874,10 @@ def lint_fusion_script(
         violations.append({
             "line": 1,
             "msg": (
-                f'Missing document guard; wrap mutations in `with sdk.stage("{cid}") as (doc, design, root):` '
-                f'(or call `doc = sdk.assert_active_document("{cid}")`, or tag `# STAGE_0_SETUP`).'
+                f'Missing document guard; wrap mutations in:\n'
+                f'  import cad_sdk as sdk\n'
+                f'  with sdk.stage("{cid}") as (doc, design, root):\n'
+                f'(or call `doc = sdk.assert_active_document("{cid}")`, set `readOnly: true` for read-only inspection, or tag `# STAGE_0_SETUP`).'
             ),
         })
 
@@ -1927,8 +1945,10 @@ def _check_fusion_busy_after_timeout(
     now: float | None = None,
     cpu_threshold: float = 50.0,
     max_age_s: float = 600.0,
+    *,
+    read_only: bool = False,
 ) -> dict | None:
-    """Block double-queuing a mutating Fusion call while ASM is still pegged after a timeout."""
+    """Block double-queuing any Fusion call (mutating or readOnly) while ASM is still pegged after a timeout."""
     import time
     mpath = marker_path or os.environ.get("CAD_FUSION_TIMEOUT_MARKER", _TIMEOUT_MARKER_PATH)
     if not mpath or not os.path.isfile(mpath):
@@ -1949,12 +1969,20 @@ def _check_fusion_busy_after_timeout(
     get_cpu = cpu_fn or _get_fusion_cpu_pct
     cpu = get_cpu()
     if cpu is not None and cpu > cpu_threshold:
+        prev_ro = meta.get("read_only")
+        if prev_ro is True:
+            prev_kind = "readOnly `fusion_mcp_execute`"
+        elif prev_ro is False:
+            prev_kind = "mutating `fusion_mcp_execute`"
+        else:
+            prev_kind = "`fusion_mcp_execute`"
+        call_kind = "readOnly" if read_only else "mutating"
         return {
             "line": 1,
             "msg": (
-                f"Fusion ASM busy guard: previous `fusion_mcp_execute` timed out {cur_t - ts:.0f}s ago "
+                f"Fusion ASM busy guard: previous {prev_kind} timed out {cur_t - ts:.0f}s ago "
                 f"and Autodesk Fusion is still at {cpu:.1f}% CPU (>{cpu_threshold:.0f}%). "
-                "Wait with `AwaitShell` until Fusion CPU drops idle before queuing another mutation."
+                f"Wait with `AwaitShell` until Fusion CPU drops idle before queuing another {call_kind} call."
             ),
         }
     # Fusion is idle/restarted; clear the marker cleanly.
@@ -2332,14 +2360,29 @@ def _check_readonly_script_mutations(script: str) -> list:
     for node in ro_nodes:
         if isinstance(node, ast.Import):
             for a in node.names:
-                if str(a.name or "").split(".", 1)[0] in _RO_BANNED_IMPORTS:
-                    _add(node, f"Blocked import `{a.name}` inside `readOnly: true` script.")
+                top_imp = str(a.name or "").split(".", 1)[0]
+                if top_imp in _RO_BANNED_IMPORTS:
+                    if top_imp == "runpy":
+                        _add(
+                            node,
+                            f"Blocked import `{a.name}` inside `readOnly: true` script "
+                            f"(inline read-only inspection directly, or use `readOnly: false` with the 2-statement loader:\n{_CAD_JOB_LOADER_TEMPLATE}).",
+                        )
+                    else:
+                        _add(node, f"Blocked import `{a.name}` inside `readOnly: true` script.")
                 if a.asname and a.asname in _RO_BANNED_SYMBOLS:
                     _add(node, f"Blocked import alias `{a.asname}` inside `readOnly: true` script.")
         elif isinstance(node, ast.ImportFrom):
             mod, top = str(node.module or ""), str(node.module or "").split(".", 1)[0]
             if top in _RO_BANNED_IMPORTS:
-                _add(node, f"Blocked `from {mod} import ...` inside `readOnly: true` script.")
+                if top == "runpy":
+                    _add(
+                        node,
+                        f"Blocked `from {mod} import ...` inside `readOnly: true` script "
+                        f"(inline read-only inspection directly, or use `readOnly: false` with the 2-statement loader:\n{_CAD_JOB_LOADER_TEMPLATE}).",
+                    )
+                else:
+                    _add(node, f"Blocked `from {mod} import ...` inside `readOnly: true` script.")
                 continue
             for a in node.names:
                 nm = str(a.name or "")
@@ -2459,7 +2502,12 @@ def _check_readonly_script_mutations(script: str) -> list:
                         mode_a is None or (isinstance(mode_a, ast.Constant) and isinstance(mode_a.value, str) and mode_a.value in ("r", "rt", "rb", "rU"))
                     )
                     if not is_read and (has_star or has_kwstar or not _safe_path_expr(path_a)):
-                        _add(node, "Blocked `open()` write outside `/tmp/cad_cleanup`, `/tmp/cad_parity_baseline`, or `/tmp/cad_readonly` (or targeting `run_state`).")
+                        _add(
+                            node,
+                            "Blocked `open()` write outside `/tmp/cad_cleanup`, `/tmp/cad_parity_baseline`, or `/tmp/cad_readonly` "
+                            "(or targeting `run_state`); write to a constant path under `/tmp/cad_readonly/<filename>` instead "
+                            "(e.g. `open('/tmp/cad_readonly/report.json', 'w')`).",
+                        )
                 elif call_name == "getattr":
                     a1 = node.args[1] if len(node.args) >= 2 else None
                     val = a1.value if isinstance(a1, ast.Constant) and isinstance(a1.value, str) else ""
@@ -2576,6 +2624,97 @@ def _extract_compile_part_candidates(script: str) -> tuple[list[str], bool]:
     return names, allow_retry
 
 
+_BASELINE_HYGIENE_RE = re.compile(
+    r"ungrouped[_\s]+custom[_\s]+timeline|untrimmed[_\s]+timeline",
+    re.IGNORECASE,
+)
+
+
+def _is_baseline_hygiene_failure(
+    signature: str,
+    error_snippet: str = "",
+    fail_reasons: list | None = None,
+) -> bool:
+    """True when a compile failure is strictly untouched-baseline timeline hygiene noise."""
+    reasons = [str(r) for r in (fail_reasons or []) if str(r).strip()]
+    if reasons:
+        return all(bool(_BASELINE_HYGIENE_RE.search(r)) for r in reasons)
+    sig = str(signature or "")
+    if _BASELINE_HYGIENE_RE.search(sig):
+        return True
+    sig_low = sig.strip().lower()
+    if (
+        (not sig_low or sig_low in ("compilefail:hygiene", "compilefail:verdict_fail", "unknown"))
+        and _BASELINE_HYGIENE_RE.search(str(error_snippet or ""))
+    ):
+        return True
+    return False
+
+
+def _recent_part_failures(
+    conv_id: str,
+    part_key: str,
+    max_count: int,
+    retry_state_entry: dict | None = None,
+) -> tuple[int, list[str]]:
+    """Return `(baseline_hygiene_count, recent_signatures)` for recent consecutive compile failures of `part_key`."""
+    events = _read_conv_events_tail(conv_id)
+    pkey = str(part_key or "").strip().lower()
+
+    def _collect(part_scoped: bool) -> list[dict]:
+        streak: list[dict] = []
+        for rec in events:
+            hook = str(rec.get("hook") or "")
+            if hook not in ("postToolUse", "postToolUseFailure"):
+                continue
+            status = str(rec.get("status") or "").lower()
+            ph = str(rec.get("part_hint") or "").strip().lower()
+            sp = str(rec.get("script_path") or "").strip().lower()
+            sig = str(rec.get("signature") or "")
+            cat = str(rec.get("category") or "").lower()
+            if part_scoped:
+                matched = bool(pkey) and (
+                    ph == pkey
+                    or (ph and (pkey in ph or ph in pkey))
+                    or f"/{pkey}.py" in sp
+                    or f"_{pkey}.py" in sp
+                )
+            else:
+                matched = (cat == "compile_fail") or sig.startswith("CompileFail:") or (status == "ok" and rec.get("read_only") is False)
+            if not matched:
+                continue
+            if status == "ok":
+                streak.clear()
+            elif status in ("fail", "timeout"):
+                streak.append(rec)
+        return streak[-max_count:] if max_count > 0 else streak
+
+    matched_fails = _collect(part_scoped=True)
+    if not matched_fails:
+        matched_fails = _collect(part_scoped=False)
+
+    if matched_fails:
+        hygiene_cnt = sum(
+            1
+            for ev in matched_fails
+            if _is_baseline_hygiene_failure(
+                str(ev.get("signature") or ""),
+                str(ev.get("error_snippet") or ""),
+                ev.get("fail_reasons") if isinstance(ev.get("fail_reasons"), list) else None,
+            )
+        )
+        sigs = [str(ev.get("signature") or "unknown") for ev in matched_fails]
+        return hygiene_cnt, sigs
+
+    if isinstance(retry_state_entry, dict):
+        rs_sig = str(retry_state_entry.get("signature") or "")
+        if rs_sig:
+            rs_cnt = min(max(1, int(retry_state_entry.get("count", 1))), max_count)
+            hyg_cnt = rs_cnt if _is_baseline_hygiene_failure(rs_sig) else 0
+            return hyg_cnt, [rs_sig]
+    return 0, []
+
+
 def _check_retry_circuit_breaker(payload: dict, script: str) -> dict | None:
     """Fail-open check against per-conversation retry_state; denies 3rd+ identical failing attempt or 3-failure per-part compile budget."""
     try:
@@ -2591,11 +2730,17 @@ def _check_retry_circuit_breaker(payload: dict, script: str) -> dict | None:
             if st.get("script_hash") == h:
                 cnt = st.get("count", 0)
                 sig = st.get("signature", "unknown")
+                extra_hint = ""
+                if _is_baseline_hygiene_failure(sig):
+                    extra_hint = (
+                        " This signature is untouched-baseline timeline hygiene noise (not a part geometry failure); "
+                        "pass `check_global=False` to `compile_part()` or declare `baseline_tl_end` in the brief."
+                    )
                 return {
                     "line": 1,
                     "msg": (
                         f"Retry circuit breaker: this identical script (incl. its job/helper files) already failed "
-                        f"{cnt} times in a row with signature `{sig}`; change the code or approach. "
+                        f"{cnt} times in a row with signature `{sig}`; change the code or approach.{extra_hint} "
                         "If the Fusion document state genuinely changed since, add a line `# RETRY_REASON: <what changed>` "
                         "(which changes the fingerprint)."
                     ),
@@ -2606,13 +2751,28 @@ def _check_retry_circuit_breaker(payload: dict, script: str) -> dict | None:
                 for pname in part_names:
                     blk = _rs.part_compile_blocked(cid, pname)
                     if blk is not None:
+                        hygiene_cnt, recent_sigs = _recent_part_failures(
+                            cid, blk["part"], blk["fail_count"], retry_state_entry=st
+                        )
+                        effective_fails = max(0, int(blk["fail_count"]) - hygiene_cnt)
+                        if effective_fails < int(blk["max_fails"]):
+                            continue
+                        latest_sig = recent_sigs[-1] if recent_sigs else "unknown"
+                        hyg_note = (
+                            f" ({hygiene_cnt} untouched-baseline hygiene failure(s) excluded)"
+                            if hygiene_cnt > 0
+                            else ""
+                        )
                         return {
                             "line": 1,
                             "msg": (
                                 f"Per-part compile budget exceeded for `{blk['part']}` "
-                                f"({blk['fail_count']} consecutive `compile_part()` failures >= max {blk['max_fails']}). "
-                                "Inspect the failure/XOR overlay and ask the user before retrying "
-                                "(or add `# ALLOW_RETRY` if the user explicitly approved more attempts)."
+                                f"({effective_fails} genuine `compile_part()` failure(s) >= max {blk['max_fails']}{hyg_note}; "
+                                f"recent error signature: `{latest_sig}`). "
+                                "Next action: inspect the part geometry failure/XOR overlay and fix the spec or ask the user "
+                                "(add `# ALLOW_RETRY` if the user approved more attempts); "
+                                "for untouched-baseline timeline hygiene noise (`ungrouped_custom_timeline_item` / `untrimmed_timeline_names`), "
+                                "pass `check_global=False` to `compile_part()` or declare `baseline_tl_end` in the brief."
                             ),
                         }
         return None
@@ -2683,8 +2843,13 @@ def main() -> None:
         _deny([{"line": 1, "msg": "Empty/non-string script payload (fail-closed)."}], mode="fail_closed")
 
     doc_cid = _latest_doc_cid_for_conversation(data)
+    is_read_only = obj.get("readOnly") is True
 
-    if obj.get("readOnly") is True:
+    busy_viol = _check_fusion_busy_after_timeout(read_only=is_read_only)
+    if busy_viol is not None:
+        _deny([busy_viol], payload=data, mode="busy", doc_cid=doc_cid)
+
+    if is_read_only:
         ro_viols = _check_readonly_script_mutations(script)
         if ro_viols:
             _deny(ro_viols, payload=data, mode="readonly", doc_cid=doc_cid)
@@ -2692,10 +2857,6 @@ def main() -> None:
         if retry_viol is not None:
             _deny([retry_viol], payload=data, mode="retry", doc_cid=doc_cid)
         _allow()
-
-    busy_viol = _check_fusion_busy_after_timeout()
-    if busy_viol is not None:
-        _deny([busy_viol], payload=data, mode="busy", doc_cid=doc_cid)
 
     violations = lint_fusion_script(script, _doc_cid=doc_cid)
     if violations:

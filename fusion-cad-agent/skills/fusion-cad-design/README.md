@@ -82,8 +82,10 @@ flowchart LR
 
 - **Live ±5% Parameter Stress Test:** Every user parameter is varied **one at a time** to verify clean rebuilds and real geometric movement. Dead knobs or parameters cutting open air fail automatically.
 - **Semantic Role Check:** A fillet parameter cannot silently drive a plate thickness, and a wall-thickness parameter cannot drive a chamfer.
-- **No Hidden Sub-Assembly Crashes:** Interference detection unwraps organizational sub-assemblies so custom↔custom, custom↔hardware, and hardware↔hardware collisions are always caught.
-- **Native Linked Fasteners Only:** Standard screws, bolts, nuts, and washers are discovered and inserted directly from Fusion's hub `Standard Components` library (`find_standard_fasteners()` / `insert_standard_fastener()`). Hand-modeled catalog fasteners and unwaived external `≤ M12` threads fail pre-flight, `add_thread()`, and live hygiene audits unless explicitly waived (`custom_fastener`).
+- **No Hidden Sub-Assembly Crashes & Fast AABB Filtering:** Interference detection unwraps organizational sub-assemblies so custom↔custom, custom↔hardware, and hardware↔hardware collisions are caught, while 3D AABB pre-filtering and intra-baseline COTS pair skipping keep dense PCB assemblies fast.
+- **Mechatronics Topology, Open-Spine Default & Fail-Closed COTS Shifts:** Multi-board builds map PCB connectors (`J*`/`CN*`/`USB`/`MT*`), plug access vectors, harness corridors, and `enclosure_role` (`"spine" | "cover" | "integrated"`) up front, validate a Stage 1 massing shot before full compile, and reposition COTS sub-assemblies via `shift_cots_assembly()` with recursive descendant drift (`±0.05 mm`) and mirror-symmetry checks.
+- **Native Linked Fasteners & Stack-Up Mechanics:** Available hub `Standard Components` are inspected first via `list_cached_fasteners()` / `find_standard_fasteners()` and inserted via `insert_standard_fastener()` (uncached sizes go into `brief["bom_hardware"]` instead of silently downsizing). Hand-modeled catalog fasteners and unwaived external `≤ M12` threads fail automatically, and `audit_fastener_stackup()` verifies perpendicular planar head bearing seats (`|dot(n, axis)| >= 0.99`), `>= 0.50 mm` radial bearing ledges (or washers), `>= 1.0× D` thread engagement, and zero PCB shank terminations.
+- **Brownfield Baseline Scoping:** Declaring `baseline_tl_end` and `baseline_occurrences` in `DesignBrief` partitions `new_design_fail_reasons` from pre-existing `baseline_cots_findings` so untouched legacy items do not poison new-part compile gates.
 
 ---
 
@@ -155,16 +157,16 @@ flowchart LR
 <summary><strong>Under the Hood (Maintainer Reference & Offline Test Suite)</strong></summary>
 
 - **6 Automatic Lifecycle Hooks (`~/.cursor/hooks/` + shared `_hook_common.py`):**
-  - `fusion-cad-guard.py` (`preToolUse`, fail-closed, supports `CallDynamicTool`) — blocks banned APIs, unsafe blend chamfers, wrong SDK argument counts across split modules, `verify=False`, `strict_hygiene=False`, `>200`-line inline scripts, `readOnly` document-taint mutations, saving failing models, per-part compile retry loops, and stacked calls during a timeout.
+  - `fusion-cad-guard.py` (`preToolUse`, fail-closed, supports `CallDynamicTool`) — blocks banned APIs, unsafe blend chamfers, wrong SDK argument counts across split modules, `verify=False`, `strict_hygiene=False`, `>200`-line inline scripts, `readOnly` document-taint mutations, saving failing models, per-part compile retry loops (excluding untouched-baseline timeline noise), and stacked mutating or `readOnly` calls while Fusion CPU is pegged after a timeout.
   - `cad-round-budget.py` (`subagentStart`) — enforces the 3-round refinement cap per part with per-conversation file-locked counters.
-  - `cad-timeout-guard.py` (`postToolUseFailure`) — writes the timeout lock when Fusion fails to respond.
+  - `cad-timeout-guard.py` (`postToolUseFailure`) — writes the timeout lock (with `read_only` metadata) when Fusion fails to respond.
   - `cad-telemetry.py` (`postToolUse`) — records parent and worker tool calls, `read_only` status, and per-part compile attempts for failure diagnostics.
   - `cad-after-edit-test.py` (`afterFileEdit`) — auto-runs targeted unit tests after any edit to toolchain scripts or hooks.
   - `cad-verdict-gate.py` (`stop`) — blocks false `PASS` claims and enforces fail-closed `clean_fingerprint` matching against independent Mode 1 or Mode 2 `review_signoff.json` (with automatic single custom part exemption).
 - **Shared Engine (`fusion-cad-design/scripts/`):**
-  - Core facades and helpers: `cad_sdk.py` (`_sdk_signoff.py`, `_sdk_blends.py`), `audit_design.py` (`_audit_hygiene.py`, `_audit_report.py`), `cad_parity.py` (`_parity_math.py`, `_parity_triptych.py`), `shape2d.py` (`_shape2d_geom.py`), `cad_compiler.py`, `cad_blueprint.py`, `cad_edit.py`, `cad_cleanup.py`, `_geom_math.py`, `_cg_render.py`, `_part_visuals.py`.
+  - Core facades and helpers: `cad_sdk.py` (`_sdk_signoff.py`, `_sdk_blends.py` — including `shift_cots_assembly()`, `list_cached_fasteners()`, `verify_assembly_signoff()`, and `render_signoff_sheets()`), `audit_design.py` (`_audit_hygiene.py`, `_audit_report.py` — including `audit_fastener_stackup()`, baseline scoping, and AABB interference pre-filtering), `cad_parity.py` (`_parity_math.py`, `_parity_triptych.py`), `shape2d.py` (`_shape2d_geom.py`), `cad_compiler.py`, `cad_blueprint.py` (offline escape-fn arity, `operation`, `holes`, and midplane validation), `cad_edit.py`, `cad_cleanup.py`, `_geom_math.py`, `_cg_render.py`, `_part_visuals.py`.
   - Telemetry & guard tooling: `mcp_failure_report.py`, `retry_state.py`, `fusion_api_index.py`.
-- **Run full offline self-test (332 unit tests, ~8.5 seconds, zero warnings, no Fusion needed):**
+- **Run full offline self-test (373 unit tests, ~9.5 seconds, zero warnings, no Fusion needed):**
   ```bash
   python3 -W error -m unittest discover -s ~/.cursor/skills/fusion-cad-design/tests -p "test_*.py" -v
   ```

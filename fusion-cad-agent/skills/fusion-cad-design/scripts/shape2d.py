@@ -427,9 +427,16 @@ def _draw_leaf_into_sketch(
         if _is_symbolic_val(leaf.h):
             dh.parameter.expression = to_expr(leaf.h)
         # Anchor lower-left corner cleanly to origin (expr-bound only if cx/cy/w/h are symbolic)
-        x0_expr = f"({to_expr(leaf.cx)}) - ({to_expr(leaf.w)}) / 2" if (_is_symbolic_val(leaf.cx) or _is_symbolic_val(leaf.w)) else x0
-        y0_expr = f"({to_expr(leaf.cy)}) - ({to_expr(leaf.h)}) / 2" if (_is_symbolic_val(leaf.cy) or _is_symbolic_val(leaf.h)) else y0
+        is_sym_x = _is_symbolic_val(leaf.cx) or _is_symbolic_val(leaf.w)
+        is_sym_y = _is_symbolic_val(leaf.cy) or _is_symbolic_val(leaf.h)
+        x0_expr = f"({to_expr(leaf.cx)}) - ({to_expr(leaf.w)}) / 2" if is_sym_x else x0
+        x1_expr = f"({to_expr(leaf.cx)}) + ({to_expr(leaf.w)}) / 2" if is_sym_x else x1
+        y0_expr = f"({to_expr(leaf.cy)}) - ({to_expr(leaf.h)}) / 2" if is_sym_y else y0
+        y1_expr = f"({to_expr(leaf.cy)}) + ({to_expr(leaf.h)}) / 2" if is_sym_y else y1
         _dim_point_to_origin(sk, l_bot.startSketchPoint, x0_expr, y0_expr, x0, y0, sketch_state=st)
+        _record_point_ref(st, l_bot.endSketchPoint, x1_expr, y0_expr, x1, y0, False, False)
+        _record_point_ref(st, l_rgt.endSketchPoint, x1_expr, y1_expr, x1, y1, False, False)
+        _record_point_ref(st, l_top.endSketchPoint, x0_expr, y1_expr, x0, y1, False, False)
 
     elif isinstance(leaf, TangentHull):
         sk_circles = []
@@ -557,6 +564,125 @@ def _draw_leaf_into_sketch(
         arcs = sk.sketchCurves.sketchArcs
         x0, x1 = cx_mm - 0.5 * w_mm, cx_mm + 0.5 * w_mm
         y0, y1 = cy_mm - 0.5 * h_mm, cy_mm + 0.5 * h_mm
+        w_straight = w_mm - 2.0 * r_mm
+        h_straight = h_mm - 2.0 * r_mm
+        is_sym_x = _is_symbolic_val(leaf.cx) or _is_symbolic_val(leaf.w)
+        is_sym_y = _is_symbolic_val(leaf.cy) or _is_symbolic_val(leaf.h)
+        is_sym_r = _is_symbolic_val(leaf.r)
+        x0_v: Val = f"({to_expr(leaf.cx)}) - ({to_expr(leaf.w)}) / 2" if is_sym_x else x0
+        x1_v: Val = f"({to_expr(leaf.cx)}) + ({to_expr(leaf.w)}) / 2" if is_sym_x else x1
+        y0_v: Val = f"({to_expr(leaf.cy)}) - ({to_expr(leaf.h)}) / 2" if is_sym_y else y0
+        y1_v: Val = f"({to_expr(leaf.cy)}) + ({to_expr(leaf.h)}) / 2" if is_sym_y else y1
+
+        if w_straight <= 1e-3 and h_straight <= 1e-3:
+            r_eff = 0.5 * min(w_mm, h_mm)
+            r_cir_v: Val = f"min(({to_expr(leaf.w)}), ({to_expr(leaf.h)})) / 2" if (_is_symbolic_val(leaf.w) or _is_symbolic_val(leaf.h)) else r_eff
+            _draw_circle_constrained(
+                sk, leaf.cx, leaf.cy, r_cir_v, design, circle_cache,
+                eval_cache=eval_cache, sketch_state=st,
+            )
+            return
+
+        if h_straight <= 1e-3:
+            r_st = 0.5 * h_mm
+            r_st_v: Val = f"({to_expr(leaf.h)}) / 2" if _is_symbolic_val(leaf.h) else r_st
+            cx_l, cx_r = x0 + r_st, x1 - r_st
+            cx_l_v: Val = f"({x0_v}) + ({to_expr(r_st_v)})" if (is_sym_x or _is_symbolic_val(leaf.h)) else cx_l
+            cx_r_v: Val = f"({x1_v}) - ({to_expr(r_st_v)})" if (is_sym_x or _is_symbolic_val(leaf.h)) else cx_r
+            l_bot = lines.addByTwoPoints(
+                adsk.core.Point3D.create(cx_l * MM, y0 * MM, 0),
+                adsk.core.Point3D.create(cx_r * MM, y0 * MM, 0),
+            )
+            a_rgt = arcs.addByCenterStartSweep(
+                adsk.core.Point3D.create(cx_r * MM, cy_mm * MM, 0), l_bot.endSketchPoint, math.pi
+            )
+            l_top = lines.addByTwoPoints(a_rgt.endSketchPoint, adsk.core.Point3D.create(cx_l * MM, y1 * MM, 0))
+            a_lft = arcs.addByThreePoints(
+                l_top.endSketchPoint, adsk.core.Point3D.create(x0 * MM, cy_mm * MM, 0), l_bot.startSketchPoint
+            )
+            gc.addHorizontal(l_bot); gc.addHorizontal(l_top)
+            gc.addTangent(l_bot, a_rgt); gc.addTangent(a_rgt, l_top)
+            gc.addTangent(l_top, a_lft); gc.addTangent(a_lft, l_bot)
+            gc.addEqual(a_rgt, a_lft)
+            dr = dims.addRadialDimension(a_rgt, adsk.core.Point3D.create((x1 + 2.0) * MM, cy_mm * MM, 0))
+            if _is_symbolic_val(r_st_v):
+                dr.parameter.expression = to_expr(r_st_v)
+            dw = dims.addDistanceDimension(
+                l_bot.startSketchPoint, l_bot.endSketchPoint,
+                adsk.fusion.DimensionOrientations.HorizontalDimensionOrientation,
+                adsk.core.Point3D.create(cx_mm * MM, (y0 - 4.0) * MM, 0),
+            )
+            if _is_symbolic_val(leaf.w) or _is_symbolic_val(leaf.h):
+                dw.parameter.expression = f"({to_expr(leaf.w)}) - ({to_expr(leaf.h)})"
+            c_diag = lines.addByTwoPoints(a_lft.centerSketchPoint, a_rgt.centerSketchPoint)
+            c_diag.isConstruction = True
+            mid_pt = sk.sketchPoints.add(adsk.core.Point3D.create(cx_mm * MM, cy_mm * MM, 0))
+            gc.addMidPoint(mid_pt, c_diag)
+            _dim_point_to_origin(sk, mid_pt, leaf.cx, leaf.cy, cx_mm, cy_mm, sketch_state=st)
+            for pt, xv, yv, xm, ym in (
+                (l_bot.startSketchPoint, cx_l_v, y0_v, cx_l, y0),
+                (l_bot.endSketchPoint, cx_r_v, y0_v, cx_r, y0),
+                (l_top.startSketchPoint, cx_r_v, y1_v, cx_r, y1),
+                (l_top.endSketchPoint, cx_l_v, y1_v, cx_l, y1),
+            ):
+                _record_point_ref(st, pt, xv, yv, xm, ym, False, False)
+            if arc_refs is not None:
+                arc_refs.append({"arc": a_rgt, "center": a_rgt.centerSketchPoint, "cx": cx_r, "cy": cy_mm, "cx_val": cx_r_v, "cy_val": leaf.cy, "r": r_st, "r_val": r_st_v, "has_radial_dim": True})
+                arc_refs.append({"arc": a_lft, "center": a_lft.centerSketchPoint, "cx": cx_l, "cy": cy_mm, "cx_val": cx_l_v, "cy_val": leaf.cy, "r": r_st, "r_val": r_st_v, "has_radial_dim": False})
+            return
+
+        if w_straight <= 1e-3:
+            r_st = 0.5 * w_mm
+            r_st_v = f"({to_expr(leaf.w)}) / 2" if _is_symbolic_val(leaf.w) else r_st
+            cy_b, cy_t = y0 + r_st, y1 - r_st
+            cy_b_v: Val = f"({y0_v}) + ({to_expr(r_st_v)})" if (is_sym_y or _is_symbolic_val(leaf.w)) else cy_b
+            cy_t_v: Val = f"({y1_v}) - ({to_expr(r_st_v)})" if (is_sym_y or _is_symbolic_val(leaf.w)) else cy_t
+            l_rgt = lines.addByTwoPoints(
+                adsk.core.Point3D.create(x1 * MM, cy_b * MM, 0),
+                adsk.core.Point3D.create(x1 * MM, cy_t * MM, 0),
+            )
+            a_top = arcs.addByCenterStartSweep(
+                adsk.core.Point3D.create(cx_mm * MM, cy_t * MM, 0), l_rgt.endSketchPoint, math.pi
+            )
+            l_lft = lines.addByTwoPoints(a_top.endSketchPoint, adsk.core.Point3D.create(x0 * MM, cy_b * MM, 0))
+            a_bot = arcs.addByThreePoints(
+                l_lft.endSketchPoint, adsk.core.Point3D.create(cx_mm * MM, y0 * MM, 0), l_rgt.startSketchPoint
+            )
+            gc.addVertical(l_rgt); gc.addVertical(l_lft)
+            gc.addTangent(l_rgt, a_top); gc.addTangent(a_top, l_lft)
+            gc.addTangent(l_lft, a_bot); gc.addTangent(a_bot, l_rgt)
+            gc.addEqual(a_top, a_bot)
+            dr = dims.addRadialDimension(a_top, adsk.core.Point3D.create(cx_mm * MM, (y1 + 2.0) * MM, 0))
+            if _is_symbolic_val(r_st_v):
+                dr.parameter.expression = to_expr(r_st_v)
+            dh = dims.addDistanceDimension(
+                l_rgt.startSketchPoint, l_rgt.endSketchPoint,
+                adsk.fusion.DimensionOrientations.VerticalDimensionOrientation,
+                adsk.core.Point3D.create((x1 + 4.0) * MM, cy_mm * MM, 0),
+            )
+            if _is_symbolic_val(leaf.h) or _is_symbolic_val(leaf.w):
+                dh.parameter.expression = f"({to_expr(leaf.h)}) - ({to_expr(leaf.w)})"
+            c_diag = lines.addByTwoPoints(a_bot.centerSketchPoint, a_top.centerSketchPoint)
+            c_diag.isConstruction = True
+            mid_pt = sk.sketchPoints.add(adsk.core.Point3D.create(cx_mm * MM, cy_mm * MM, 0))
+            gc.addMidPoint(mid_pt, c_diag)
+            _dim_point_to_origin(sk, mid_pt, leaf.cx, leaf.cy, cx_mm, cy_mm, sketch_state=st)
+            for pt, xv, yv, xm, ym in (
+                (l_rgt.startSketchPoint, x1_v, cy_b_v, x1, cy_b),
+                (l_rgt.endSketchPoint, x1_v, cy_t_v, x1, cy_t),
+                (l_lft.startSketchPoint, x0_v, cy_t_v, x0, cy_t),
+                (l_lft.endSketchPoint, x0_v, cy_b_v, x0, cy_b),
+            ):
+                _record_point_ref(st, pt, xv, yv, xm, ym, False, False)
+            if arc_refs is not None:
+                arc_refs.append({"arc": a_top, "center": a_top.centerSketchPoint, "cx": cx_mm, "cy": cy_t, "cx_val": leaf.cx, "cy_val": cy_t_v, "r": r_st, "r_val": r_st_v, "has_radial_dim": True})
+                arc_refs.append({"arc": a_bot, "center": a_bot.centerSketchPoint, "cx": cx_mm, "cy": cy_b, "cx_val": leaf.cx, "cy_val": cy_b_v, "r": r_st, "r_val": r_st_v, "has_radial_dim": False})
+            return
+
+        x0_r_v: Val = f"({x0_v}) + ({to_expr(leaf.r)})" if (is_sym_x or is_sym_r) else (x0 + r_mm)
+        x1_r_v: Val = f"({x1_v}) - ({to_expr(leaf.r)})" if (is_sym_x or is_sym_r) else (x1 - r_mm)
+        y0_r_v: Val = f"({y0_v}) + ({to_expr(leaf.r)})" if (is_sym_y or is_sym_r) else (y0 + r_mm)
+        y1_r_v: Val = f"({y1_v}) - ({to_expr(leaf.r)})" if (is_sym_y or is_sym_r) else (y1 - r_mm)
         p_bl_x = adsk.core.Point3D.create((x0 + r_mm) * MM, y0 * MM, 0)
         p_br_x = adsk.core.Point3D.create((x1 - r_mm) * MM, y0 * MM, 0)
         p_tr_y = adsk.core.Point3D.create(x1 * MM, (y1 - r_mm) * MM, 0)
@@ -569,7 +695,12 @@ def _draw_leaf_into_sketch(
         l_top = lines.addByTwoPoints(a_tr.endSketchPoint, p_tl_x)
         a_tl = arcs.addByCenterStartSweep(adsk.core.Point3D.create((x0 + r_mm) * MM, (y1 - r_mm) * MM, 0), l_top.endSketchPoint, 0.5 * math.pi)
         l_lft = lines.addByTwoPoints(a_tl.endSketchPoint, p_bl_y)
-        a_bl = arcs.addByThreePoints(l_lft.endSketchPoint, adsk.core.Point3D.create((x0 + r_mm * (1 - 0.7071)) * MM, (y0 + r_mm * (1 - 0.7071)) * MM, 0), l_bot.startSketchPoint)
+        bl_mid_off = r_mm * (1.0 - math.sqrt(0.5))
+        a_bl = arcs.addByThreePoints(
+            l_lft.endSketchPoint,
+            adsk.core.Point3D.create((x0 + bl_mid_off) * MM, (y0 + bl_mid_off) * MM, 0),
+            l_bot.startSketchPoint,
+        )
         gc.addHorizontal(l_bot); gc.addHorizontal(l_top)
         gc.addVertical(l_rgt); gc.addVertical(l_lft)
         for ln_a, ar, ln_b in ((l_bot, a_br, l_rgt), (l_rgt, a_tr, l_top), (l_top, a_tl, l_lft), (l_lft, a_bl, l_bot)):
@@ -592,6 +723,37 @@ def _draw_leaf_into_sketch(
         mid_pt = sk.sketchPoints.add(adsk.core.Point3D.create(cx_mm * MM, cy_mm * MM, 0))
         gc.addMidPoint(mid_pt, c_diag)
         _dim_point_to_origin(sk, mid_pt, leaf.cx, leaf.cy, cx_mm, cy_mm, sketch_state=st)
+        # Track all 8 corner tangent endpoints and all 4 corner arcs so deferred solver repair
+        # covers RoundedRect identically to Loop2D/RoundedPoly (including inside Boolean Subtract trees).
+        for pt, xv, yv, xm, ym in (
+            (l_bot.startSketchPoint, x0_r_v, y0_v, x0 + r_mm, y0),
+            (l_bot.endSketchPoint, x1_r_v, y0_v, x1 - r_mm, y0),
+            (l_rgt.startSketchPoint, x1_v, y0_r_v, x1, y0 + r_mm),
+            (l_rgt.endSketchPoint, x1_v, y1_r_v, x1, y1 - r_mm),
+            (l_top.startSketchPoint, x1_r_v, y1_v, x1 - r_mm, y1),
+            (l_top.endSketchPoint, x0_r_v, y1_v, x0 + r_mm, y1),
+            (l_lft.startSketchPoint, x0_v, y1_r_v, x0, y1 - r_mm),
+            (l_lft.endSketchPoint, x0_v, y0_r_v, x0, y0 + r_mm),
+        ):
+            _record_point_ref(st, pt, xv, yv, xm, ym, False, False)
+        if arc_refs is not None:
+            for ar, cxv, cyv, acx, acy, has_rd in (
+                (a_br, x1_r_v, y0_r_v, x1 - r_mm, y0 + r_mm, True),
+                (a_tr, x1_r_v, y1_r_v, x1 - r_mm, y1 - r_mm, False),
+                (a_tl, x0_r_v, y1_r_v, x0 + r_mm, y1 - r_mm, False),
+                (a_bl, x0_r_v, y0_r_v, x0 + r_mm, y0 + r_mm, False),
+            ):
+                arc_refs.append({
+                    "arc": ar,
+                    "center": ar.centerSketchPoint,
+                    "cx": acx,
+                    "cy": acy,
+                    "cx_val": cxv,
+                    "cy_val": cyv,
+                    "r": r_mm,
+                    "r_val": leaf.r,
+                    "has_radial_dim": has_rd,
+                })
 
     elif isinstance(leaf, (RoundedPoly, Loop2D)):
         arcs = sk.sketchCurves.sketchArcs
@@ -1073,6 +1235,17 @@ def _can_safely_defer_sketch_compute(sk, *, is_new_sketch: bool = False) -> bool
     return True
 
 
+def _arc_has_radial_dim(sk, arc) -> bool:
+    dims = getattr(sk, "sketchDimensions", None)
+    if dims is not None and hasattr(dims, "count") and hasattr(dims, "item"):
+        for i in range(dims.count):
+            d = dims.item(i)
+            ent = getattr(d, "entity", None)
+            if ent is not None and _same_sketch_entity(ent, arc):
+                return True
+    return False
+
+
 def _repair_unconstrained_sketch_points(
     sk,
     st: Dict[str, Any],
@@ -1080,7 +1253,7 @@ def _repair_unconstrained_sketch_points(
     *,
     is_new_sketch: bool = False,
 ) -> None:
-    """Repair any unconstrained Circle, TangentHull, Polygon, Loop2D, arc-center, or hole points (deferred when safe)."""
+    """Repair any unconstrained Circle, TangentHull, Polygon, RoundedRect, Loop2D, arc-center/radius, or hole points (deferred when safe)."""
     tracked_pts = [
         rec for rec in st["point_refs"]
         if getattr(rec[0], "isValid", True) and not getattr(rec[0], "isFullyConstrained", True)
@@ -1092,6 +1265,11 @@ def _repair_unconstrained_sketch_points(
         a_ref for a_ref in arc_refs
         if not getattr(a_ref["center"], "isFullyConstrained", True)
         and not _in_point_set(a_ref["center"], tracked_keys, tracked_fallback)
+    ]
+    unconstrained_arc_curves = [
+        a_ref for a_ref in arc_refs
+        if getattr(a_ref["arc"], "isValid", True)
+        and not getattr(a_ref["arc"], "isFullyConstrained", True)
     ]
 
     # Pick up any unconstrained standalone hole points present in sk.sketchPoints
@@ -1116,7 +1294,7 @@ def _repair_unconstrained_sketch_points(
             if geom is not None:
                 standalone_holes.append((sp, geom.x / MM, geom.y / MM))
 
-    if not tracked_pts and not unconstrained_arcs and not standalone_holes:
+    if not tracked_pts and not unconstrained_arcs and not unconstrained_arc_curves and not standalone_holes:
         return
 
     def _failed_axes_for(pt) -> set:
@@ -1172,12 +1350,34 @@ def _repair_unconstrained_sketch_points(
         for a_ref in unconstrained_arcs:
             cpt = a_ref["center"]
             cx, cy = a_ref["cx"], a_ref["cy"]
+            cx_v = a_ref.get("cx_val", cx)
+            cy_v = a_ref.get("cy_val", cy)
             rx, ry = _repair_axes(cpt, True, True)
             _dim_point_to_origin(
-                sk, cpt, cx, cy, cx, cy,
+                sk, cpt, cx_v, cy_v, cx, cy,
                 pin_x=rx, pin_y=ry,
                 sketch_state=st, record_point=False, repair_mode=True,
             )
+        dims = getattr(sk, "sketchDimensions", None)
+        for a_ref in unconstrained_arc_curves:
+            arc = a_ref["arc"]
+            if getattr(arc, "isFullyConstrained", True):
+                continue
+            if dims is None or not hasattr(dims, "addRadialDimension") or a_ref.get("has_radial_dim") or _arc_has_radial_dim(sk, arc):
+                continue
+            r_mm = float(a_ref.get("r", 1.0))
+            cx, cy = float(a_ref["cx"]), float(a_ref["cy"])
+            try:
+                dr = dims.addRadialDimension(
+                    arc,
+                    adsk.core.Point3D.create((cx + r_mm * 0.7071) * MM, (cy + r_mm * 0.7071) * MM, 0),
+                )
+                r_val = a_ref.get("r_val", r_mm)
+                if _is_symbolic_val(r_val):
+                    dr.parameter.expression = to_expr(r_val)
+            except RuntimeError as exc:
+                if not _is_over_constraint_error(exc):
+                    raise
     finally:
         if should_defer and bool(getattr(sk, "isComputeDeferred", False)) != prev_deferred:
             sk.isComputeDeferred = prev_deferred

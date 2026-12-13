@@ -151,12 +151,63 @@ def set_clean_viewport_state(design: adsk.fusion.Design) -> dict:
     }
 
 
+def _resolve_hide_occs(design, hide_occs) -> Tuple[List[Any], List[str]]:
+    """Normalize `hide_occs` entries (Occurrence objects or string names) into live Occurrence objects."""
+    if hide_occs is None:
+        return [], []
+    raw_items = [hide_occs] if isinstance(hide_occs, str) else list(hide_occs)
+    root = getattr(design, "rootComponent", None) if design is not None else None
+    resolved: List[Any] = []
+    unresolved: List[str] = []
+
+    def _lookup_by_name(name: str) -> Any:
+        if root is None:
+            return None
+        if hasattr(root, "occurrences") and hasattr(root, "allOccurrences"):
+            try:
+                return _sdk().find_occ(root, name)
+            except Exception:
+                return None
+        occs = getattr(root, "occurrences", None)
+        if occs is not None and hasattr(occs, "count"):
+            want = name.strip().lower()
+            for idx in range(int(getattr(occs, "count", 0) or 0)):
+                o = occs.item(idx)
+                on = str(getattr(o, "name", "") or "").strip().lower()
+                comp = getattr(o, "component", None)
+                cn = str(getattr(comp, "name", "") or "").strip().lower() if comp is not None else ""
+                if want in (on, cn) or on.split(":")[0] == want:
+                    return o
+        return None
+
+    for item in raw_items:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            found = _lookup_by_name(item)
+            if found is not None and hasattr(found, "isLightBulbOn"):
+                resolved.append(found)
+            else:
+                unresolved.append(item)
+        elif hasattr(item, "isLightBulbOn"):
+            resolved.append(item)
+        elif isinstance(getattr(item, "name", None), str):
+            found = _lookup_by_name(item.name)
+            if found is not None and hasattr(found, "isLightBulbOn"):
+                resolved.append(found)
+            else:
+                unresolved.append(item.name)
+        else:
+            unresolved.append(str(item))
+    return resolved, unresolved
+
+
 def capture_views(
     path_prefix: str,
     up_axis=(0.0, 1.0, 0.0),
     width: int = 640,
     height: int = 640,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
+    hide_occs: Optional[Sequence[Any]] = None,
     views: Sequence[str] = ("iso", "front", "top", "iso_rear_bottom"),
     fmt: str = "jpg",
     anti_aliased: bool = True,
@@ -175,7 +226,8 @@ def capture_views(
     saved_glyphs = []
     try:
         if hide_occs:
-            for o in hide_occs:
+            norm_hide, _ = _resolve_hide_occs(des, hide_occs)
+            for o in norm_hide:
                 saved_vis.append((o, o.isLightBulbOn))
                 o.isLightBulbOn = False
 
@@ -319,13 +371,19 @@ def capture_composite_sheet(
             tile_paths.append(_snap(_dir(-1, -1, -1), f"{tile_prefix}_1_rear.jpg"))
 
         if hide_occs:
-            for o in hide_occs:
+            norm_hide, _ = _resolve_hide_occs(design, hide_occs)
+            for o in norm_hide:
                 saved_vis.append((o, o.isLightBulbOn))
                 o.isLightBulbOn = False
-            tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_2_internal.jpg"))
-            for o, was_on in saved_vis:
-                o.isLightBulbOn = was_on
-            saved_vis.clear()
+            if saved_vis:
+                tile_paths.append(_snap(_dir(1, 1, 1), f"{tile_prefix}_2_internal.jpg"))
+                for o, was_on in saved_vis:
+                    o.isLightBulbOn = was_on
+                saved_vis.clear()
+            elif is_strip:
+                tile_paths.append(_snap(_dir(1, 0, 0), f"{tile_prefix}_2_side.jpg"))
+            else:
+                tile_paths.append(_snap(_dir(0, 0, 1), f"{tile_prefix}_2_top.jpg"))
         elif is_strip:
             tile_paths.append(_snap(_dir(1, 0, 0), f"{tile_prefix}_2_side.jpg"))
         else:
@@ -757,6 +815,34 @@ def verify_and_capture(
     }
 
 
+def _extract_single_part_name(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    comp = getattr(item, "component", None)
+    if comp is not None:
+        cname = getattr(comp, "name", None)
+        if isinstance(cname, str) and cname.strip():
+            return cname
+    name = getattr(item, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name
+    raise TypeError(
+        f"verify_part_gate part_names elements must be str, Component, or Occurrence; got {type(item).__name__}."
+    )
+
+
+def _normalize_part_names(part_names: Any) -> List[str]:
+    if isinstance(part_names, str):
+        return [part_names]
+    if hasattr(part_names, "component") or isinstance(getattr(part_names, "name", None), str):
+        return [_extract_single_part_name(part_names)]
+    if isinstance(part_names, Sequence):
+        return [_extract_single_part_name(item) for item in part_names]
+    raise TypeError(
+        f"verify_part_gate part_names must be str, Sequence, Component, or Occurrence; got {type(part_names).__name__}."
+    )
+
+
 def verify_part_gate(
     design: adsk.fusion.Design,
     part_names,
@@ -775,15 +861,19 @@ def verify_part_gate(
     check_dfm: bool = True,
     check_coaxial: bool = True,
     check_hygiene: bool = True,
+    strict_hygiene: Optional[bool] = None,
     check_global: bool = True,
     approved_material_changes: Optional[Sequence[str]] = None,
 ) -> dict:
     """Per-part shift-left quality gate: delegates to `cad_parity.verify_part_parity()` in clean-sheet mode or runs greenfield checks."""
+    names = _normalize_part_names(part_names)
+    eff_check_hygiene = check_hygiene if strict_hygiene is None else bool(strict_hygiene)
+
     if packet_or_path is not None:
         import cad_parity as _cp
         return _cp.verify_part_parity(
             design,
-            part_names,
+            names,
             packet_or_path,
             baseline_keys=baseline_keys,
             smt_indices=smt_indices,
@@ -797,7 +887,7 @@ def verify_part_gate(
             check_neighbors=check_neighbors,
             check_dfm=check_dfm,
             check_coaxial=check_coaxial,
-            check_hygiene=check_hygiene,
+            check_hygiene=eff_check_hygiene,
             check_global=check_global,
             approved_material_changes=approved_material_changes,
         )
@@ -806,7 +896,6 @@ def verify_part_gate(
     import audit_design as _ad
 
     t0 = _time.perf_counter()
-    names = [part_names] if isinstance(part_names, str) else list(part_names)
     target_set = set(names)
     root = design.rootComponent
     brief = _sdk().load_brief(design) or {}
@@ -902,7 +991,7 @@ def verify_part_gate(
             pass
 
     timeline_hygiene = None
-    if check_hygiene:
+    if eff_check_hygiene:
         try:
             hyg_full = _ad.audit_timeline_hygiene(design, part_names=names, check_global=check_global)
             if hyg_full.get("verdict") != "PASS":
@@ -1215,21 +1304,17 @@ def _build_parity_cache_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def full_signoff_bundle(
+def _compute_assembly_signoff(
     design: adsk.fusion.Design,
     *,
-    sheet_path: str = "/tmp/clean_sheet.jpg",
     json_path: str = "/tmp/signoff_bundle.json",
     parity_packet_path: Optional[str] = None,
     triptych_path: Optional[str] = None,
+    render_triptych: bool = False,
     up_axis=None,
     stress_deltas: Optional[dict] = None,
     sweep_spec: Optional[dict] = None,
     auto_sweep: bool = True,
-    section_plane=None,
-    section_offset_mm: float = 0.0,
-    section_flip: bool = False,
-    hide_occs: Optional[Sequence[adsk.fusion.Occurrence]] = None,
     waived_regions: Optional[Sequence[dict]] = None,
     approved_dropped_orphans: Optional[Sequence[str]] = None,
     approved_material_changes: Optional[Sequence[str]] = None,
@@ -1241,9 +1326,8 @@ def full_signoff_bundle(
     tile_size: int = 320,
     resume_parity: bool = True,
     parity_cache_path: Optional[str] = None,
-) -> dict:
-    """Unified Stage-5 sign-off bundle: viewport clean, stress test, sweep, audit, parity, composite sheet, and JSON cache."""
-    from concurrent.futures import ThreadPoolExecutor
+) -> Tuple[dict, dict, Optional[str], Any]:
+    """Run deterministic Stage-5 verification (viewport clean, stress test, sweep, audit, parity) without sheet rendering."""
     import time as _time
     import audit_design as _audit_mod
 
@@ -1305,15 +1389,19 @@ def full_signoff_bundle(
 
     parity_report = None
     parity_reused_from_cache = False
+    eff_triptych_path = triptych_path
     if parity_packet_path:
         import cad_parity as _cp
-        if triptych_path is None:
-            triptych_path = os.path.join(os.path.dirname(os.path.abspath(parity_packet_path)), "parity_triptych.jpg")
+        if render_triptych:
+            if eff_triptych_path is None:
+                eff_triptych_path = os.path.join(os.path.dirname(os.path.abspath(parity_packet_path)), "parity_triptych.jpg")
+        else:
+            eff_triptych_path = None
         eff_cache_path = parity_cache_path or f"{os.path.splitext(os.path.abspath(json_path))[0]}.parity_checkpoint.json"
         cache_key = _build_parity_cache_key(
             audit_report.get("clean_fingerprint"),
             parity_packet_path,
-            triptych_path=triptych_path,
+            triptych_path=eff_triptych_path,
             waived_regions=waived_regions,
             approved_dropped_orphans=approved_dropped_orphans,
             approved_material_changes=approved_material_changes,
@@ -1353,7 +1441,7 @@ def full_signoff_bundle(
                 approved_dropped_cots=approved_dropped_cots,
                 approved_cots_replacements=approved_cots_replacements,
                 allow_same_document=allow_same_document,
-                build_triptych_path=triptych_path,
+                build_triptych_path=eff_triptych_path,
                 tile_size=tile_size,
                 precollected=precollected,
                 hide_ui_glyphs=False,
@@ -1378,160 +1466,121 @@ def full_signoff_bundle(
     if resolved_triptych and not os.path.exists(str(resolved_triptych)):
         resolved_triptych = None
 
-    if section_plane is False:
-        eff_section = None
-    elif section_plane is not None:
-        eff_section = section_plane
-    else:
-        eff_section = _sdk().auto_section_plane(design, up_axis=up_axis)
-    sheet_layout = "1x2" if parity_packet_path else "2x2"
-
-    with ThreadPoolExecutor(max_workers=2) as io_pool:
-        unlink_fut = io_pool.submit(_unlink_locked_tiles, str(resolved_triptych)) if resolved_triptych else None
-
-        sheet_out = _sdk()._call_with_supported_kwargs(
-            _sdk().capture_composite_sheet,
-            design,
-            sheet_path,
-            up_axis=up_axis,
-            tile_size=tile_size,
-            hide_occs=hide_occs,
-            section_plane=eff_section,
-            section_offset_mm=section_offset_mm,
-            section_flip=section_flip,
-            hide_ui_glyphs=False,
-            layout=sheet_layout,
+    fail_reasons = list(audit_report.get("fail_reasons", []))
+    if stress_result.get("status") == "FAIL" and not any("param_stress_test" in r or "stress_test" in r for r in fail_reasons):
+        fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
+    if sweep_result.get("status") == "FAIL":
+        fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
+    elif sweep_result.get("status") == "SKIPPED":
+        # Moving mechanisms (non-rigid, unsuppressed joints) cannot skip kinematic sweep
+        j_list = (audit_full.get("kinematic_joints") or audit_full.get("joints") or []) if isinstance(audit_full, dict) else []
+        has_moving_joint = any(
+            isinstance(j, dict)
+            and not j.get("is_suppressed")
+            and "rigid" not in str(j.get("motion") or j.get("joint_type") or "").lower()
+            and bool(str(j.get("motion") or j.get("joint_type") or "").strip())
+            for j in j_list
         )
-
-        fail_reasons = list(audit_report.get("fail_reasons", []))
-        if stress_result.get("status") == "FAIL" and not any("param_stress_test" in r or "stress_test" in r for r in fail_reasons):
-            fail_reasons.append(f"stress_test FAIL: {stress_result.get('error')}")
-        if sweep_result.get("status") == "FAIL":
-            fail_reasons.append(f"kinematic_sweep FAIL: {sweep_result.get('reason') or 'pose collision/violation'}")
-        elif sweep_result.get("status") == "SKIPPED":
-            # Moving mechanisms (non-rigid, unsuppressed joints) cannot skip kinematic sweep
-            j_list = (audit_full.get("kinematic_joints") or audit_full.get("joints") or []) if isinstance(audit_full, dict) else []
-            has_moving_joint = any(
-                isinstance(j, dict)
-                and not j.get("is_suppressed")
-                and "rigid" not in str(j.get("motion") or j.get("joint_type") or "").lower()
-                and bool(str(j.get("motion") or j.get("joint_type") or "").strip())
-                for j in j_list
-            )
-            if has_moving_joint:
-                fail_reasons.append(
-                    "kinematic_sweep_skipped_with_moving_joints: moving mechanism has non-rigid joint(s) but sweep was SKIPPED"
-                )
-
-        # Deterministic waived_regions radius & justification cap (<= 10.0 mm)
-        for wr in (waived_regions or ()):
-            if not isinstance(wr, dict):
-                continue
-            wr_r = float(wr.get("radius_mm") or 0.0)
-            wr_reason = str(wr.get("reason") or "").strip()
-            if wr_r > 10.0:
-                fail_reasons.append(f"waived_region_excessive_radius: radius_mm={wr_r:.2f} > 10.0 mm limit")
-            if not wr_reason:
-                fail_reasons.append("waived_region_missing_reason: every waived_region requires a non-empty reason")
-
-        parity_failed_layers: List[str] = []
-        if parity_report is not None:
-            parity_failed_layers = list(
-                parity_report.get("failed_layers")
-                or [
-                    lname for lname, linfo in (parity_report.get("layers") or {}).items()
-                    if isinstance(linfo, dict) and linfo.get("status") != "PASS"
-                ]
-            )
-            if parity_report.get("verdict") != "PASS":
-                fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
-            # Verify clean_fingerprint consistency between audit and parity reports
-            a_fp = audit_report.get("clean_fingerprint")
-            p_fp = parity_report.get("clean_fingerprint")
-            if a_fp and p_fp and a_fp != p_fp:
-                fail_reasons.append(f"clean_fingerprint_mismatch: audit={a_fp} != parity={p_fp}")
-
-        _af = audit_full if isinstance(audit_full, dict) else {}
-        _ar = audit_report if isinstance(audit_report, dict) else {}
-        _top_occs = _af.get("top_level_occurrences") or []
-        _hyg = _af.get("timeline_hygiene") if isinstance(_af.get("timeline_hygiene"), dict) else {}
-        timeline_hygiene_verdict = _hyg.get("verdict")
-        _grounded_tops = [
-            str(o.get("name") or "") for o in _top_occs
-            if isinstance(o, dict) and o.get("grounded")
-        ]
-        _multi_grounded = list(
-            _af.get("multiple_grounded_occurrences")
-            or _hyg.get("multiple_grounded_occurrences")
-            or []
-        )
-        if not _multi_grounded and len(_grounded_tops) > 1:
-            _multi_grounded = _grounded_tops
-        _tl_leaves = int(_af.get("timeline_leaf_count", 0) or 0)
-        if (
-            len(_multi_grounded) > 1
-            and (_tl_leaves >= 6 or _hyg.get("pin_unpin_transients") or (_tl_leaves == 0 and len(_grounded_tops) > 1))
-            and not any("grounded" in r.lower() for r in fail_reasons)
-        ):
+        if has_moving_joint:
             fail_reasons.append(
-                f"multiple_grounded_occurrences: {len(_multi_grounded)} grounded root occurrences ({_multi_grounded[:5]})"
+                "kinematic_sweep_skipped_with_moving_joints: moving mechanism has non-rigid joint(s) but sweep was SKIPPED"
             )
-        if timeline_hygiene_verdict == "FAIL" and not fail_reasons:
-            fail_reasons.append("timeline_hygiene FAIL: audit reported failing timeline hygiene verdict")
 
-        _sweep_skipped_no_poses = (
-            sweep_result is None
-            or (
-                isinstance(sweep_result, dict)
-                and sweep_result.get("status") == "SKIPPED"
-                and not (sweep_result.get("poses_deg") or sweep_result.get("poses"))
-            )
+    # Deterministic waived_regions radius & justification cap (<= 10.0 mm)
+    for wr in (waived_regions or ()):
+        if not isinstance(wr, dict):
+            continue
+        wr_r = float(wr.get("radius_mm") or 0.0)
+        wr_reason = str(wr.get("reason") or "").strip()
+        if wr_r > 10.0:
+            fail_reasons.append(f"waived_region_excessive_radius: radius_mm={wr_r:.2f} > 10.0 mm limit")
+        if not wr_reason:
+            fail_reasons.append("waived_region_missing_reason: every waived_region requires a non-empty reason")
+
+    parity_failed_layers: List[str] = []
+    if parity_report is not None:
+        parity_failed_layers = list(
+            parity_report.get("failed_layers")
+            or [
+                lname for lname, linfo in (parity_report.get("layers") or {}).items()
+                if isinstance(linfo, dict) and linfo.get("status") != "PASS"
+            ]
         )
-        is_single_custom_part = bool(
-            parity_report is None
-            and _sweep_skipped_no_poses
-            and len(_top_occs) <= 1
-            and int(_af.get("component_count", 0) or 0) <= 2
-            and int(_ar.get("verified_hardware_fits_count", 0) or 0) == 0
-            and not _af.get("cots_occurrences")
-            and not _af.get("linked_components")
-            and not _af.get("fastener_occurrences")
-            and not any(isinstance(o, dict) and o.get("linked") for o in _top_occs)
+        if parity_report.get("verdict") != "PASS":
+            fail_reasons.append(f"cad_parity FAIL: {parity_failed_layers}")
+        # Verify clean_fingerprint consistency between audit and parity reports
+        a_fp = audit_report.get("clean_fingerprint")
+        p_fp = parity_report.get("clean_fingerprint")
+        if a_fp and p_fp and a_fp != p_fp:
+            fail_reasons.append(f"clean_fingerprint_mismatch: audit={a_fp} != parity={p_fp}")
+
+    _af = audit_full if isinstance(audit_full, dict) else {}
+    _ar = audit_report if isinstance(audit_report, dict) else {}
+    _top_occs = _af.get("top_level_occurrences") or []
+    _hyg = _af.get("timeline_hygiene") if isinstance(_af.get("timeline_hygiene"), dict) else {}
+    timeline_hygiene_verdict = _hyg.get("verdict")
+    _grounded_tops = [
+        str(o.get("name") or "") for o in _top_occs
+        if isinstance(o, dict) and o.get("grounded")
+    ]
+    _multi_grounded = list(
+        _af.get("multiple_grounded_occurrences")
+        or _hyg.get("multiple_grounded_occurrences")
+        or []
+    )
+    if not _multi_grounded and len(_grounded_tops) > 1:
+        _multi_grounded = _grounded_tops
+    _tl_leaves = int(_af.get("timeline_leaf_count", 0) or 0)
+    if (
+        len(_multi_grounded) > 1
+        and (_tl_leaves >= 6 or _hyg.get("pin_unpin_transients") or (_tl_leaves == 0 and len(_grounded_tops) > 1))
+        and not any("grounded" in r.lower() for r in fail_reasons)
+    ):
+        fail_reasons.append(
+            f"multiple_grounded_occurrences: {len(_multi_grounded)} grounded root occurrences ({_multi_grounded[:5]})"
         )
+    if timeline_hygiene_verdict == "FAIL" and not fail_reasons:
+        fail_reasons.append("timeline_hygiene FAIL: audit reported failing timeline hygiene verdict")
 
-        verdict = "PASS" if not fail_reasons else "FAIL"
-        full_json_written: Optional[str] = json_path
-        full_payload = {
-            "verdict": verdict,
-            "is_single_custom_part": is_single_custom_part,
-            "timeline_hygiene_verdict": timeline_hygiene_verdict,
-            "elapsed_s": round(_time.perf_counter() - t0, 3),
-            "clean_fingerprint": audit_report.get("clean_fingerprint"),
-            "viewport_state": viewport_state,
-            "stress_test": stress_result,
-            "kinematic_sweep": sweep_result,
-            "audit": audit_full,
-            "parity": parity_report,
-            "artifacts": {
-                "composite_sheet_path": sheet_out,
-                "triptych_path": resolved_triptych,
-                "full_json_path": full_json_written,
-            },
-            "fail_reasons": fail_reasons,
-        }
+    _sweep_skipped_no_poses = (
+        sweep_result is None
+        or (
+            isinstance(sweep_result, dict)
+            and sweep_result.get("status") == "SKIPPED"
+            and not (sweep_result.get("poses_deg") or sweep_result.get("poses"))
+        )
+    )
+    is_single_custom_part = bool(
+        parity_report is None
+        and _sweep_skipped_no_poses
+        and len(_top_occs) <= 1
+        and int(_af.get("component_count", 0) or 0) <= 2
+        and int(_ar.get("verified_hardware_fits_count", 0) or 0) == 0
+        and not _af.get("cots_occurrences")
+        and not _af.get("linked_components")
+        and not _af.get("fastener_occurrences")
+        and not any(isinstance(o, dict) and o.get("linked") for o in _top_occs)
+    )
 
-        write_fut = io_pool.submit(_write_signoff_json, json_path, full_payload)
-        try:
-            write_fut.result()
-        except Exception as exc:
-            full_json_written = None
-            full_payload["artifacts"]["full_json_path"] = None
-            full_payload.setdefault("warnings", []).append(f"Failed writing signoff JSON '{json_path}': {exc}")
-        if unlink_fut is not None:
-            try:
-                unlink_fut.result()
-            except Exception as exc:
-                full_payload.setdefault("warnings", []).append(f"Failed cleaning temp locked tiles: {exc}")
+    verdict = "PASS" if not fail_reasons else "FAIL"
+    full_payload = {
+        "verdict": verdict,
+        "is_single_custom_part": is_single_custom_part,
+        "timeline_hygiene_verdict": timeline_hygiene_verdict,
+        "elapsed_s": round(_time.perf_counter() - t0, 3),
+        "clean_fingerprint": audit_report.get("clean_fingerprint"),
+        "viewport_state": viewport_state,
+        "stress_test": stress_result,
+        "kinematic_sweep": sweep_result,
+        "audit": audit_full,
+        "parity": parity_report,
+        "artifacts": {
+            "composite_sheet_path": None,
+            "triptych_path": resolved_triptych,
+            "full_json_path": json_path,
+        },
+        "fail_reasons": fail_reasons,
+    }
 
     parity_layers_compact = None
     if parity_report is not None:
@@ -1611,6 +1660,272 @@ def full_signoff_bundle(
     mat_mis_list = audit_report.get("brief_material_mismatches", [])
     if mat_mis_list or verdict != "PASS":
         inline["brief_material_mismatches"] = mat_mis_list
+
+    return full_payload, inline, resolved_triptych, up_axis
+
+
+def verify_assembly_signoff(
+    design: adsk.fusion.Design,
+    *,
+    json_path: str = "/tmp/signoff_bundle.json",
+    parity_packet_path: Optional[str] = None,
+    up_axis=None,
+    stress_deltas: Optional[dict] = None,
+    sweep_spec: Optional[dict] = None,
+    auto_sweep: bool = True,
+    waived_regions: Optional[Sequence[dict]] = None,
+    approved_dropped_orphans: Optional[Sequence[str]] = None,
+    approved_material_changes: Optional[Sequence[str]] = None,
+    approved_dropped_cots: Optional[Sequence] = None,
+    approved_cots_replacements: Optional[Any] = None,
+    waived_cots_collisions: Optional[Sequence[dict]] = None,
+    waived_keepouts: Optional[Sequence[dict]] = None,
+    allow_same_document: bool = False,
+    resume_parity: bool = True,
+    parity_cache_path: Optional[str] = None,
+) -> dict:
+    """Stage-5 verification without viewport renders: viewport clean, stress test, sweep, audit, parity, and JSON receipt."""
+    full_payload, inline, _resolved_triptych, _up = _compute_assembly_signoff(
+        design,
+        json_path=json_path,
+        parity_packet_path=parity_packet_path,
+        triptych_path=None,
+        render_triptych=False,
+        up_axis=up_axis,
+        stress_deltas=stress_deltas,
+        sweep_spec=sweep_spec,
+        auto_sweep=auto_sweep,
+        waived_regions=waived_regions,
+        approved_dropped_orphans=approved_dropped_orphans,
+        approved_material_changes=approved_material_changes,
+        approved_dropped_cots=approved_dropped_cots,
+        approved_cots_replacements=approved_cots_replacements,
+        waived_cots_collisions=waived_cots_collisions,
+        waived_keepouts=waived_keepouts,
+        allow_same_document=allow_same_document,
+        resume_parity=resume_parity,
+        parity_cache_path=parity_cache_path,
+    )
+    try:
+        _write_signoff_json(json_path, full_payload)
+    except Exception as exc:
+        full_payload["artifacts"]["full_json_path"] = None
+        full_payload.setdefault("warnings", []).append(f"Failed writing signoff JSON '{json_path}': {exc}")
+    return inline
+
+
+def _render_signoff_sheets_impl(
+    design: adsk.fusion.Design,
+    *,
+    sheet_path: str = "/tmp/clean_sheet.jpg",
+    triptych_path: Optional[str] = None,
+    parity_packet_path: Optional[str] = None,
+    up_axis=None,
+    section_plane=None,
+    section_offset_mm: float = 0.0,
+    section_flip: bool = False,
+    hide_occs: Optional[Sequence[Any]] = None,
+    tile_size: int = 320,
+    allow_triptych_render: bool = True,
+) -> dict:
+    """Render Stage-5 composite sheet (and optional parity triptych), normalizing string `hide_occs` safely."""
+    if up_axis is None:
+        brief = _sdk().load_brief(design)
+        up_axis = tuple(brief["up_axis"]) if (brief and brief.get("up_axis")) else (0.0, 1.0, 0.0)
+
+    resolved_hide_occs, unresolved_hide_occs = _resolve_hide_occs(design, hide_occs)
+
+    if section_plane is False:
+        eff_section = None
+    elif section_plane is not None:
+        eff_section = section_plane
+    else:
+        eff_section = _sdk().auto_section_plane(design, up_axis=up_axis)
+    sheet_layout = "1x2" if parity_packet_path else "2x2"
+
+    sheet_out = _sdk()._call_with_supported_kwargs(
+        _sdk().capture_composite_sheet,
+        design,
+        sheet_path,
+        up_axis=up_axis,
+        tile_size=tile_size,
+        hide_occs=resolved_hide_occs or None,
+        section_plane=eff_section,
+        section_offset_mm=section_offset_mm,
+        section_flip=section_flip,
+        hide_ui_glyphs=False,
+        layout=sheet_layout,
+    )
+
+    resolved_triptych: Optional[str] = triptych_path if (triptych_path and os.path.exists(str(triptych_path))) else None
+    if allow_triptych_render and parity_packet_path and resolved_triptych is None:
+        eff_trip = triptych_path or os.path.join(
+            os.path.dirname(os.path.abspath(str(parity_packet_path))),
+            "parity_triptych.jpg",
+        )
+        if os.path.exists(eff_trip):
+            resolved_triptych = eff_trip
+        elif os.path.exists(str(parity_packet_path)):
+            try:
+                with open(str(parity_packet_path), "r", encoding="utf-8") as _pf:
+                    packet = json.load(_pf)
+            except Exception:
+                packet = None
+            dirty_tiles = (packet or {}).get("dirty_tiles") or []
+            if dirty_tiles and all(os.path.exists(str(p)) for p in dirty_tiles):
+                import cad_parity as _cp
+                out_dir = os.path.dirname(os.path.abspath(eff_trip))
+                os.makedirs(out_dir, exist_ok=True)
+                shared_bb = packet.get("shared_bbox_cm")
+                pkt_up = packet.get("meta", {}).get("up_axis", list(up_axis) if isinstance(up_axis, (list, tuple)) else [0.0, 1.0, 0.0])
+                views = packet.get("locked_views", ["iso", "front", "top", "iso_rear_bottom"])
+                clean_tiles = _cp.capture_locked_ortho_views(
+                    design,
+                    os.path.join(out_dir, "clean_locked"),
+                    shared_bbox_cm=shared_bb,
+                    up_axis=pkt_up,
+                    views=views,
+                    tile_size=tile_size,
+                    hide_ui_glyphs=False,
+                )
+                trip_rep = _cp.compose_parity_triptych(
+                    dirty_tiles,
+                    clean_tiles,
+                    out_path=eff_trip,
+                    xor_defects_mm=[],
+                    shared_bbox_cm=shared_bb,
+                    up_axis=pkt_up,
+                    views=views,
+                )
+                cand_trip = (trip_rep or {}).get("triptych_path") if isinstance(trip_rep, dict) else eff_trip
+                if cand_trip and os.path.exists(str(cand_trip)):
+                    resolved_triptych = str(cand_trip)
+                _unlink_locked_tiles(eff_trip)
+
+    return {
+        "sheet_path": sheet_out,
+        "triptych_path": resolved_triptych,
+        "layout": sheet_layout,
+        "up_axis": list(up_axis) if isinstance(up_axis, (list, tuple)) else up_axis,
+        "section_enabled": eff_section is not None,
+        "hidden_occurrences": [getattr(o, "name", str(o)) for o in resolved_hide_occs],
+        "unresolved_hide_occs": unresolved_hide_occs,
+        "tile_size": int(tile_size),
+    }
+
+
+def render_signoff_sheets(
+    design: adsk.fusion.Design,
+    *,
+    sheet_path: str = "/tmp/clean_sheet.jpg",
+    triptych_path: Optional[str] = None,
+    parity_packet_path: Optional[str] = None,
+    up_axis=None,
+    section_plane=None,
+    section_offset_mm: float = 0.0,
+    section_flip: bool = False,
+    hide_occs: Optional[Sequence[Any]] = None,
+    tile_size: int = 320,
+) -> dict:
+    """Render Stage-5 composite contact/section sheet (and parity triptych if applicable), normalizing string `hide_occs`."""
+    return _render_signoff_sheets_impl(
+        design,
+        sheet_path=sheet_path,
+        triptych_path=triptych_path,
+        parity_packet_path=parity_packet_path,
+        up_axis=up_axis,
+        section_plane=section_plane,
+        section_offset_mm=section_offset_mm,
+        section_flip=section_flip,
+        hide_occs=hide_occs,
+        tile_size=tile_size,
+        allow_triptych_render=True,
+    )
+
+
+def full_signoff_bundle(
+    design: adsk.fusion.Design,
+    *,
+    sheet_path: str = "/tmp/clean_sheet.jpg",
+    json_path: str = "/tmp/signoff_bundle.json",
+    parity_packet_path: Optional[str] = None,
+    triptych_path: Optional[str] = None,
+    up_axis=None,
+    stress_deltas: Optional[dict] = None,
+    sweep_spec: Optional[dict] = None,
+    auto_sweep: bool = True,
+    section_plane=None,
+    section_offset_mm: float = 0.0,
+    section_flip: bool = False,
+    hide_occs: Optional[Sequence[Any]] = None,
+    waived_regions: Optional[Sequence[dict]] = None,
+    approved_dropped_orphans: Optional[Sequence[str]] = None,
+    approved_material_changes: Optional[Sequence[str]] = None,
+    approved_dropped_cots: Optional[Sequence] = None,
+    approved_cots_replacements: Optional[Any] = None,
+    waived_cots_collisions: Optional[Sequence[dict]] = None,
+    waived_keepouts: Optional[Sequence[dict]] = None,
+    allow_same_document: bool = False,
+    tile_size: int = 320,
+    resume_parity: bool = True,
+    parity_cache_path: Optional[str] = None,
+) -> dict:
+    """Unified Stage-5 sign-off bundle: delegates to verification core + `render_signoff_sheets()` and writes JSON cache."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    full_payload, inline, resolved_triptych, resolved_up = _compute_assembly_signoff(
+        design,
+        json_path=json_path,
+        parity_packet_path=parity_packet_path,
+        triptych_path=triptych_path,
+        render_triptych=bool(parity_packet_path),
+        up_axis=up_axis,
+        stress_deltas=stress_deltas,
+        sweep_spec=sweep_spec,
+        auto_sweep=auto_sweep,
+        waived_regions=waived_regions,
+        approved_dropped_orphans=approved_dropped_orphans,
+        approved_material_changes=approved_material_changes,
+        approved_dropped_cots=approved_dropped_cots,
+        approved_cots_replacements=approved_cots_replacements,
+        waived_cots_collisions=waived_cots_collisions,
+        waived_keepouts=waived_keepouts,
+        allow_same_document=allow_same_document,
+        tile_size=tile_size,
+        resume_parity=resume_parity,
+        parity_cache_path=parity_cache_path,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as io_pool:
+        unlink_fut = io_pool.submit(_unlink_locked_tiles, str(resolved_triptych)) if resolved_triptych else None
+
+        render_res = _render_signoff_sheets_impl(
+            design,
+            sheet_path=sheet_path,
+            triptych_path=resolved_triptych,
+            parity_packet_path=parity_packet_path,
+            up_axis=resolved_up,
+            section_plane=section_plane,
+            section_offset_mm=section_offset_mm,
+            section_flip=section_flip,
+            hide_occs=hide_occs,
+            tile_size=tile_size,
+            allow_triptych_render=False,
+        )
+        full_payload["artifacts"]["composite_sheet_path"] = render_res["sheet_path"]
+        full_payload["artifacts"]["triptych_path"] = resolved_triptych
+
+        write_fut = io_pool.submit(_write_signoff_json, json_path, full_payload)
+        try:
+            write_fut.result()
+        except Exception as exc:
+            full_payload["artifacts"]["full_json_path"] = None
+            full_payload.setdefault("warnings", []).append(f"Failed writing signoff JSON '{json_path}': {exc}")
+        if unlink_fut is not None:
+            try:
+                unlink_fut.result()
+            except Exception as exc:
+                full_payload.setdefault("warnings", []).append(f"Failed cleaning temp locked tiles: {exc}")
 
     return inline
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from _geom_math import is_standard_fastener_name, v_dot as _dot3
@@ -633,11 +635,123 @@ _VALID_COMPILER_OPS = frozenset((
 ))
 _VALID_EXTRUDE_OPERATIONS = frozenset((
     "new_body", "join", "cut", "intersect", "new_component",
-    "newbody", "newcomponent",
+))
+_OPERATION_TYPO_HINTS = {
+    "new": "new_body",
+    "newbody": "new_body",
+    "new body": "new_body",
+    "body": "new_body",
+    "solid": "new_body",
+    "newcomponent": "new_component",
+    "new comp": "new_component",
+    "new component": "new_component",
+    "component": "new_component",
+    "add": "join",
+    "union": "join",
+    "merge": "join",
+    "sub": "cut",
+    "subtract": "cut",
+    "remove": "cut",
+    "difference": "cut",
+    "intersection": "intersect",
+    "and": "intersect",
+}
+_OPERATION_BEARING_OPS = frozenset((
+    "extrude", "extrude_through_all", "extrude_to_face", "revolve", "loft", "sweep",
 ))
 _VALID_FACE_MODES = frozenset((
     "max", "min", "target", "largest",
 ))
+_VALID_ONE_SIDE_DIRECTIONS = frozenset((
+    "pos", "positive", "+", "neg", "negative", "-",
+))
+_VALID_EXTRUDE_DIRECTIONS = _VALID_ONE_SIDE_DIRECTIONS | frozenset(("symmetric",))
+_MIDPLANE_NAME_RE = re.compile(r"(?:^|[^a-z])(?:mid(?:plane|_plane)?|sym(?:plane|_plane)|center(?:plane|_plane))(?:$|[^a-z])")
+_ORIGIN_PLANE_NORMALS = {
+    "xy": (0.0, 0.0, 1.0),
+    "xz": (0.0, 1.0, 0.0),
+    "yz": (1.0, 0.0, 0.0),
+}
+_HOLES_COMMON_KEYS = frozenset((
+    "op", "name",
+    "face", "plane", "face_normal", "face_mode", "target_coord_mm", "near_pt_mm", "start_offset_expr",
+    "points", "points_3d_mm",
+    "depth", "participant_bodies", "drill_dir_xyz",
+    "tip_angle", "tip_angle_expr", "flat_bottom",
+    "to_face", "target_face", "match_shape",
+))
+_HOLES_ALLOWED_KEYS = {
+    "holes": _HOLES_COMMON_KEYS | frozenset(("dia",)),
+    "counterbored_holes": _HOLES_COMMON_KEYS | frozenset(("dia", "cb_dia", "cb_depth", "screw_head_od_mm")),
+    "tapped_holes": _HOLES_COMMON_KEYS | frozenset(("designation", "thread_class", "is_modeled")),
+}
+_HOLES_KEY_HINTS = {
+    "centers": "points",
+    "center": "points",
+    "pts": "points",
+    "locations": "points_3d_mm",
+    "origins_mm": "points_3d_mm",
+    "points_3d": "points_3d_mm",
+    "diameter": "dia",
+    "dia_mm": "dia",
+    "d": "dia",
+    "cb_diameter": "cb_dia",
+    "cb_dia_mm": "cb_dia",
+    "counterbore_dia": "cb_dia",
+    "cb_depth_mm": "cb_depth",
+    "counterbore_depth": "cb_depth",
+    "thread": "designation",
+    "thread_size": "designation",
+    "size": "designation",
+    "normal": "face_normal",
+    "mode": "face_mode",
+    "depth_mm": "depth",
+    "direction": "drill_dir_xyz",
+}
+
+
+def _parse_unit_vec3(val: Any) -> Optional[Tuple[float, float, float]]:
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)) or len(val) != 3:
+        return None
+    try:
+        x, y, z = float(val[0]), float(val[1]), float(val[2])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+        return None
+    mag = math.sqrt(x * x + y * y + z * z)
+    if mag < 1e-9:
+        return None
+    return (x / mag, y / mag, z / mag)
+
+
+def _has_nonzero_start_offset(op: dict) -> bool:
+    so = op.get("start_offset_expr")
+    if so is None:
+        return False
+    s = str(so).strip().lower()
+    return bool(s) and s not in ("0", "0 mm", "0.0", "0.0 mm", "+0", "-0", "0cm", "0 cm")
+
+
+def _classify_midplane_target(op: dict) -> Tuple[Optional[str], Optional[str]]:
+    """Return `(plane_kind, label)` where `plane_kind` is `'midplane'`, `'origin'`, or `None`."""
+    raw_plane = op.get("plane")
+    if raw_plane is None:
+        if op.get("face_normal") is None:
+            return ("origin", "xy")
+        return (None, None)
+    if isinstance(raw_plane, str):
+        s = raw_plane.strip()
+        low = s.lower()
+        if low in _ORIGIN_PLANE_NORMALS:
+            return ("origin", low)
+        if _MIDPLANE_NAME_RE.search(low):
+            return ("midplane", s)
+        return (None, s)
+    pname = str(getattr(raw_plane, "name", "") or "").strip()
+    if pname and _MIDPLANE_NAME_RE.search(pname.lower()):
+        return ("midplane", pname)
+    return (None, pname or None)
 
 
 def _parse_numeric_mm(val, param_values: Optional[Dict[str, float]] = None) -> Optional[float]:
@@ -667,6 +781,222 @@ def _parse_numeric_mm(val, param_values: Optional[Dict[str, float]] = None) -> O
         return None
 
 
+def _validate_escape_fn(op: dict, op_name: str, errors: List[dict]) -> None:
+    fn = op.get("fn")
+    if not callable(fn):
+        errors.append({
+            "code": "OP_INVALID_FN",
+            "op": op_name,
+            "message": f"Escape op {op_name!r} has non-callable 'fn' ({type(fn).__name__}); expected callable fn(comp, ctx).",
+        })
+        return
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return
+    try:
+        sig.bind(None, None)
+    except TypeError as exc:
+        errors.append({
+            "code": "OP_INVALID_FN_ARITY",
+            "op": op_name,
+            "message": (
+                f"Escape op {op_name!r} callable 'fn' has incompatible signature {sig} ({exc}); "
+                "compile_part invokes fn(comp, ctx) with 2 positional arguments."
+            ),
+        })
+
+
+def _validate_op_operation(op: dict, kind: str, op_name: str, errors: List[dict]) -> Optional[str]:
+    raw_op = op.get("operation")
+    if raw_op is None and kind in ("extrude", "extrude_through_all", "extrude_to_face"):
+        raw_op = op.get("mode")
+    if raw_op is None:
+        return "cut" if kind == "extrude_through_all" else "new_body"
+    if not isinstance(raw_op, str):
+        return None
+    norm = raw_op.strip().lower()
+    if norm not in _VALID_EXTRUDE_OPERATIONS:
+        sugg = _OPERATION_TYPO_HINTS.get(norm)
+        hint = f" Did you mean '{sugg}'?" if sugg else ""
+        errors.append({
+            "code": "OP_INVALID_OPERATION",
+            "op": op_name,
+            "message": (
+                f"Invalid operation={raw_op!r} on {op_name!r}.{hint} "
+                "Expected one of: 'new_body', 'join', 'cut', 'intersect', 'new_component'."
+            ),
+        })
+    return norm
+
+
+def _validate_holes_op(op: dict, kind: str, op_name: str, errors: List[dict]) -> None:
+    allowed = _HOLES_ALLOWED_KEYS[kind]
+    unknown = sorted(k for k in op.keys() if k not in allowed)
+    if unknown:
+        hints = []
+        for k in unknown:
+            sugg = _HOLES_KEY_HINTS.get(str(k).strip().lower())
+            hints.append(f"{k!r} (did you mean {sugg!r}?)" if sugg else repr(k))
+        errors.append({
+            "code": "OP_INVALID_HOLES_SCHEMA",
+            "op": op_name,
+            "message": f"Unknown key(s) on {kind} op {op_name!r}: {', '.join(hints)}.",
+        })
+
+    pts_2d = op.get("points")
+    pts_3d = op.get("points_3d_mm")
+    if pts_2d is None and pts_3d is None:
+        errors.append({
+            "code": "OP_INVALID_HOLES_SCHEMA",
+            "op": op_name,
+            "message": f"{kind} op {op_name!r} missing required hole locations: provide 'points' (2D) or 'points_3d_mm' (3D).",
+        })
+    else:
+        if pts_2d is not None:
+            if isinstance(pts_2d, (str, bytes)) or not isinstance(pts_2d, (list, tuple)) or len(pts_2d) == 0:
+                errors.append({
+                    "code": "OP_INVALID_HOLES_SCHEMA",
+                    "op": op_name,
+                    "message": f"{kind} op {op_name!r} 'points' must be a non-empty sequence of (x, y) coordinates.",
+                })
+            elif any(isinstance(p, (list, tuple)) and len(p) != 2 for p in pts_2d):
+                errors.append({
+                    "code": "OP_INVALID_HOLES_SCHEMA",
+                    "op": op_name,
+                    "message": f"{kind} op {op_name!r} 'points' expects 2D (x, y) tuples (use 'points_3d_mm' for 3D points).",
+                })
+        if pts_3d is not None:
+            if isinstance(pts_3d, (str, bytes)) or not isinstance(pts_3d, (list, tuple)) or len(pts_3d) == 0:
+                errors.append({
+                    "code": "OP_INVALID_HOLES_SCHEMA",
+                    "op": op_name,
+                    "message": f"{kind} op {op_name!r} 'points_3d_mm' must be a non-empty sequence of (x, y, z) coordinates.",
+                })
+            elif any(isinstance(p, (list, tuple)) and len(p) != 3 for p in pts_3d):
+                errors.append({
+                    "code": "OP_INVALID_HOLES_SCHEMA",
+                    "op": op_name,
+                    "message": f"{kind} op {op_name!r} 'points_3d_mm' expects 3D (x, y, z) tuples (use 'points' for 2D points).",
+                })
+
+    required_by_kind = {
+        "holes": ("dia",),
+        "counterbored_holes": ("dia", "cb_dia", "cb_depth"),
+        "tapped_holes": ("designation",),
+    }
+    for req_k in required_by_kind[kind]:
+        if op.get(req_k) is None:
+            errors.append({
+                "code": "OP_INVALID_HOLES_SCHEMA",
+                "op": op_name,
+                "message": f"{kind} op {op_name!r} missing required key {req_k!r}.",
+            })
+
+    fn_unit = None
+    if op.get("face_normal") is not None:
+        fn_unit = _parse_unit_vec3(op["face_normal"])
+        if fn_unit is None:
+            errors.append({
+                "code": "OP_INVALID_HOLES_SCHEMA",
+                "op": op_name,
+                "message": f"{kind} op {op_name!r} has invalid face_normal={op['face_normal']!r}; expected non-zero 3-vector.",
+            })
+
+    dd_unit = None
+    if op.get("drill_dir_xyz") is not None:
+        dd_unit = _parse_unit_vec3(op["drill_dir_xyz"])
+        if dd_unit is None:
+            errors.append({
+                "code": "OP_INVALID_HOLES_SCHEMA",
+                "op": op_name,
+                "message": f"{kind} op {op_name!r} has invalid drill_dir_xyz={op['drill_dir_xyz']!r}; expected non-zero 3-vector.",
+            })
+
+    if fn_unit is not None and dd_unit is not None:
+        if abs(_dot3(fn_unit, dd_unit)) < 0.1:
+            errors.append({
+                "code": "OP_INVALID_HOLES_SCHEMA",
+                "op": op_name,
+                "message": (
+                    f"{kind} op {op_name!r} has mismatched face_normal={op['face_normal']!r} and "
+                    f"drill_dir_xyz={op['drill_dir_xyz']!r} (orthogonal; drill axis must align with face normal)."
+                ),
+            })
+
+    raw_plane = op.get("plane")
+    if isinstance(raw_plane, str) and fn_unit is not None:
+        p_norm = _ORIGIN_PLANE_NORMALS.get(raw_plane.strip().lower())
+        if p_norm is not None and abs(_dot3(p_norm, fn_unit)) < 0.99:
+            errors.append({
+                "code": "OP_INVALID_HOLES_SCHEMA",
+                "op": op_name,
+                "message": (
+                    f"{kind} op {op_name!r} specifies conflicting plane={raw_plane!r} and "
+                    f"face_normal={op['face_normal']!r} (plane takes precedence in compile_part)."
+                ),
+            })
+
+
+def _validate_extrude_direction(
+    op: dict,
+    kind: str,
+    op_name: str,
+    ex_op: Optional[str],
+    sym_origin_planes: set,
+    errors: List[dict],
+) -> None:
+    raw_dir = op.get("direction")
+    is_sym = bool(op.get("symmetric", False))
+    if isinstance(raw_dir, str):
+        d_norm = raw_dir.strip().lower()
+        valid_dirs = _VALID_EXTRUDE_DIRECTIONS if kind == "extrude" else _VALID_ONE_SIDE_DIRECTIONS
+        if d_norm not in valid_dirs:
+            if d_norm in ("sym", "both", "mid", "midplane", "two_sides", "symmetric"):
+                hint = (
+                    " Did you mean direction='symmetric' or symmetric=True?"
+                    if kind == "extrude"
+                    else " Use direction='pos'|'neg', or op='extrude' with symmetric=True."
+                )
+            else:
+                hint = ""
+            errors.append({
+                "code": "OP_INVALID_DIRECTION",
+                "op": op_name,
+                "message": f"Invalid direction={raw_dir!r} on {kind} op {op_name!r}.{hint}",
+            })
+        elif d_norm == "symmetric":
+            is_sym = True
+
+    plane_kind, plane_label = _classify_midplane_target(op)
+    has_offset = _has_nonzero_start_offset(op)
+    if is_sym and plane_kind == "origin" and plane_label and not has_offset:
+        sym_origin_planes.add(plane_label)
+
+    if raw_dir is not None or is_sym or has_offset or plane_kind is None:
+        return
+
+    ambiguous = False
+    if plane_kind == "midplane":
+        ambiguous = True
+    elif plane_kind == "origin":
+        if ex_op == "cut" or kind == "extrude_through_all":
+            ambiguous = True
+        elif ex_op in ("join", "intersect") and plane_label in sym_origin_planes:
+            ambiguous = True
+
+    if ambiguous:
+        errors.append({
+            "code": "OP_AMBIGUOUS_MIDPLANE_DIRECTION",
+            "op": op_name,
+            "message": (
+                f"{kind} op {op_name!r} targets {plane_kind} plane {plane_label!r} ({ex_op}) without explicit "
+                "'direction' or symmetric=True; cad_sdk.direction_toward_body() fails on midplanes. "
+                "Pass direction='pos'|'neg'|'symmetric' or symmetric=True."
+            ),
+        })
+
+
 def validate_part_spec(
     spec: dict,
     *,
@@ -677,7 +1007,7 @@ def validate_part_spec(
     expected_material: Optional[str] = None,
     param_values: Optional[Dict[str, float]] = None,
 ) -> dict:
-    """Preflight validator for `compile_part()` specs (checks op kinds, face modes, material, param collisions, micro-fillets, blend chamfers, and cut stock bounds)."""
+    """Preflight validator for `compile_part()` specs (checks op kinds, escape fn arity, operation enums, holes schemas, face modes, midplane directions, material, param collisions, micro-fillets, blend chamfers, and cut stock bounds)."""
     errors: List[dict] = []
     hygiene_errors: List[dict] = []
     warnings: List[dict] = []
@@ -731,13 +1061,18 @@ def validate_part_spec(
     ops = spec.get("ops") or []
     stock_z_lo: Optional[float] = None
     stock_z_hi: Optional[float] = None
+    sym_origin_planes: set = set()
     for idx, op in enumerate(ops):
         if not isinstance(op, dict):
             continue
         op_name = str(op.get("name") or f"op_{idx}")
-        if op.get("fn") is not None:
+        if "fn" in op:
+            _validate_escape_fn(op, op_name, errors)
             continue
         kind = str(op.get("op") or "").strip().lower()
+        ex_op: Optional[str] = None
+        if kind in _OPERATION_BEARING_OPS or ("operation" in op and op.get("operation") is not None):
+            ex_op = _validate_op_operation(op, kind, op_name, errors)
         if kind and kind not in _VALID_COMPILER_OPS:
             hygiene_errors.append({
                 "code": "HYGIENE_INVALID_OP_KIND",
@@ -746,20 +1081,29 @@ def validate_part_spec(
             })
             continue
         fm = op.get("face_mode")
-        if fm is not None and str(fm).strip().lower() not in _VALID_FACE_MODES:
-            errors.append({
-                "code": "OP_INVALID_FACE_MODE",
-                "op": op_name,
-                "message": f"Invalid face_mode={fm!r} on {op_name!r}.",
-            })
-        if kind in ("extrude", "extrude_through_all", "extrude_to_face"):
-            ex_op = str(op.get("operation") or op.get("mode") or "new_body").strip().lower()
-            if ex_op and ex_op not in _VALID_EXTRUDE_OPERATIONS:
+        if fm is not None:
+            fm_norm = str(fm).strip().lower()
+            if fm_norm not in _VALID_FACE_MODES:
+                fm_hint = (
+                    " Use face_mode='max'|'min'|'target'|'largest' with near_pt_mm=(x, y, z)."
+                    if fm_norm in ("near", "nearest", "closest")
+                    else " Expected one of: 'max', 'min', 'target', 'largest'."
+                )
                 errors.append({
                     "code": "OP_INVALID_FACE_MODE",
                     "op": op_name,
-                    "message": f"Invalid extrude operation={ex_op!r} on {op_name!r}.",
+                    "message": f"Invalid face_mode={fm!r} on {op_name!r}.{fm_hint}",
                 })
+            elif fm_norm == "target" and op.get("target_coord_mm") is None:
+                errors.append({
+                    "code": "OP_INVALID_FACE_MODE",
+                    "op": op_name,
+                    "message": f"face_mode='target' on {op_name!r} requires 'target_coord_mm' (mm).",
+                })
+        if kind in ("holes", "counterbored_holes", "tapped_holes"):
+            _validate_holes_op(op, kind, op_name, errors)
+        elif kind in ("extrude", "extrude_through_all", "extrude_to_face"):
+            _validate_extrude_direction(op, kind, op_name, ex_op, sym_origin_planes, errors)
             # Track explicit numeric Z intervals on default xy plane to detect cuts missing stock
             plane_s = str(op.get("plane") or "xy").strip().lower()
             if plane_s == "xy":
@@ -769,7 +1113,7 @@ def validate_part_spec(
                     z1 = _parse_numeric_mm(zr[1], param_values)
                     if z0 is not None and z1 is not None:
                         lo, hi = min(z0, z1), max(z0, z1)
-                        if ex_op in ("new_body", "newbody", "join", "new_component", "newcomponent"):
+                        if ex_op in ("new_body", "join", "new_component"):
                             stock_z_lo = lo if stock_z_lo is None else min(stock_z_lo, lo)
                             stock_z_hi = hi if stock_z_hi is None else max(stock_z_hi, hi)
                         elif ex_op == "cut" and stock_z_lo is not None and stock_z_hi is not None:
@@ -915,7 +1259,8 @@ def spec_from_digest(
                         "plane": pname,
                         "shape": shape,
                         "distance": f"{thick_mm} mm",
-                        "operation": "new",
+                        "operation": "new_body",
+                        "direction": "pos",
                     }
                     if abs(lo_mm) > 1e-4:
                         op_dict["start_offset_expr"] = f"{round(lo_mm, 4)} mm"
